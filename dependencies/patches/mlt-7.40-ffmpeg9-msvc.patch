@@ -1,0 +1,97 @@
+diff --git a/src/modules/avformat/consumer_avformat.c b/src/modules/avformat/consumer_avformat.c
+index d5ab5f1..bc5a797 100644
+--- a/src/modules/avformat/consumer_avformat.c
++++ b/src/modules/avformat/consumer_avformat.c
+@@ -680,7 +680,13 @@ static int pick_sample_fmt(mlt_properties properties, const AVCodec *codec)
+ {
+     int sample_fmt = AV_SAMPLE_FMT_S16;
+     const char *format = mlt_properties_get(properties, "mlt_audio_format");
+-    const int *p = codec->sample_fmts;
++    const void *configs = NULL;
++    if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, &configs, NULL) < 0) {
++        mlt_log_error(properties, "Failed to query audio codec sample formats\n");
++        return AV_SAMPLE_FMT_NONE;
++    }
++    const enum AVSampleFormat *sample_fmts = configs;
++    const enum AVSampleFormat *p = sample_fmts;
+     const char *sample_fmt_str = mlt_properties_get(properties, "sample_fmt");
+ 
+     if (sample_fmt_str)
+@@ -699,13 +705,16 @@ static int pick_sample_fmt(mlt_properties properties, const AVCodec *codec)
+         else if (!strcmp(format, "float"))
+             sample_fmt = AV_SAMPLE_FMT_FLTP;
+     }
++    // A NULL list means that the codec accepts all sample formats.
++    if (!sample_fmts)
++        return sample_fmt;
+     // check if codec supports our mlt_audio_format
+     for (; *p != -1; p++) {
+         if (*p == sample_fmt)
+             return sample_fmt;
+     }
+     // no match - pick first one we support
+-    for (p = codec->sample_fmts; *p != -1; p++) {
++    for (p = sample_fmts; *p != AV_SAMPLE_FMT_NONE; p++) {
+         switch (*p) {
+         case AV_SAMPLE_FMT_U8:
+         case AV_SAMPLE_FMT_S16:
+@@ -979,9 +988,15 @@ static AVStream *add_video_stream(mlt_consumer consumer,
+         st->avg_frame_rate = av_inv_q(c->time_base);
+         c->framerate = av_inv_q(c->time_base);
+ 
++        const void *configs = NULL;
++        if (codec && avcodec_get_supported_config(c, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, &configs, NULL) < 0) {
++            mlt_log_error(MLT_CONSUMER_SERVICE(consumer), "Failed to query video codec pixel formats\n");
++            return NULL;
++        }
++        const enum AVPixelFormat *supported_pix_fmts = configs;
+         // Default to the codec's first pix_fmt if possible.
+         c->pix_fmt = pix_fmt ? av_get_pix_fmt(pix_fmt)
+-                     : codec ? (codec->pix_fmts ? codec->pix_fmts[0] : AV_PIX_FMT_YUV422P)
++                     : codec ? (supported_pix_fmts ? supported_pix_fmts[0] : AV_PIX_FMT_YUV422P)
+                              : AV_PIX_FMT_YUV420P;
+ 
+         if (AV_PIX_FMT_VAAPI == c->pix_fmt) {
+@@ -1199,14 +1214,20 @@ static int open_video(mlt_properties properties,
+                          AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM);
+     }
+ 
+-    if (codec && codec->pix_fmts) {
+-        const enum AVPixelFormat *p = codec->pix_fmts;
++    const void *configs = NULL;
++    if (codec && avcodec_get_supported_config(video_enc, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, &configs, NULL) < 0) {
++        mlt_log_error(properties, "Failed to query video codec pixel formats\n");
++        return 0;
++    }
++    const enum AVPixelFormat *supported_pix_fmts = configs;
++    if (supported_pix_fmts) {
++        const enum AVPixelFormat *p = supported_pix_fmts;
+         for (; *p != -1; p++) {
+             if (*p == video_enc->pix_fmt)
+                 break;
+         }
+         if (*p == -1)
+-            video_enc->pix_fmt = codec->pix_fmts[0];
++            video_enc->pix_fmt = supported_pix_fmts[0];
+     }
+ 
+     const AVPixFmtDescriptor *srcDesc = av_pix_fmt_desc_get(video_enc->pix_fmt);
+diff --git a/src/modules/plus/ebur128/queue/sys/queue.h b/src/modules/plus/ebur128/queue/sys/queue.h
+index 21afeff..79c8bca 100644
+--- a/src/modules/plus/ebur128/queue/sys/queue.h
++++ b/src/modules/plus/ebur128/queue/sys/queue.h
+@@ -33,7 +33,14 @@
+ #ifndef _SYS_QUEUE_H_
+ #define	_SYS_QUEUE_H_
+ 
++#ifdef _MSC_VER
++#include <stddef.h>
++#ifndef __offsetof
++#define __offsetof(type, member) offsetof(type, member)
++#endif
++#else
+ #include <sys/cdefs.h>
++#endif
+ 
+ /*
+  * This file defines four types of data structures: singly-linked lists,

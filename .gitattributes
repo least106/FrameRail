@@ -1,0 +1,4 @@
+# Keep source, scripts and documentation consistent across Windows checkouts.
+* text=auto eol=lf
+# Unified diffs intentionally contain a space on empty context lines.
+dependencies/patches/*.patch text eol=lf whitespace=-blank-at-eol
