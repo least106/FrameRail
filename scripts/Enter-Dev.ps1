@@ -34,4 +34,5 @@ if (Test-Path -LiteralPath "$DepsPrefix\bin") {
     $env:MLT_REPOSITORY = "$MltPrefix\lib\mlt"
     $env:MLT_DATA = "$MltPrefix\share\mlt"
     $env:MLT_PROFILES_PATH = "$MltPrefix\share\mlt\profiles"
+    $env:LOCALCUT_FFMPEG_BIN = "$DepsPrefix\tools\ffmpeg"
 }

@@ -1,0 +1,126 @@
+#include "engine/Graph.h"
+#include "engine/Preview.h"
+#include "media/Probe.h"
+#include <QApplication>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QProcess>
+#include <QElapsedTimer>
+#include <QThread>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+using namespace cut;
+namespace {
+Asset probe(const QString& path)
+{
+    QProcess p;p.start(mediaTool("ffprobe"),{"-v","error","-show_streams","-show_format","-of","json",path});
+    require(p.waitForFinished(15000)&&p.exitCode()==0,"测试 ffprobe 失败："+QString::fromUtf8(p.readAllStandardError()));
+    return parseProbe(p.readAllStandardOutput(),path);
+}
+QImage frame(Graph& graph,int position)
+{
+    require(graph.root->seek(position)==0,"测试 seek 失败。");
+    auto f=std::unique_ptr<Mlt::Frame>(graph.root->get_frame());require(f&&f->is_valid(),"未读取到视频帧。");
+    auto format=mlt_image_rgb;int w=graph.profile.width(),h=graph.profile.height();
+    const auto* data=f->get_image(format,w,h);require(data&&format==mlt_image_rgb,"测试图像格式无效。");
+    return QImage(data,w,h,w*3,QImage::Format_RGB888).copy();
+}
+std::vector<float> audio(Graph& graph,int position)
+{
+    graph.root->seek(position);auto f=std::unique_ptr<Mlt::Frame>(graph.root->get_frame());require(f&&f->is_valid(),"未读取到音频帧。");
+    auto format=mlt_audio_f32le;int rate=48000,channels=2,samples=1600;
+    const auto* data=static_cast<float*>(f->get_audio(format,rate,channels,samples));
+    require(data&&format==mlt_audio_f32le&&channels==2&&rate==48000&&samples==1600,"音频样本布局/数量错误。");
+    return {data,data+samples*channels};
+}
+double rms(const std::vector<float>& data){double v=0;for(auto x:data)v+=x*x;return std::sqrt(v/data.size());}
+void pass(const char* text){std::printf("PASS: %s\n",text);std::fflush(stdout);}
+Project sequence(const QDir& dir,const QStringList& names)
+{
+    Project p;int at=0;
+    for(const auto& name:names){auto a=probe(dir.filePath(name));p.assets.push_back(a);if(a.videoIndex()>=0){p.insert(a.id,{at},Track::Video,a.audioIndex());at=p.length().value;}else p.insert(a.id,{60},Track::External,a.audioIndex());}
+    p.validate();return p;
+}
+PreviewFrame awaitFrame(Preview& preview,int position,int timeout=15000)
+{
+    QElapsedTimer clock;clock.start();
+    while(clock.elapsed()<timeout){auto f=preview.latest();require(f.error.isEmpty(),f.error);if(!f.image.isNull()&&f.position==position)return f;QCoreApplication::processEvents();QThread::msleep(5);}
+    require(false,"预览等待指定帧超时。");return {};
+}
+}
+int main(int argc,char** argv)
+{
+    QApplication app(argc,argv);
+    try {
+        Runtime runtime;require(argc>=2,"缺少媒体测试目录。");const QDir dir(QString::fromLocal8Bit(argv[1]));
+        auto p=sequence(dir,{"s1.mkv","s2.mkv","s3.wav"});require(p.length().value==240,"双片段时长不正确。");
+        auto base=projectGraph(p);auto left=frame(*base,119),right=frame(*base,120);
+        require(left.pixelColor(30,30).red()>200&&right.pixelColor(30,30).blue()>200,"跨切点来源不正确。");
+        auto sourceA=sourceGraph(p.assets[0].path),sourceB=sourceGraph(p.assets[1].path);
+        require(left==frame(*sourceA,119)&&right==frame(*sourceB,0),"切点没有对应源素材最后/第一帧。");
+        require(left!=frame(*base,118)&&right!=frame(*base,121),"合成样本缺少用于检查重复帧的动态内容。");
+        pass("timeline cut 119/120 and 240-frame duration");
+        {
+            auto multi=probe(dir.filePath("多音流 44k.mkv"));
+            require(multi.streams.size()==3&&multi.streams[2].sampleRate==44100&&multi.streams[2].language=="zho","多音流元数据错误。");
+            Project selected;selected.assets.push_back(multi);selected.insert(multi.id,{0},Track::Video,2);
+            auto selectedGraph=projectGraph(selected);auto signal=audio(*selectedGraph,15);
+            int crossings=0;for(size_t i=2;i<signal.size();i+=2)if(signal[i-2]<=0&&signal[i]>0)++crossings;
+            require(crossings>=32&&crossings<=34,"选择第二音频流/44.1k 重采样错误，应为 990 Hz。");
+            auto noAudio=sequence(dir,{"silent-video.mkv"});auto noAudioGraph=projectGraph(noAudio);
+            require(noAudio.clips.size()==1&&rms(audio(*noAudioGraph,0))<1e-8,"无音轨素材没有产生静音。");
+            pass("Unicode paths, selected second audio stream, 44.1k resampling and video-only input");
+        }
+        p.range=Range{{90},{150}};p.effect(Track::Video,std::nullopt,EffectKind::Crop,.1,.1);
+        auto cropped=projectGraph(p);
+        for(int at:{89,150,239})require(frame(*base,at)==frame(*cropped,at),"范围外视频受到影响。");
+        for(int at:{90,119,120,149}){auto image=frame(*cropped,at);auto border=image.pixelColor(30,30);require(border.red()<8&&border.green()<8&&border.blue()<8,"范围裁剪未按边界生效。");}
+        pass("crop boundaries [90,150), both sides of cut, outside pixels identical");
+        auto half=projectGraph(p,true);auto halfFrame=frame(*half,120);require(halfFrame.size()==QSize(960,540)&&halfFrame.pixelColor(15,15).blue()<8,"半尺寸预览的范围裁剪不一致。");
+        pass("half preview geometry");
+        auto single=sequence(dir,{"s1.mkv","s2.mkv","s3.wav"});single.range=Range{{0},{1}};single.effect(Track::Video,std::nullopt,EffectKind::Crop,.1,.1);
+        auto singleGraph=projectGraph(single);require(frame(*singleGraph,0).pixelColor(30,30).red()<8,"首帧范围效果未生效。");
+        for(int at:{1,30,119,120})require(frame(*singleGraph,at)==frame(*base,at),"首帧单帧效果越界。");
+        single.range=Range{{120},{121}};single.effect(Track::Video,std::nullopt,EffectKind::Crop,.1,.1);auto secondSingle=projectGraph(single);
+        require(frame(*secondSingle,120).pixelColor(30,30).blue()<8&&frame(*secondSingle,121)==frame(*base,121),"第二素材首帧效果越界。");
+        pass("single-frame effects at source frame zero do not leak");
+        auto zoom=p;for(auto& c:zoom.clips)c.effects.clear();zoom.effect(Track::Video,std::nullopt,EffectKind::Zoom,1,1.5);
+        auto zoomed=projectGraph(zoom);require(frame(*base,89)==frame(*zoomed,89)&&frame(*base,150)==frame(*zoomed,150),"缩放越界。");require(frame(*base,149)!=frame(*zoomed,149),"缩放没有改变范围内画面。");
+        pass("zoom keyframes and range protection");
+        auto original=p;original.tracks[2].muted=true;auto a1=projectGraph(original);
+        auto external=p;external.tracks[1].muted=true;auto a2=projectGraph(external);
+        const auto total=audio(*base,100),one=audio(*a1,100),two=audio(*a2,100);
+        require(rms(one)>.01&&rms(two)>.01,"混音缺少活动轨道。");
+        double error=0;for(size_t i=0;i<total.size();++i)error=std::max(error,std::abs(double(total[i]-one[i]-two[i])));
+        require(error<.0001,"混音并非线性相加。");pass("A1+A2 PCM mixing within 1e-4 amplitude");
+        auto fade=p;fade.effect(Track::External,std::nullopt,EffectKind::Volume,0,1);auto faded=projectGraph(fade);
+        for(int at:{89,150}){auto expect=audio(*base,at);auto actual=audio(*faded,at);double diff=0;for(size_t i=0;i<actual.size();++i)diff=std::max(diff,std::abs(double(actual[i]-expect[i])));require(diff<.0001,"范围外音量被改变。");}
+        auto fadeOnly=fade;fadeOnly.tracks[1].muted=true;auto fadeOnlyGraph=projectGraph(fadeOnly);auto fadeSignal=audio(*fadeOnlyGraph,90);
+        auto freshOriginal=projectGraph(original);auto freshFade=projectGraph(fade);
+        auto startFade=audio(*freshFade,90),startOriginal=audio(*freshOriginal,90);double fadeError=0;for(size_t i=0;i<startFade.size();++i)fadeError=std::max(fadeError,std::abs(double(startFade[i]-startOriginal[i])));std::printf("fade max error %.9f RMS %.9f original %.9f external %.9f\n",fadeError,rms(startFade),rms(startOriginal),rms(fadeSignal));require(fadeError<.0001&&rms(fadeSignal)<1e-8,"淡入起点并非静音。");
+        pass("volume range protection and exact silence at fade start");
+        auto solo=p;solo.tracks[2].solo=true;auto soloGraph=projectGraph(solo);require(std::abs(rms(audio(*soloGraph,100))-rms(two))<.0001,"独奏选择错误。");
+        solo.tracks[2].muted=true;auto silent=projectGraph(solo);require(rms(audio(*silent,100))<1e-8,"静音未优先于独奏。");pass("solo and mute precedence");
+        p.save(dir.filePath("test-project.json"));auto restored=Project::load(dir.filePath("test-project.json"));auto loaded=projectGraph(restored);require(frame(*cropped,120)==frame(*loaded,120),"工程恢复后画面变化。");
+        pass("project save/load render identity");
+        auto end=std::find_if(p.clips.begin(),p.clips.end(),[](const auto& c){return c.track==Track::Video;});const auto id=end->id;
+        auto edited=p;edited.split(id,{60});edited.validate();auto splitGraph=projectGraph(edited);require(frame(*cropped,90)==frame(*splitGraph,90),"分割后效果归属变化。");
+        edited.remove(id);edited.validate();auto deleted=projectGraph(edited);require(frame(*deleted,30).pixelColor(30,30).red()<8,"普通删除未保留黑帧空隙。");pass("split source anchors and deletion gap");
+        QJsonArray latency;
+        {Preview preview;preview.setGraph([p]{return projectGraph(p,true);},0,false);auto first=awaitFrame(preview,0);latency.append(first.requestMs);
+            for(int at:{119,120,89,150,30,200}){preview.transport(at,false);latency.append(awaitFrame(preview,at).requestMs);}
+            for(int i=0;i<100;++i)preview.transport(i,false);preview.transport(180,false);awaitFrame(preview,180);
+            preview.setGraph([edited]{return projectGraph(edited,true);},30,true);awaitFrame(preview,30);preview.shutdown();
+        }pass("seek latest request, active graph replacement and shutdown");
+        QJsonObject report{{"syntheticPassed",true},{"seekMilliseconds",latency},{"pcmMixMaxError",error},{"profile","1920x1080 30/1 BT709 SDR 8-bit 48000 stereo"}};
+        if(QFileInfo::exists(dir.filePath("real-a.mkv"))){auto real=sequence(dir,{"real-a.mkv","real-b.mkv","real-audio.wav"});real.range=Range{{30},{90}};real.effect(Track::Video,std::nullopt,EffectKind::Zoom,1,1.2);real.effect(Track::External,std::nullopt,EffectKind::Volume,.2,.8);real.save(dir.filePath("real-project.json"));
+            auto graph=projectGraph(real,true);const int cut=real.clips[0].duration.value;auto f=frame(*graph,cut);require(!f.isNull(),"真实样本无法跨切点渲染。");
+            report["realCutFrame"]=cut;report["realLengthFrames"]=real.length().value;report["realSampleRms"]=rms(audio(*graph,cut));pass("real copied sample timeline + effects + audio");
+        }
+        QFile result(dir.filePath("media-results.json"));require(result.open(QIODevice::WriteOnly),"无法写入媒体测试记录。");result.write(QJsonDocument(report).toJson());return 0;
+    }catch(const std::exception& e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
+}

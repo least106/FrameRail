@@ -1,0 +1,95 @@
+#pragma once
+#include <QJsonObject>
+#include <QString>
+#include <QUuid>
+#include <array>
+#include <functional>
+#include <optional>
+#include <vector>
+
+namespace cut {
+struct Frame { int value = 0; auto operator<=>(const Frame&) const = default; };
+struct SourceTime { qint64 ticks = 0; auto operator<=>(const SourceTime&) const = default; };
+struct FrameRate { int numerator = 30, denominator = 1; };
+constexpr qint64 timebase = 90000;
+SourceTime frameTime(Frame frame, FrameRate rate = {});
+Frame floorFrame(SourceTime time, FrameRate rate = {});
+struct Range {
+    Frame start, end;
+    bool valid() const { return start.value >= 0 && end > start; }
+};
+enum class Track : int { Video = 0, Original = 1, External = 2 };
+enum class EffectKind : int { Zoom, Crop, Volume };
+using ClipId = QUuid;
+using AssetId = QUuid;
+struct Stream {
+    int index = -1;
+    bool video = false;
+    QString codec, language, name, layout, pixelFormat, colorSpace, transfer, primaries;
+    int width = 0, height = 0, channels = 0, sampleRate = 0;
+    QString rate, averageRate, sourceTimebase;
+};
+struct Asset {
+    AssetId id = QUuid::createUuid();
+    QString path;
+    SourceTime duration;
+    std::vector<Stream> streams;
+    int videoIndex() const;
+    int audioIndex() const;
+    const Stream& stream(int index) const;
+};
+struct Effect {
+    EffectKind kind = EffectKind::Zoom;
+    SourceTime start, end;
+    double first = 1, last = 1; // linear amplitude / scale; crop uses first as inset fraction
+    double value(SourceTime time) const;
+};
+struct Clip {
+    ClipId id = QUuid::createUuid();
+    AssetId asset;
+    Track track = Track::Video;
+    int stream = -1;
+    Frame start, duration;
+    SourceTime sourceIn;
+    QUuid link;
+    double gain = 1;
+    std::vector<Effect> effects;
+    Frame end() const { return {start.value + duration.value}; }
+};
+struct TrackState { bool muted = false, solo = false, locked = false; double gain = 1; };
+struct Project {
+    std::vector<Asset> assets;
+    std::vector<Clip> clips;
+    std::array<TrackState, 3> tracks;
+    std::optional<Range> range;
+    Frame length() const;
+    const Asset& asset(const AssetId& id) const;
+    const Clip& clip(const ClipId& id) const;
+    Clip& clip(const ClipId& id);
+    void validate() const;
+    void insert(const AssetId& id, Frame at, Track target, int audioStream);
+    void move(const ClipId& id, Frame at);
+    void trim(const ClipId& id, Frame newStart, Frame newEnd);
+    void split(const ClipId& id, Frame at);
+    void remove(const ClipId& id);
+    void toggleLink(const ClipId& id);
+    void effect(Track target, std::optional<ClipId> selected, EffectKind kind, double first, double last);
+    void save(const QString& file) const;
+    static Project load(const QString& file);
+    QJsonObject json(const QString& directory) const;
+    static Project fromJson(const QJsonObject& json, const QString& directory);
+private:
+    std::vector<ClipId> linked(const ClipId& id) const;
+};
+// Commands are transactional snapshots. A failed validation leaves current and history untouched.
+class History {
+public:
+    Project project;
+    void apply(const std::function<void(Project&)>& edit);
+    bool undo();
+    bool redo();
+    void reset(Project value = {});
+private:
+    std::vector<Project> undo_, redo_;
+};
+}

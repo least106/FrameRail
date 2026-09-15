@@ -1,0 +1,146 @@
+#include "Graph.h"
+#include <stdexcept>
+#include <algorithm>
+#include <QFileInfo>
+#include <cmath>
+
+namespace cut {
+void require(bool ok, const QString& message)
+{
+    if (!ok) throw std::runtime_error(message.toUtf8().constData());
+}
+Runtime::Runtime()
+{
+    const auto path = qgetenv("MLT_REPOSITORY");
+    require(!path.isEmpty(), "请通过 scripts/Run-Prototype.ps1 启动：缺少 MLT_REPOSITORY。");
+    require(Mlt::Factory::init(path.constData()) != nullptr, "MLT 初始化失败。");
+}
+Runtime::~Runtime() { Mlt::Factory::close(); }
+Graph::Graph(bool half)
+{
+    profile.set_width(half ? 960 : 1920);
+    profile.set_height(half ? 540 : 1080);
+    profile.set_frame_rate(30, 1);
+    profile.set_sample_aspect(1, 1);
+    profile.set_display_aspect(16, 9);
+    profile.set_progressive(1);
+    profile.set_colorspace(709);
+    profile.set_explicit(1);
+}
+std::unique_ptr<Graph> sourceGraph(const QString& path, bool half)
+{
+    auto graph = std::make_unique<Graph>(half);
+    graph->root = std::make_unique<Mlt::Producer>(graph->profile, "loader", path.toUtf8().constData());
+    require(graph->root->is_valid(), "无法打开媒体：" + path);
+    graph->root->set("eof", "pause");
+    return graph;
+}
+namespace {
+void attach(Mlt::Producer& producer, Mlt::Filter& filter)
+{
+    require(filter.is_valid() && producer.attach(filter)==0,"MLT 效果插件创建或连接失败。");
+}
+void gain(Mlt::Profile& profile, Mlt::Producer& producer, double value)
+{
+    if(value==1)return;
+    Mlt::Filter f(profile,"volume");
+    require(f.is_valid(),"音量插件不可用。");
+    f.set("max_gain","0");
+    // The installed volume plugin's gain/end are linear amplitude; 'level'
+    // animates dB. Keep the model's linear semantics, including exact silence.
+    f.set("gain",QString::number(value,'g',16).toUtf8().constData());
+    attach(producer,f);
+}
+void effects(Mlt::Profile& profile, Mlt::Producer& producer,const Clip& clip)
+{
+    for(const auto& e:clip.effects) {
+        const int first=floorFrame(e.start).value, last=floorFrame(e.end).value-1;
+        if(e.end<=clip.sourceIn || e.start.ticks>=clip.sourceIn.ticks+frameTime(clip.duration).ticks)continue;
+        Mlt::Filter f(profile,e.kind==EffectKind::Zoom?"affine":e.kind==EffectKind::Crop?"qtcrop":"volume");
+        require(f.is_valid(),"范围效果插件不可用。");
+        f.set_in_and_out(first,last);
+        if(e.kind==EffectKind::Zoom) {
+            f.set("transition.distort",1); f.set("transition.fill",1);
+            f.set("transition.halign","center"); f.set("transition.valign","middle");
+            f.set("transition.b_scaled",1);
+            const auto rectangle=[&](double scale){return mlt_rect{profile.width()*(1-scale)/2,
+                profile.height()*(1-scale)/2,profile.width()*scale,profile.height()*scale,1};};
+            f.anim_set("transition.rect",rectangle(e.first),0,last-first+1);
+            if(last>first)f.anim_set("transition.rect",rectangle(e.last),last-first,last-first+1);
+        } else if(e.kind==EffectKind::Crop) {
+            f.set("rect",mlt_rect{profile.width()*e.first,profile.height()*e.first,
+                profile.width()*(1-2*e.first),profile.height()*(1-2*e.first),1});
+            f.set("color","#ff000000");
+        } else {
+            f.set("max_gain","0");
+            f.set("gain",QString::number(e.first,'g',16).toUtf8().constData());
+            if(last>first)f.set("end",QString::number(e.last,'g',16).toUtf8().constData());
+        }
+        attach(producer,f);
+    }
+}
+}
+std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
+{
+    project.validate();
+    auto g=std::make_unique<Graph>(half);
+    const int length=std::max(1,project.length().value);
+    auto tractor=std::make_unique<Mlt::Tractor>(g->profile);
+    require(tractor->is_valid(),"无法创建时间线合成图。");
+    Mlt::Producer background(g->profile,"color","black");
+    require(background.is_valid(),"MLT 黑帧背景不可用。");
+    background.set("length",length); background.set_in_and_out(0,length-1);
+    require(tractor->set_track(background,0)==0,"添加背景轨失败。");
+    const bool anySolo=project.tracks[1].solo || project.tracks[2].solo;
+    for(int t=0;t<3;++t) {
+        Mlt::Playlist playlist(g->profile); require(playlist.is_valid(),"创建轨道失败。");
+        playlist.set("hide",t==0?2:1);
+        std::vector<Clip> renderClips;
+        for(const auto& c:project.clips)if(int(c.track)==t){
+            // MLT out=0 means unbounded, not a one-frame interval. Isolate a
+            // source-frame-zero effect in a derived one-frame producer cut.
+            const bool isolate=c.sourceIn.ticks==0&&c.duration.value>1&&std::any_of(c.effects.begin(),c.effects.end(),[](const auto& e){return e.start.ticks==0&&e.end.ticks==3000;});
+            if(isolate){auto first=c;first.duration={1};renderClips.push_back(first);auto rest=c;rest.start.value++;rest.duration.value--;rest.sourceIn.ticks+=3000;renderClips.push_back(rest);}
+            else renderClips.push_back(c);
+        }
+        std::vector<const Clip*> ordered;
+        for(const auto& c:renderClips)ordered.push_back(&c);
+        std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a->start<b->start;});
+        int cursor=0;
+        for(const auto* c:ordered) {
+            if(c->start.value>cursor)require(playlist.blank(c->start.value-cursor-1)==0,"插入时间线空隙失败。");
+            const auto& asset=project.asset(c->asset);
+            require(QFileInfo::exists(asset.path),"素材丢失，请重定位："+asset.path);
+            Mlt::Producer producer(g->profile,"loader",asset.path.toUtf8().constData());
+            require(producer.is_valid(),"MLT 无法读取素材："+asset.path);
+            producer.set("audio_index",t==0?-1:c->stream);
+            producer.set("video_index",t==0?c->stream:-1);
+            producer.Mlt::Properties::clear("astream");
+            producer.Mlt::Properties::clear("vstream");
+            producer.set("set.test_audio",t==0?1:0);
+            producer.set("set.test_image",t==0?0:1);
+            producer.set("threads",2);
+            effects(g->profile,producer,*c);
+            if(t>0)gain(g->profile,producer,c->gain);
+            const int in=floorFrame(c->sourceIn).value;
+            require(playlist.append(producer,in,in+c->duration.value-1)==0,"拼接片段失败。");
+            cursor=c->end().value;
+        }
+        if(cursor<length)require(playlist.blank(length-cursor-1)==0,"补齐轨道失败。");
+        if(t>0) {
+            const auto& state=project.tracks[t];
+            const bool audible=!state.muted && (!anySolo||state.solo);
+            gain(g->profile,playlist,audible?state.gain:0);
+        }
+        require(tractor->set_track(playlist,t+1)==0,"连接时间线轨道失败。");
+        if(t>0) {
+            Mlt::Transition mix(g->profile,"mix"); require(mix.is_valid(),"MLT 混音插件不可用。");
+            mix.set("always_active",1); mix.set("sum",1); mix.set("start",1.0);
+            mix.set("accepts_blanks",1); mix.set_in_and_out(0,length-1);
+            tractor->plant_transition(mix,0,t+1);
+        }
+    }
+    tractor->refresh(); tractor->set_in_and_out(0,length-1); tractor->set("eof","pause");
+    g->root=std::move(tractor); return g;
+}
+}
