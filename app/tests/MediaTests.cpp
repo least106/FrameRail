@@ -71,6 +71,10 @@ int main(int argc,char** argv)
             auto selectedGraph=projectGraph(selected);auto signal=audio(*selectedGraph,15);
             int crossings=0;for(size_t i=2;i<signal.size();i+=2)if(signal[i-2]<=0&&signal[i]>0)++crossings;
             require(crossings>=32&&crossings<=34,"选择第二音频流/44.1k 重采样错误，应为 990 Hz。");
+            Project audioOnly;audioOnly.assets.push_back(multi);audioOnly.insert(multi.id,{30},Track::External,2);auto audioOnlyGraph=projectGraph(audioOnly);
+            require(audioOnly.clips.size()==1&&rms(audio(*audioOnlyGraph,29))<1e-8,"仅音频插入改变了目标起点外的内容。");
+            auto isolated=audio(*audioOnlyGraph,45);int isolatedCrossings=0;for(size_t i=2;i<isolated.size();i+=2)if(isolated[i-2]<=0&&isolated[i]>0)++isolatedCrossings;
+            require(isolatedCrossings>=32&&isolatedCrossings<=34,"仅音频放置没有使用第二音频流。");
             auto noAudio=sequence(dir,{"silent-video.mkv"});auto noAudioGraph=projectGraph(noAudio);
             require(noAudio.clips.size()==1&&rms(audio(*noAudioGraph,0))<1e-8,"无音轨素材没有产生静音。");
             pass("Unicode paths, selected second audio stream, 44.1k resampling and video-only input");
@@ -110,6 +114,34 @@ int main(int argc,char** argv)
         auto end=std::find_if(p.clips.begin(),p.clips.end(),[](const auto& c){return c.track==Track::Video;});const auto id=end->id;
         auto edited=p;edited.split(id,{60});edited.validate();auto splitGraph=projectGraph(edited);require(frame(*cropped,90)==frame(*splitGraph,90),"分割后效果归属变化。");
         edited.remove(id);edited.validate();auto deleted=projectGraph(edited);require(frame(*deleted,30).pixelColor(30,30).red()<8,"普通删除未保留黑帧空隙。");pass("split source anchors and deletion gap");
+        {
+            // Compare PCM delivered by the actual SDL consumer after warm
+            // resume, backward/forward seek and live mix changes.
+            auto checkPlayback=[&](const Project& project){
+                Preview preview(true);auto factory=[project]{return projectGraph(project,true);};preview.setGraph(factory,0,false);awaitFrame(preview,0);
+                auto reference=projectGraph(project,true);std::vector<std::vector<float>> expected;
+                for(int f=0;f<project.length().value;++f)expected.push_back(audio(*reference,f));
+                for(int at:{0,3,90,30,120,60}){
+                    preview.transport(at,true);const auto f=awaitFrame(preview,at);require(f.audio.size()==expected[at].size(),"播放回调缺少 PCM。");
+                    double error=0;for(size_t i=0;i<f.audio.size();++i)error=std::max(error,std::abs(double(f.audio[i]-expected[at][i])));
+                    std::printf("resume PCM frame %d max %.9f\n",at,error);require(error<.001,"恢复/定位后的声音与线性播放不一致。");
+                    preview.transport(at,false);awaitFrame(preview,at);
+                }
+                auto muted=project;muted.tracks[1].muted=muted.tracks[2].muted=true;
+                preview.updateAudio(muted,[muted]{return projectGraph(muted,true);},90,true);auto silence=awaitFrame(preview,90);require(rms(silence.audio)<1e-8,"动态静音后还在播放旧声音。");
+                preview.updateAudio(project,factory,90,true);auto restored=awaitFrame(preview,90);require(rms(restored.audio)>.001,"取消静音后没有恢复声音。");
+                auto controls=project;controls.tracks[2].solo=true;controls.tracks[2].gain=.4;
+                for(auto& c:controls.clips)if(c.track==Track::External)c.gain=.5;
+                preview.updateAudio(controls,[controls]{return projectGraph(controls,true);},90,true);auto adjusted=awaitFrame(preview,90);
+                auto fresh=projectGraph(controls,true);auto target=audio(*fresh,90);double controlError=0;
+                for(size_t i=0;i<target.size();++i)controlError=std::max(controlError,std::abs(double(target[i]-adjusted.audio[i])));
+                require(controlError<.001,"动态独奏/轨道与片段增益不同于新图。");
+                require(preview.graphBuildCount()==1,"播放或音频参数更新重建了媒体图。");
+            };
+            checkPlayback(p);
+            if(QFileInfo::exists(dir.filePath("real-a.mkv")))checkPlayback(sequence(dir,{"real-a.mkv","real-b.mkv","real-audio.wav"}));
+            pass("SDL delivered PCM after resume, seek and dynamic mute; one retained graph");
+        }
         QJsonArray latency;
         {Preview preview;preview.setGraph([p]{return projectGraph(p,true);},0,false);auto first=awaitFrame(preview,0);latency.append(first.requestMs);
             for(int at:{119,120,89,150,30,200}){preview.transport(at,false);latency.append(awaitFrame(preview,at).requestMs);}

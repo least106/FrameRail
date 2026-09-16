@@ -85,6 +85,48 @@ const Clip& Project::clip(const ClipId& id) const
     require(it != clips.end(), "片段不存在。"); return *it;
 }
 Clip& Project::clip(const ClipId& id) { return const_cast<Clip&>(std::as_const(*this).clip(id)); }
+const Marker& Project::marker(const MarkerId& id) const
+{
+    auto it=std::find_if(markers.begin(),markers.end(),[&](const auto& m){return m.id==id;});
+    require(it!=markers.end(),"标记不存在。");return *it;
+}
+void Project::moveMarker(const MarkerId& id, Frame position)
+{
+    const_cast<Marker&>(marker(id)).position=position;
+}
+void Project::removeMarker(const MarkerId& id)
+{
+    marker(id);std::erase_if(markers,[&](const auto& m){return m.id==id;});
+}
+void Project::markerRange(const std::vector<MarkerId>& ids,int edge,Track target,std::optional<ClipId> selected)
+{
+    require(index(target)>=0&&index(target)<3,"请选择有效目标轨道。");
+    require(!tracks[index(target)].locked,"目标轨道已锁定。");
+    require((edge==0&&ids.size()==2&&ids[0]!=ids[1])||((edge==-1||edge==1)&&ids.size()==1),"请选择两个标记，或选择一个标记并指定目标起止边界。");
+    Range extent{{maximumFrames},{0}};
+    if(selected){const auto& c=clip(*selected);require(c.track==target,"所选片段不属于目标轨道。");extent={c.start,c.end()};}
+    else for(const auto& c:clips)if(c.track==target){extent.start=std::min(extent.start,c.start);extent.end=std::max(extent.end,c.end());}
+    require(extent.valid(),"目标轨道为空，请选择片段或含内容的轨道。");
+    const Frame a=marker(ids[0]).position;
+    require(a<=length(),"标记超出当前序列，请先移动标记。");
+    Range result;
+    if(edge==0){const Frame b=marker(ids[1]).position;require(b<=length(),"标记超出当前序列，请先移动标记。");result={std::min(a,b),std::max(a,b)};}
+    else result=edge<0?Range{extent.start,a}:Range{a,extent.end};
+    require(result.valid()&&result.end<=length(),"标记与目标边界未形成有效范围。");
+    require(result.start<extent.end&&result.end>extent.start,"范围与指定目标没有交集。");
+    range=result;
+}
+bool Project::sameRender(const Project& other,bool ignoreAudioControls) const
+{
+    if(clips.size()!=other.clips.size())return false;
+    for(size_t i=0;i<clips.size();++i){auto a=clips[i],b=other.clips[i];
+        a.link={};b.link={};
+        if(ignoreAudioControls&&a.track!=Track::Video){a.gain=1;b.gain=1;}
+        if(a!=b||asset(a.asset)!=other.asset(b.asset))return false;
+    }
+    if(!ignoreAudioControls)for(int t=1;t<3;++t){auto a=tracks[t],b=other.tracks[t];a.locked=false;b.locked=false;if(a!=b)return false;}
+    return true;
+}
 void Project::validate() const
 {
     require(assets.size() <= 1000 && clips.size() <= 10000, "原型工程大小超出支持范围。");
@@ -128,7 +170,7 @@ void Project::validate() const
         std::vector<const Clip*> ordered;
         for (const auto& c : clips) if (index(c.track) == track) ordered.push_back(&c);
         std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) { return a->start < b->start; });
-        for (size_t i = 1; i < ordered.size(); ++i) require(ordered[i - 1]->end() <= ordered[i]->start, "同一轨道的片段不能重叠。");
+        for (size_t i = 1; i < ordered.size(); ++i) require(ordered[i - 1]->end() <= ordered[i]->start, "目标区间已有片段，不能重叠。当前仅有 V1/A1/A2，请选择已有空闲轨道或位置；本阶段尚不能新增音轨。");
     }
     for (const auto& c : clips) if (!c.link.isNull()) {
         std::vector<const Clip*> group;
@@ -139,6 +181,8 @@ void Project::validate() const
                 && a.asset == b.asset && a.start == b.start && a.duration == b.duration && a.sourceIn == b.sourceIn, "音视频链接的源或时间不一致。");
     }
     if (range) require(range->valid() && range->end <= length(), "入出点超出当前序列。");
+    ids.clear();require(markers.size()<=10000,"标记数量超过上限。");
+    for(const auto& m:markers)require(!m.id.isNull()&&ids.insert(m.id).second&&m.position.value>=0&&m.position.value<=maximumFrames&&m.name.size()<=256,"标记 ID、位置或名称无效。");
 }
 std::vector<ClipId> Project::linked(const ClipId& id) const
 {
@@ -152,6 +196,7 @@ std::vector<ClipId> Project::linked(const ClipId& id) const
 void Project::insert(const AssetId& id, Frame at, Track target, int audioStream)
 {
     const auto& a = asset(id);
+    require(index(target)>=0&&index(target)<3,"目标轨道不存在；当前仅支持 V1/A1/A2。");
     require(!tracks[index(target)].locked, "目标轨道已锁定。");
     Clip c; c.asset = id; c.track = target; c.start = at; c.duration = floorFrame(a.duration);
     c.stream = target == Track::Video ? a.videoIndex() : audioStream;
@@ -238,7 +283,7 @@ void Project::effect(Track target, std::optional<ClipId> selected, EffectKind ki
 }
 QJsonObject Project::json(const QString& directory) const
 {
-    QJsonArray aa, cc, tt;
+    QJsonArray aa, cc, tt, mm;
     for (const auto& a : assets) {
         QJsonArray ss;
         for (const auto& s : a.streams) ss.append(QJsonObject{{"index",s.index},{"video",s.video},{"codec",s.codec},
@@ -256,14 +301,15 @@ QJsonObject Project::json(const QString& directory) const
             {"link",c.link.toString()},{"gain",c.gain},{"effects",ee}});
     }
     for (const auto& t : tracks) tt.append(QJsonObject{{"muted",t.muted},{"solo",t.solo},{"locked",t.locked},{"gain",t.gain}});
-    QJsonObject result{{"version",1},{"timebase",timebase},{"fpsNum",30},{"fpsDen",1},{"width",1920},{"height",1080},
-                       {"color","SDR-BT709-8"},{"assets",aa},{"clips",cc},{"tracks",tt}};
+    for(const auto& m:markers)mm.append(QJsonObject{{"id",m.id.toString()},{"position",m.position.value},{"name",m.name}});
+    QJsonObject result{{"version",2},{"timebase",timebase},{"fpsNum",30},{"fpsDen",1},{"width",1920},{"height",1080},
+                       {"color","SDR-BT709-8"},{"assets",aa},{"clips",cc},{"tracks",tt},{"markers",mm}};
     if (range) result["range"] = QJsonObject{{"start",range->start.value},{"end",range->end.value}};
     return result;
 }
 Project Project::fromJson(const QJsonObject& object, const QString& directory)
 {
-    require(integer(object,"version",1,1) == 1, "不支持的工程版本。");
+    const auto version=integer(object,"version",1,2);
     integer(object,"timebase",timebase,timebase); integer(object,"fpsNum",30,30); integer(object,"fpsDen",1,1);
     integer(object,"width",1920,1920); integer(object,"height",1080,1080);
     require(string(object,"color") == "SDR-BT709-8", "不支持的工程色彩配置。");
@@ -301,6 +347,7 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
     auto tracks = array(object,"tracks"); require(tracks.size()==3,"工程应包含 V1/A1/A2 三条轨道。");
     for (int i=0;i<3;++i) { auto t=tracks[i].toObject(); p.tracks[i]={boolean(t,"muted"),boolean(t,"solo"),boolean(t,"locked"),real(t,"gain")}; }
     if (object.contains("range")) { auto r=object["range"].toObject(); p.range=Range{{int(integer(r,"start",0,maximumFrames))},{int(integer(r,"end",1,maximumFrames))}}; }
+    if(version>=2)for(const auto& item:array(object,"markers")){const auto m=item.toObject();p.markers.push_back({QUuid(string(m,"id")),{int(integer(m,"position",0,maximumFrames))},string(m,"name")});}
     p.validate(); return p;
 }
 void Project::save(const QString& file) const
@@ -319,11 +366,11 @@ Project Project::load(const QString& file)
     require(error.error==QJsonParseError::NoError && document.isObject(),"工程 JSON 损坏："+error.errorString());
     return fromJson(document.object(),QFileInfo(file).absolutePath());
 }
-void History::apply(const std::function<void(Project&)>& edit)
+bool History::apply(const std::function<void(Project&)>& edit)
 {
-    auto next=project; edit(next); next.validate(); undo_.push_back(project);
+    auto next=project; edit(next); next.validate(); if(next==project)return false;undo_.push_back(project);
     if(undo_.size()>32) undo_.erase(undo_.begin());
-    project=std::move(next); redo_.clear();
+    project=std::move(next); redo_.clear();return true;
 }
 bool History::undo() { if(undo_.empty())return false; redo_.push_back(project); project=std::move(undo_.back()); undo_.pop_back(); return true; }
 bool History::redo() { if(redo_.empty())return false; undo_.push_back(project); project=std::move(redo_.back()); redo_.pop_back(); return true; }

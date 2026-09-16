@@ -17,7 +17,11 @@ public:
 struct Graph {
     Mlt::Profile profile;
     std::unique_ptr<Mlt::Producer> root;
+    struct AudioControl { ClipId clip; int track; std::unique_ptr<Mlt::Filter> filter; };
+    std::vector<AudioControl> audioControls;
     explicit Graph(bool half = false);
+    // Only call with the consumer stopped and all frame readers joined.
+    void updateAudio(const Project& project);
 };
 std::unique_ptr<Graph> sourceGraph(const QString& path, bool half = false);
 std::unique_ptr<Graph> projectGraph(const Project& project, bool half = false);

@@ -40,9 +40,8 @@ void attach(Mlt::Producer& producer, Mlt::Filter& filter)
 {
     require(filter.is_valid() && producer.attach(filter)==0,"MLT 效果插件创建或连接失败。");
 }
-void gain(Mlt::Profile& profile, Mlt::Producer& producer, double value)
+std::unique_ptr<Mlt::Filter> gain(Mlt::Profile& profile, Mlt::Producer& producer, double value)
 {
-    if(value==1)return;
     Mlt::Filter f(profile,"volume");
     require(f.is_valid(),"音量插件不可用。");
     f.set("max_gain","0");
@@ -50,6 +49,7 @@ void gain(Mlt::Profile& profile, Mlt::Producer& producer, double value)
     // animates dB. Keep the model's linear semantics, including exact silence.
     f.set("gain",QString::number(value,'g',16).toUtf8().constData());
     attach(producer,f);
+    return std::make_unique<Mlt::Filter>(f);
 }
 void effects(Mlt::Profile& profile, Mlt::Producer& producer,const Clip& clip)
 {
@@ -121,7 +121,7 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
             producer.set("set.test_image",t==0?0:1);
             producer.set("threads",2);
             effects(g->profile,producer,*c);
-            if(t>0)gain(g->profile,producer,c->gain);
+            if(t>0)g->audioControls.push_back({c->id,t,gain(g->profile,producer,c->gain)});
             const int in=floorFrame(c->sourceIn).value;
             require(playlist.append(producer,in,in+c->duration.value-1)==0,"拼接片段失败。");
             cursor=c->end().value;
@@ -130,7 +130,7 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
         if(t>0) {
             const auto& state=project.tracks[t];
             const bool audible=!state.muted && (!anySolo||state.solo);
-            gain(g->profile,playlist,audible?state.gain:0);
+            g->audioControls.push_back({{},t,gain(g->profile,playlist,audible?state.gain:0)});
         }
         require(tractor->set_track(playlist,t+1)==0,"连接时间线轨道失败。");
         if(t>0) {
@@ -142,5 +142,14 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
     }
     tractor->refresh(); tractor->set_in_and_out(0,length-1); tractor->set("eof","pause");
     g->root=std::move(tractor); return g;
+}
+void Graph::updateAudio(const Project& project)
+{
+    const bool solo=project.tracks[1].solo||project.tracks[2].solo;
+    for(auto& control:audioControls){
+        const auto& state=project.tracks[control.track];
+        const double value=control.clip.isNull()?((!state.muted&&(!solo||state.solo))?state.gain:0):project.clip(control.clip).gain;
+        control.filter->set("gain",QString::number(value,'g',16).toUtf8().constData());
+    }
 }
 }

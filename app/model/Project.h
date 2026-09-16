@@ -16,6 +16,7 @@ SourceTime frameTime(Frame frame, FrameRate rate = {});
 Frame floorFrame(SourceTime time, FrameRate rate = {});
 struct Range {
     Frame start, end;
+    bool operator==(const Range&) const = default;
     bool valid() const { return start.value >= 0 && end > start; }
 };
 enum class Track : int { Video = 0, Original = 1, External = 2 };
@@ -23,6 +24,7 @@ enum class EffectKind : int { Zoom, Crop, Volume };
 using ClipId = QUuid;
 using AssetId = QUuid;
 struct Stream {
+    bool operator==(const Stream&) const = default;
     int index = -1;
     bool video = false;
     QString codec, language, name, layout, pixelFormat, colorSpace, transfer, primaries;
@@ -30,6 +32,7 @@ struct Stream {
     QString rate, averageRate, sourceTimebase;
 };
 struct Asset {
+    bool operator==(const Asset&) const = default;
     AssetId id = QUuid::createUuid();
     QString path;
     SourceTime duration;
@@ -39,12 +42,14 @@ struct Asset {
     const Stream& stream(int index) const;
 };
 struct Effect {
+    bool operator==(const Effect&) const = default;
     EffectKind kind = EffectKind::Zoom;
     SourceTime start, end;
     double first = 1, last = 1; // linear amplitude / scale; crop uses first as inset fraction
     double value(SourceTime time) const;
 };
 struct Clip {
+    bool operator==(const Clip&) const = default;
     ClipId id = QUuid::createUuid();
     AssetId asset;
     Track track = Track::Video;
@@ -56,12 +61,27 @@ struct Clip {
     std::vector<Effect> effects;
     Frame end() const { return {start.value + duration.value}; }
 };
-struct TrackState { bool muted = false, solo = false, locked = false; double gain = 1; };
+struct TrackState { bool muted = false, solo = false, locked = false; double gain = 1; bool operator==(const TrackState&) const = default; };
+using MarkerId = QUuid;
+struct Marker {
+    MarkerId id = QUuid::createUuid();
+    Frame position;
+    QString name;
+    bool operator==(const Marker&) const = default;
+};
 struct Project {
+    bool operator==(const Project&) const = default;
     std::vector<Asset> assets;
     std::vector<Clip> clips;
     std::array<TrackState, 3> tracks;
     std::optional<Range> range;
+    std::vector<Marker> markers;
+    const Marker& marker(const MarkerId& id) const;
+    void moveMarker(const MarkerId& id, Frame position);
+    void removeMarker(const MarkerId& id);
+    // 0: two markers; -1/+1: one marker to target start/end.
+    void markerRange(const std::vector<MarkerId>& ids, int edge, Track target, std::optional<ClipId> selected);
+    bool sameRender(const Project& other, bool ignoreAudioControls = false) const;
     Frame length() const;
     const Asset& asset(const AssetId& id) const;
     const Clip& clip(const ClipId& id) const;
@@ -85,7 +105,7 @@ private:
 class History {
 public:
     Project project;
-    void apply(const std::function<void(Project&)>& edit);
+    bool apply(const std::function<void(Project&)>& edit);
     bool undo();
     bool redo();
     void reset(Project value = {});

@@ -2,6 +2,7 @@
 #include "media/Probe.h"
 #include <QtTest>
 #include <QMimeData>
+#include <QScrollBar>
 using namespace cut;
 class TimelineTests:public QObject {
     Q_OBJECT
@@ -11,6 +12,7 @@ private slots:
         QSignalSpy move(&timeline,&Timeline::moved),trim(&timeline,&Timeline::trimmed),seek(&timeline,&Timeline::seek);
         auto* view=timeline.viewport();QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,{280,60});QTest::mouseMove(view,{310,60});QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,{310,60});
         QCOMPARE(move.size(),1);QCOMPARE(move[0][1].toInt(),10);
+        timeline.setPosition(30); // Keep the playhead away from the trim handle.
         QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,{101,60});QTest::mouseMove(view,{131,60});QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,{131,60});
         QCOMPARE(trim.size(),1);QCOMPARE(trim[0][1].toInt(),10);QCOMPARE(trim[0][2].toInt(),120);
         QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,{458,60});QTest::mouseMove(view,{428,60});QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,{428,60});
@@ -21,6 +23,22 @@ private slots:
         QSignalSpy drop(&timeline,&Timeline::assetDropped);const auto id=QUuid::createUuid();QMimeData mime;mime.setData("application/x-localcut-asset",id.toString().toUtf8());
         QDragEnterEvent enter({280,190},Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QCoreApplication::sendEvent(timeline.viewport(),&enter);QVERIFY(enter.isAccepted());
         QDropEvent event(QPointF(280,190),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QCoreApplication::sendEvent(timeline.viewport(),&event);QCOMPARE(drop.size(),1);QCOMPARE(drop[0][0].toUuid(),id);QCOMPARE(drop[0][1].toInt(),60);QCOMPARE(drop[0][2].toInt(),2);
+    }
+    void headPriorityAndFollow(){Project p;Asset a;a.path="sample.mp4";a.duration={3600000};Stream v;v.index=0;v.video=true;a.streams={v};p.assets={a};p.insert(a.id,{0},Track::Video,-1);
+        Timeline timeline;timeline.resize(900,280);timeline.setProject(&p);timeline.setPosition(60);timeline.show();QVERIFY(QTest::qWaitForWindowExposed(&timeline));
+        QSignalSpy move(&timeline,&Timeline::moved),trim(&timeline,&Timeline::trimmed),seek(&timeline,&Timeline::seek);auto* view=timeline.viewport();
+        QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,{283,60});QTest::mouseMove(view,{370,190});QVERIFY(timeline.pending());QCOMPARE(seek.last()[0].toInt(),90);
+        QTest::mouseMove(view,{view->width()-2,190});QTest::qWait(180);QVERIFY(timeline.horizontalScrollBar()->value()>0);
+        QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,{view->width()-2,190});const int scroll=timeline.horizontalScrollBar()->value();QTest::qWait(120);QCOMPARE(timeline.horizontalScrollBar()->value(),scroll);QCOMPARE(move.size(),0);QCOMPARE(trim.size(),0);
+        timeline.setPosition(seek.last()[0].toInt());QVERIFY(!timeline.pending());
+        timeline.horizontalScrollBar()->setValue(0);QVERIFY(!timeline.following());timeline.setPosition(800,true);QCOMPARE(timeline.horizontalScrollBar()->value(),0);
+        timeline.resumeFollow();QVERIFY(timeline.following());QVERIFY(timeline.horizontalScrollBar()->value()>1000);
+        timeline.setPosition(0,true);QCOMPARE(timeline.horizontalScrollBar()->value(),0);
+    }
+    void markerSelectionAndMovement(){Project p;p.markers={{QUuid::createUuid(),{30},"A"},{QUuid::createUuid(),{60},"B"}};Timeline timeline;timeline.resize(900,280);timeline.setProject(&p);timeline.show();QVERIFY(QTest::qWaitForWindowExposed(&timeline));QSignalSpy moved(&timeline,&Timeline::markerMoved);
+        QTest::mouseClick(timeline.viewport(),Qt::LeftButton,Qt::NoModifier,{190,25});QTest::mouseClick(timeline.viewport(),Qt::LeftButton,Qt::ControlModifier,{280,25});QCOMPARE(timeline.selectedMarkers().size(),size_t(2));
+        QTest::mousePress(timeline.viewport(),Qt::LeftButton,Qt::NoModifier,{190,25});QTest::mouseMove(timeline.viewport(),{220,25});QTest::mouseRelease(timeline.viewport(),Qt::LeftButton,Qt::NoModifier,{220,25});QCOMPARE(moved.size(),1);QCOMPARE(moved[0][1].toInt(),40);
+        p.markers[1].position={31};timeline.setProject(&p);QTest::mouseClick(timeline.viewport(),Qt::LeftButton,Qt::NoModifier,{193,25});QCOMPARE(timeline.selectedMarkers().front(),p.markers[1].id);
     }
     void cancelledProbe(){Probe probe(QDir::current().filePath(".deps/prototype/s1.mkv"));QSignalSpy ready(&probe,&Probe::ready),failed(&probe,&Probe::failed);probe.start();probe.cancel();QTRY_COMPARE_WITH_TIMEOUT(failed.size(),1,5000);QVERIFY(!probe.running());QCOMPARE(ready.size(),0);}
     void failedProbe(){Probe probe(QDir::current().filePath(".deps/prototype/does-not-exist.mkv"));QSignalSpy failed(&probe,&Probe::failed);probe.start();QTRY_COMPARE_WITH_TIMEOUT(failed.size(),1,5000);QVERIFY(!probe.running());}
