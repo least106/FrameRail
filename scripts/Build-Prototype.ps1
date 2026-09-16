@@ -1,7 +1,8 @@
 param([switch]$Analyze,[string]$BuildDirectory='.deps/build/prototype')
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Enter-Dev.ps1"
-$taskBuildDir = [IO.Path]::GetFullPath($BuildDirectory,$ProjectRoot)
+# Combine first: Windows PowerShell 5.1 lacks GetFullPath(path, basePath).
+$taskBuildDir = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$BuildDirectory))
 $taskArgs = @('-S', "$ProjectRoot\app", '-B', $taskBuildDir, '-G', 'Ninja',
     '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_PREFIX_PATH=$MltPrefix;$DepsPrefix",
     "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake", '-DVCPKG_MANIFEST_MODE=OFF',

@@ -2,41 +2,87 @@
 #include <QtTest>
 #include <QAction>
 #include <QPushButton>
+#include <QToolButton>
+#include <QScrollBar>
+#include <QClipboard>
+#include <QMenu>
 
 using namespace cut;
 
 class EditorTests final : public QObject {
     Q_OBJECT
 private slots:
-    void markerWorkflowWithMouse(){
+    void assetNamesFitAndRelocate(){
+        QTemporaryDir dir(QDir::current().filePath(".deps/prototype/names-XXXXXX"));QVERIFY(dir.isValid());
+        const auto a=dir.filePath("旅行/原片/相机/clip.mkv"),b=dir.filePath("工作/原片/相机/clip.mkv");
+        QVERIFY(QDir().mkpath(QFileInfo(a).absolutePath()));QVERIFY(QDir().mkpath(QFileInfo(b).absolutePath()));
+        QVERIFY(QFile::copy(".deps/prototype/s1.mkv",a));QVERIFY(QFile::copy(".deps/prototype/s2.mkv",b));
+        auto p=Project::load(QDir::current().filePath(".deps/prototype/test-project.json"));p.assets[0].path=a;p.assets[1].path=b;
+        auto duplicate=p.assets[0];duplicate.id=QUuid::createUuid();p.assets.push_back(duplicate);
+        auto longName=p.assets[0];longName.id=QUuid::createUuid();longName.path=dir.filePath(QString(100,'W')+".mkv");QVERIFY(QFile::copy(a,longName.path));p.assets.push_back(longName);
+        const auto file=dir.filePath("project.json");p.save(file);Editor editor;editor.openProject(file);editor.show();QVERIFY(QTest::qWaitForWindowExposed(&editor));
+        auto* bin=editor.findChild<QListWidget*>("videoAssets");QCOMPARE(bin->count(),4);QVERIFY(bin->width()<400);QVERIFY(!bin->horizontalScrollBar()->isVisible());
+        auto itemFor=[&](const AssetId& id){for(int i=0;i<bin->count();++i)if(QUuid(bin->item(i)->data(Qt::UserRole).toString())==id)return bin->item(i);return static_cast<QListWidgetItem*>(nullptr);};
+        QVERIFY(itemFor(p.assets[0].id)->data(ContextRole).toString().contains("同一路径"));QVERIFY(itemFor(p.assets[1].id)->data(ContextRole).toString().contains("工作"));
+        QCOMPARE(itemFor(longName.id)->text(),QString(100,'W')+".mkv");QCOMPARE(itemFor(longName.id)->toolTip(),longName.path);
+        QTimer::singleShot(50,[]{auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());if(menu)QTest::mouseClick(menu,Qt::LeftButton,Qt::NoModifier,menu->actionGeometry(menu->actions().front()).center());});
+        emit bin->customContextMenuRequested(bin->visualItemRect(itemFor(p.assets[0].id)).center());QCOMPARE(QApplication::clipboard()->text(),a);
+        const auto clips=editor.project().clips;editor.relocateAsset(p.assets[1].id,a);QTRY_COMPARE_WITH_TIMEOUT(editor.project().asset(p.assets[1].id).path,a,15000);
+        QCOMPARE(editor.project().clips,clips);QVERIFY(itemFor(p.assets[1].id)->data(ContextRole).toString().contains("同一路径"));
+        editor.project().save(file);editor.openProject(file);QCOMPARE(editor.project().clips,clips);QVERIFY(itemFor(p.assets[1].id)->data(ContextRole).toString().contains("同一路径"));
+        QDir().mkpath(".deps/prototype/round3");QVERIFY(bin->grab().save(".deps/prototype/round3/asset-labels.png"));
+    }
+    void naturalRangeAndTools(){
         Editor editor;editor.openProject(QDir::current().filePath(".deps/prototype/test-project.json"));editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
-        auto* timeline=editor.findChild<Timeline*>();auto* position=editor.findChild<QLabel*>("monitorPosition");
-        auto* add=editor.findChild<QPushButton*>("addMarker");auto* range=editor.findChild<QPushButton*>("rangeFromMarkers");auto* clear=editor.findChild<QPushButton*>("clearRange");
-        QVERIFY(add&&range&&clear);QVERIFY(add->isVisible());QVERIFY(!range->isEnabled());
-        const auto original=editor.project().clips;
-        QTest::mouseClick(clear,Qt::LeftButton);
-        for(int frame:{30,60,90}){
-            QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+frame*3,10});
-            QTRY_VERIFY_WITH_TIMEOUT(position->text().contains(QString("第 %1 / ").arg(frame)),15000);
-            QTest::mouseClick(add,Qt::LeftButton);
+        auto* timeline=editor.findChild<Timeline*>();auto* surface=editor.findChild<VideoSurface*>();auto* position=editor.findChild<QLabel*>("monitorPosition");
+        QTRY_VERIFY_WITH_TIMEOUT(!surface->updating()&&position->text().contains("第 0 / "),15000);
+        auto* marker=editor.findChild<QToolButton*>("markerTool");auto* select=editor.findChild<QToolButton*>("selectTool");auto* razor=editor.findChild<QToolButton*>("razorTool");
+        QVERIFY(marker&&select&&razor);const auto original=editor.project().clips;const auto selected=timeline->selected();const auto builds=editor.graphBuildCount();
+        QTest::mouseClick(marker,Qt::LeftButton);QCOMPARE(timeline->tool(),Timeline::Tool::Marker);QVERIFY(marker->isChecked());
+        for(int f:{30,60,90})QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+f*3,17});
+        QCOMPARE(editor.project().markers.size(),size_t(3));QCOMPARE(timeline->regions().size(),size_t(4));QCOMPARE(editor.project().clips,original);QVERIFY(!editor.project().range);
+        QTest::mouseClick(select,Qt::LeftButton);QSignalSpy frames(surface,&VideoSurface::presented);
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});
+        QVERIFY(editor.project().range);QCOMPARE(*editor.project().range,(Range{{30},{60}}));QCOMPARE(editor.graphBuildCount(),builds);
+        QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});QTest::mouseMove(timeline->viewport(),{325,250});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{325,250});
+        QCOMPARE(*editor.project().range,(Range{{30},{90}}));QTest::qWait(100);QCOMPARE(editor.graphBuildCount(),builds);for(const auto& frame:frames)QVERIFY(frame[1].toBool());
+        for(auto* button:editor.findChildren<QPushButton*>())if(button->text()=="应用范围裁剪 / 更新")button->click();
+        QTRY_VERIFY_WITH_TIMEOUT(editor.graphBuildCount()>builds&&!surface->updating(),15000);const auto effects=editor.project().clip(selected).effects;
+        QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{190,25});QTest::mouseMove(timeline->viewport(),{205,25});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{205,25});
+        QVERIFY(!editor.project().range);QCOMPARE(editor.project().clip(selected).effects,effects);
+        QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().markers.front().position.value,30);QVERIFY(!editor.project().range);QCOMPARE(editor.project().clip(selected).effects,effects);
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});editor.findChild<QComboBox*>("rangeScope")->setCurrentIndex(1);QVERIFY(!editor.project().range);
+        QCOMPARE(timeline->regions().back().span.end.value,240);editor.findChild<QComboBox*>("rangeScope")->setCurrentIndex(0);
+        const auto linked=editor.project().clip(selected).link;QVERIFY(!linked.isNull());
+        QTest::mouseClick(editor.findChild<QToolButton*>("linkButton"),Qt::LeftButton);QVERIFY(editor.project().clip(selected).link.isNull());
+        QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().clip(selected).link,linked);
+        QTest::mouseClick(razor,Qt::LeftButton);QTest::mouseMove(timeline->viewport(),{235,60});QCOMPARE(timeline->viewport()->cursor().shape(),Qt::CrossCursor);
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,60});QCOMPARE(editor.project().clips.size(),original.size()+2);QVERIFY(!editor.project().range);
+        QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().clips.size(),original.size());QCOMPARE(editor.project().clip(selected).effects,effects);
+        QTest::keyClick(&editor,Qt::Key_Escape);QCOMPARE(timeline->tool(),Timeline::Tool::Select);QVERIFY(select->isChecked());
+        QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});
+        QDir().mkpath(".deps/prototype/round3");editor.project().save(".deps/prototype/round3/natural-project.json");QVERIFY(editor.grab().save(".deps/prototype/round3/editor.png"));
+        const auto beforeEffect=editor.project().clips;
+        for(auto* button:editor.findChildren<QPushButton*>())if(button->text()=="应用范围缩放 / 更新")button->click();
+        const auto afterEffect=editor.project().clips;QVERIFY(beforeEffect!=afterEffect);editor.findChild<QComboBox*>("rangeScope")->setCurrentIndex(1);
+        QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().clips,beforeEffect);QVERIFY(!editor.project().range);
+        QTest::keyClick(&editor,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(editor.project().clips,afterEffect);QVERIFY(!editor.project().range);
+        editor.openProject(".deps/prototype/round3/natural-project.json");editor.findChild<QComboBox*>("rangeScope")->setCurrentIndex(2);editor.findChild<QComboBox*>("targetTrack")->setCurrentIndex(1);
+        QTest::keyClick(&editor,Qt::Key_N,Qt::ControlModifier);QVERIFY(editor.project().clips.empty());QVERIFY(timeline->regions().empty());
+        QCOMPARE(editor.findChild<QComboBox*>("rangeScope")->currentIndex(),0);QCOMPARE(editor.findChild<QComboBox*>("targetTrack")->currentIndex(),0);
+    }
+    void lockedTargetAndHeadPriority(){
+        Editor editor;editor.openProject(QDir::current().filePath(".deps/prototype/test-project.json"));editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
+        auto* timeline=editor.findChild<Timeline*>();auto* surface=editor.findChild<VideoSurface*>();QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);
+        auto* lock=editor.findChild<QCheckBox*>();for(auto* box:editor.findChildren<QCheckBox*>())if(box->text()=="锁定编辑")lock=box;
+        lock->click();const auto original=editor.project();editor.findChild<QToolButton*>("razorTool")->click();
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,60});QCOMPARE(editor.project().clips,original.clips);
+        bool reason=false;for(auto* label:editor.findChildren<QLabel*>())reason|=label->text().contains("已锁定");QVERIFY(reason);
+        editor.findChild<QToolButton*>("selectTool")->click();QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});QVERIFY(editor.project().range);lock->click();
+        for(const auto& tool:{"razorTool","markerTool"}){emit timeline->seek(0);QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);editor.findChild<QToolButton*>(tool)->click();const auto count=editor.project().markers.size();
+            QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100,5});QTest::mouseMove(timeline->viewport(),{190,5});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{190,5});
+            QTRY_VERIFY_WITH_TIMEOUT(editor.findChild<QLabel*>("monitorPosition")->text().contains("第 30 / "),15000);QCOMPARE(editor.project().markers.size(),count);QCOMPARE(editor.project().clips,original.clips);
         }
-        QCOMPARE(editor.project().markers.size(),size_t(3));QCOMPARE(editor.project().clips,original);QVERIFY(!editor.project().range);
-        QTest::mouseClick(editor.findChild<QPushButton*>("selectMarkerPair"),Qt::LeftButton);
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{370,25});QVERIFY(!range->isEnabled());
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{190,25});QVERIFY(range->isEnabled());
-        QTest::mouseClick(range,Qt::LeftButton);QVERIFY(editor.project().range);
-        QCOMPARE(editor.project().range->start.value,30);QCOMPARE(editor.project().range->end.value,90);
-        QTest::mouseClick(clear,Qt::LeftButton);QVERIFY(!editor.project().range);QCOMPARE(editor.project().markers.size(),size_t(3));
-        // A third point replaces the oldest selection; clicking it again deselects.
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{280,25});QTest::mouseClick(range,Qt::LeftButton);
-        QCOMPARE(editor.project().range->start.value,30);QCOMPARE(editor.project().range->end.value,60);
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{280,25});QVERIFY(!range->isEnabled());
-        for(auto* action:editor.findChildren<QAction*>())if(action->text()=="删除所选标记")action->trigger();
-        QCOMPARE(timeline->selectedMarkers().size(),size_t(0));QVERIFY(!range->isEnabled());
-        QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().markers.size(),size_t(3));QCOMPARE(editor.project().clips,original);
-        editor.findChild<QListWidget*>("videoAssets")->setCurrentRow(0);editor.findChild<QPushButton*>("sourceMonitor")->click();QVERIFY(!add->isEnabled());
-        editor.findChild<QPushButton*>("programMonitor")->click();QVERIFY(add->isEnabled());
-        QDir().mkpath(".deps/prototype/round2-after");QVERIFY(editor.grab().save(".deps/prototype/round2-after/marker-workflow.png"));
     }
     void assetCategoriesAndAudioPlacement(){
         auto p=Project::load(QDir::current().filePath(".deps/prototype/test-project.json"));p.clips.clear();p.range.reset();
@@ -189,7 +235,8 @@ private slots:
             if (clip.start.value == 90 && clip.sourceIn == frameTime({90})) ++rightHalves;
         QCOMPARE(rightHalves, 2); // Linked video and original audio.
         QTest::keyClick(&editor, Qt::Key_Z, Qt::ControlModifier);
-        QCOMPARE(editor.project().json(QDir::currentPath()), before);
+        auto expected=before;expected.remove("range"); // Undo restores content; changed boundaries invalidate the active selection.
+        QCOMPARE(editor.project().json(QDir::currentPath()), expected);QVERIFY(!editor.project().range);
         // Destruction tears down the preview directly without a save-dialog interaction.
     }
     void controlsKeepPicture_data(){QTest::addColumn<QString>("file");QTest::newRow("synthetic")<<"test-project.json";QTest::newRow("real")<<"real-project.json";}
@@ -203,7 +250,7 @@ private slots:
         for(bool playing:{false,true}){emit timeline->seek(30);QTest::qWait(1000);if(playing){play->click();QTest::qWait(1000);}const auto builds=editor.graphBuildCount();painted.clear();
             for(auto* box:editor.findChildren<QCheckBox*>())if(box->text()=="锁定编辑"){box->click();box->click();}
             for(auto* action:editor.findChildren<QAction*>())if(action->text()=="I 入点")action->trigger();
-            editor.findChild<QPushButton*>("clearRange")->click();
+            editor.findChild<QToolButton*>("clearRange")->click();
             auto* tabs=editor.findChild<QTabWidget*>("assetTabs");tabs->setCurrentIndex(1);tabs->setCurrentIndex(0);
             for(auto* spin:editor.findChildren<QDoubleSpinBox*>())if(spin->isEnabled())QMetaObject::invokeMethod(spin,"editingFinished",Qt::DirectConnection);
             for(auto* combo:editor.findChildren<QComboBox*>())if(combo->findText("AV1 · NVENC")>=0){combo->setCurrentIndex(1);combo->setCurrentIndex(0);}

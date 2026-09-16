@@ -23,6 +23,29 @@ enum class Track : int { Video = 0, Original = 1, External = 2 };
 enum class EffectKind : int { Zoom, Crop, Volume };
 using ClipId = QUuid;
 using AssetId = QUuid;
+enum class RangeScope { Clip, Track, Sequence };
+struct RangeTarget {
+    RangeScope scope = RangeScope::Clip;
+    Track track = Track::Video;
+    ClipId clip;
+    // Explicit effect targets; empty means the display track for legacy callers.
+    std::vector<Track> tracks;
+    std::vector<Track> targets() const { return tracks.empty()?std::vector<Track>{track}:tracks; }
+    bool operator==(const RangeTarget& other) const { return scope==other.scope&&track==other.track&&clip==other.clip&&targets()==other.targets(); }
+};
+struct Region {
+    Range span;
+    bool content = false;
+    bool operator==(const Region&) const = default;
+};
+using SavedRangeId = QUuid;
+struct SavedRange {
+    SavedRangeId id = QUuid::createUuid();
+    QString name;
+    Range span;
+    RangeTarget target;
+    bool operator==(const SavedRange&) const = default;
+};
 struct Stream {
     bool operator==(const Stream&) const = default;
     int index = -1;
@@ -76,11 +99,24 @@ struct Project {
     std::array<TrackState, 3> tracks;
     std::optional<Range> range;
     std::vector<Marker> markers;
+    std::vector<SavedRange> savedRanges;
+    QString rangeIssue(Range span, const RangeTarget& target) const;
+    void selectRange(Range span, const RangeTarget& target);
+    Range markerSpan(const std::vector<MarkerId>& ids, int edge, const RangeTarget& target) const;
+    const SavedRange& savedRange(const SavedRangeId& id) const;
+    QString savedRangeIssue(const SavedRange& value) const;
+    SavedRangeId saveRange(const RangeTarget& target, const QString& name = {});
+    void updateRange(const SavedRangeId& id, const RangeTarget& target);
+    void renameRange(const SavedRangeId& id, const QString& name);
+    void removeRange(const SavedRangeId& id);
+    void activateRange(const SavedRangeId& id);
     const Marker& marker(const MarkerId& id) const;
     void moveMarker(const MarkerId& id, Frame position);
     void removeMarker(const MarkerId& id);
     // 0: two markers; -1/+1: one marker to target start/end.
     void markerRange(const std::vector<MarkerId>& ids, int edge, Track target, std::optional<ClipId> selected);
+    // Derived display/selection data; gaps remain explicit and never become clips.
+    std::vector<Region> regions(const RangeTarget& target) const;
     bool sameRender(const Project& other, bool ignoreAudioControls = false) const;
     Frame length() const;
     const Asset& asset(const AssetId& id) const;
@@ -94,6 +130,8 @@ struct Project {
     void remove(const ClipId& id);
     void toggleLink(const ClipId& id);
     void effect(Track target, std::optional<ClipId> selected, EffectKind kind, double first, double last);
+    void effect(const RangeTarget& target, EffectKind kind, double first, double last);
+    void splitRange(const RangeTarget& target);
     void save(const QString& file) const;
     static Project load(const QString& file);
     QJsonObject json(const QString& directory) const;

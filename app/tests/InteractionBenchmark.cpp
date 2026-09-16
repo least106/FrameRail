@@ -1,6 +1,7 @@
 #include "ui/Editor.h"
 #include <QtTest>
 #include <QPushButton>
+#include <QToolButton>
 #include <QJsonArray>
 #include <QAction>
 
@@ -32,7 +33,7 @@ int main(int argc,char** argv) {
         const auto beforeBuilds=editor.graphBuildCount();const auto beforeEmpty=empty;
         for(auto* box:editor.findChildren<QCheckBox*>())if(box->text()=="锁定编辑"){box->click();QTest::qWait(1500);box->click();QTest::qWait(1500);}
         for(auto* action:editor.findChildren<QAction*>())if(action->text()=="I 入点"){action->trigger();QTest::qWait(1500);}
-        editor.findChild<QPushButton*>("clearRange")->click();QTest::qWait(1500);
+        editor.findChild<QToolButton*>("clearRange")->click();QTest::qWait(1500);
         // A focus-out commit with the same gain must not alter media state.
         const auto gains=editor.findChildren<QDoubleSpinBox*>();
         if(!gains.isEmpty()){QMetaObject::invokeMethod(gains.back(),"editingFinished",Qt::DirectConnection);QTest::qWait(1500);}

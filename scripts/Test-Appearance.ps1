@@ -1,8 +1,8 @@
 param([string]$BuildDirectory='.deps/build/prototype',[string]$OutputDirectory='.deps/prototype/appearance-matrix')
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Enter-Dev.ps1"
-$taskBuildDir = [IO.Path]::GetFullPath($BuildDirectory,$ProjectRoot)
-$taskOutputDir = [IO.Path]::GetFullPath($OutputDirectory,$ProjectRoot)
+$taskBuildDir = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$BuildDirectory))
+$taskOutputDir = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$OutputDirectory))
 $taskOldScale = $env:QT_SCALE_FACTOR
 $taskOldOutput = $env:LOCALCUT_APPEARANCE_DIR
 $taskOldBaseline = $env:LOCALCUT_APPEARANCE_BASELINE

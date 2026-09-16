@@ -7,6 +7,21 @@ using namespace cut;
 class TimelineTests:public QObject {
     Q_OBJECT
 private slots:
+    void intervalsGapsAndManyMarkers(){
+        Project p;Asset asset;asset.path="sample.mkv";asset.duration={timebase*20000};Stream video;video.video=true;video.index=0;asset.streams={video};p.assets={asset};p.insert(asset.id,{0},Track::Video,-1);
+        p.clips.front().duration={120};p.insert(asset.id,{150},Track::Video,-1);p.clips.back().duration={120};
+        Timeline timeline;timeline.resize(900,310);timeline.setProject(&p);timeline.setRangeTarget({RangeScope::Track,Track::Video,{}});timeline.show();QVERIFY(QTest::qWaitForWindowExposed(&timeline));
+        QSignalSpy picked(&timeline,&Timeline::rangePicked),rejected(&timeline,&Timeline::interactionRejected);auto* view=timeline.viewport();
+        QTest::mouseClick(view,Qt::LeftButton,Qt::NoModifier,{200,250});QCOMPARE(picked.size(),1);QCOMPARE(picked[0][0].toInt(),0);QCOMPARE(picked[0][1].toInt(),120);
+        QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,{200,250});QTest::mouseMove(view,{650,250});QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,{650,250});QCOMPARE(picked.size(),2);QCOMPARE(rejected.size(),0);QCOMPARE(picked.last()[0].toInt(),0);QCOMPARE(picked.last()[1].toInt(),270);
+        p.clips.back().start={120};timeline.setProject(&p);QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,{200,250});QTest::mouseMove(view,{650,250});QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,{650,250});QCOMPARE(picked.last()[1].toInt(),240);
+        const auto previous=picked.size();QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,{650,250});p.clips.resize(1);timeline.setProject(&p);QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,{200,250});QCOMPARE(picked.size(),previous);
+        QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,{200,250});timeline.setRangeTarget({RangeScope::Clip,Track::Video,p.clips.front().id});QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,{200,250});QCOMPARE(picked.size(),previous);
+        p.clips.resize(1);p.clips.front().duration={600000};for(int i=1;i<=10000;++i)p.markers.push_back({QUuid::createUuid(),{i*30},{}});p.validate();
+        QElapsedTimer timer;timer.start();for(int i=0;i<30;++i)timeline.setProject(&p);const double deriveMs=timer.nsecsElapsed()/1.0e6/30;
+        QCOMPARE(timeline.regions().size(),size_t(10001));timer.restart();for(int i=0;i<30;++i){timeline.setPosition(i);const auto screenshot=timeline.grab();QVERIFY(!screenshot.isNull());}const double paintMs=timer.nsecsElapsed()/1.0e6/30;
+        QFile report(".deps/prototype/round3-interval-cost.json");QVERIFY(report.open(QIODevice::WriteOnly));report.write(QJsonDocument(QJsonObject{{"markers",10000},{"regions",10001},{"iterations",30},{"deriveAndSortMsMean",deriveMs},{"qtGrabMsMean",paintMs},{"width",timeline.width()},{"height",timeline.height()},{"dpr",timeline.devicePixelRatioF()},{"qt",qVersion()}}).toJson());
+    }
     void dragAndTrim(){Project p;Asset a;a.path="sample.mp4";a.duration={360000};Stream video;video.index=0;video.video=true;a.streams.push_back(video);p.assets.push_back(a);p.insert(a.id,{0},Track::Video,-1);
         Timeline timeline;timeline.resize(900,280);timeline.setProject(&p);timeline.show();QVERIFY(QTest::qWaitForWindowExposed(&timeline));
         QSignalSpy move(&timeline,&Timeline::moved),trim(&timeline,&Timeline::trimmed),seek(&timeline,&Timeline::seek);

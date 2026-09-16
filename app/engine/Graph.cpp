@@ -2,6 +2,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <QFileInfo>
+#include <QStringList>
 #include <cmath>
 
 namespace cut {
@@ -53,7 +54,8 @@ std::unique_ptr<Mlt::Filter> gain(Mlt::Profile& profile, Mlt::Producer& producer
 }
 void effects(Mlt::Profile& profile, Mlt::Producer& producer,const Clip& clip)
 {
-    for(const auto& e:clip.effects) {
+    auto ordered=clip.effects;std::stable_sort(ordered.begin(),ordered.end(),[](const auto& a,const auto& b){return a.kind==b.kind?a.start<b.start:a.kind<b.kind;});
+    for(const auto& e:ordered) {
         const int first=floorFrame(e.start).value, last=floorFrame(e.end).value-1;
         if(e.end<=clip.sourceIn || e.start.ticks>=clip.sourceIn.ticks+frameTime(clip.duration).ticks)continue;
         Mlt::Filter f(profile,e.kind==EffectKind::Zoom?"affine":e.kind==EffectKind::Crop?"qtcrop":"volume");
@@ -65,8 +67,12 @@ void effects(Mlt::Profile& profile, Mlt::Producer& producer,const Clip& clip)
             f.set("transition.b_scaled",1);
             const auto rectangle=[&](double scale){return mlt_rect{profile.width()*(1-scale)/2,
                 profile.height()*(1-scale)/2,profile.width()*scale,profile.height()*scale,1};};
-            f.anim_set("transition.rect",rectangle(e.first),0,last-first+1);
-            if(last>first)f.anim_set("transition.rect",rectangle(e.last),last-first,last-first+1);
+            // affine passes transition properties as strings. MLT's rect
+            // serializer uses %g (six digits), which rounds a sampled endpoint
+            // after a range split and changes pixels outside the replacement.
+            const auto text=[&](double scale){const auto r=rectangle(scale);QStringList fields;for(double v:{r.x,r.y,r.w,r.h,r.o})fields<<QString::number(v,'g',17);return fields.join(' ');};
+            auto animation="0="+text(e.first);if(last>first)animation+=QString(";%1=").arg(last-first)+text(e.last);
+            f.set("transition.rect",animation.toUtf8().constData());
         } else if(e.kind==EffectKind::Crop) {
             f.set("rect",mlt_rect{profile.width()*e.first,profile.height()*e.first,
                 profile.width()*(1-2*e.first),profile.height()*(1-2*e.first),1});
@@ -89,6 +95,10 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
     require(tractor->is_valid(),"无法创建时间线合成图。");
     Mlt::Producer background(g->profile,"color","black");
     require(background.is_valid(),"MLT 黑帧背景不可用。");
+    // A tractor takes conversion callbacks from the rendered video frame.
+    // Unlike loader, color does not install audioconvert. Without it, a gap
+    // drops the callback between read-ahead s16 PCM and AAC's float request.
+    Mlt::Filter backgroundAudio(g->profile,"audioconvert");attach(background,backgroundAudio);
     background.set("length",length); background.set_in_and_out(0,length-1);
     require(tractor->set_track(background,0)==0,"添加背景轨失败。");
     const bool anySolo=project.tracks[1].solo || project.tracks[2].solo;

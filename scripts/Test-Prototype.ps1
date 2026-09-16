@@ -2,7 +2,7 @@ param([switch]$SkipBuild,[switch]$Ui,[switch]$Export,[switch]$Real,[string]$Buil
 $ErrorActionPreference = 'Stop'
 if (-not $SkipBuild) { & "$PSScriptRoot\Build-Prototype.ps1" -BuildDirectory $BuildDirectory }
 . "$PSScriptRoot\Enter-Dev.ps1"
-$taskBuildDir = [IO.Path]::GetFullPath($BuildDirectory,$ProjectRoot)
+$taskBuildDir = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$BuildDirectory))
 & "$PSScriptRoot\New-PrototypeFixtures.ps1"
 $taskDir = "$DepsRoot\prototype"
 New-Item -ItemType Directory -Path $taskDir -Force | Out-Null
@@ -20,11 +20,17 @@ if ($Ui) {
     & "$taskBuildDir\appearance-tests.exe" -o "$taskDir\appearance-tests.txt,txt"
     $taskCode = $LASTEXITCODE
     Get-Content -LiteralPath "$taskDir\appearance-tests.txt"
-    if ($taskCode -ne 0) { throw 'Checkbox appearance tests failed.' }
+    if ($taskCode -ne 0) { throw 'Control appearance tests failed.' }
     & "$taskBuildDir\editor-tests.exe" -o "$taskDir\editor-tests.txt,txt"
     $taskCode = $LASTEXITCODE
     Get-Content -LiteralPath "$taskDir\editor-tests.txt"
     if ($taskCode -ne 0) { throw 'Editor regression tests failed.' }
+    foreach ($taskCheck in @('range-editor-tests','capture-tests')) {
+        & "$taskBuildDir\$taskCheck.exe" -o "$taskDir\$taskCheck.txt,txt"
+        $taskCode = $LASTEXITCODE
+        Get-Content -LiteralPath "$taskDir\$taskCheck.txt"
+        if ($taskCode -ne 0) { throw "$taskCheck failed." }
+    }
     & "$taskBuildDir\timeline-tests.exe" -o "$taskDir\timeline-tests.txt,txt"
     $taskCode = $LASTEXITCODE
     Get-Content -LiteralPath "$taskDir\timeline-tests.txt"

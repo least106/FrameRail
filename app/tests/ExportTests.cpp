@@ -136,6 +136,19 @@ private slots:
         QVERIFY_EXCEPTION_THROWN(task.start(project(), dir.filePath("absent/render.mkv"), {{0},{1}}, "libx264"), std::runtime_error);
         QVERIFY(!task.running()); clean(dir);
     }
+    void rangeWithBlackGapAndExternalAudio() {
+        QTemporaryDir dir(scratch());QVERIFY(dir.isValid());
+        auto p=project();for(auto& c:p.clips)if(c.start.value==120)c.start={150};
+        Export task;QSignalSpy done(&task,&Export::done);const auto output=dir.filePath("gap.mkv");
+        task.start(p,output,{{90},{180}},"libx264");
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,30000);QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));
+        QVERIFY(QFileInfo(output).size()>0);QVERIFY(!task.running());clean(dir,1);
+        // Compare complete-program audio (including A2 through the V1 gap)
+        // and all boundary frames, after the worker's full-decode validation.
+        const auto projectFile=dir.filePath("project.json");p.save(projectFile);
+        QProcess compare;compare.start(QCoreApplication::applicationDirPath()+"/verify-export.exe",{projectFile,output,"90","180",dir.filePath("comparison.json")});
+        QVERIFY(compare.waitForFinished(30000));QVERIFY2(compare.exitCode()==0,compare.readAllStandardError().constData());
+    }
 };
 
 int main(int argc, char** argv)

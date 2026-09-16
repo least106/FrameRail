@@ -107,6 +107,42 @@ int main(int argc,char** argv)
         auto freshOriginal=projectGraph(original);auto freshFade=projectGraph(fade);
         auto startFade=audio(*freshFade,90),startOriginal=audio(*freshOriginal,90);double fadeError=0;for(size_t i=0;i<startFade.size();++i)fadeError=std::max(fadeError,std::abs(double(startFade[i]-startOriginal[i])));std::printf("fade max error %.9f RMS %.9f original %.9f external %.9f\n",fadeError,rms(startFade),rms(startOriginal),rms(fadeSignal));require(fadeError<.0001&&rms(fadeSignal)<1e-8,"淡入起点并非静音。");
         pass("volume range protection and exact silence at fade start");
+        {
+            auto clean=sequence(dir,{"s1.mkv","s2.mkv","s3.wav"});auto old=clean;old.range=Range{{30},{90}};old.effect(Track::Video,{},EffectKind::Zoom,1,1.6);
+            auto replaced=old;replaced.range=Range{{60},{120}};replaced.effect(Track::Video,{},EffectKind::Zoom,1.8,1.2);
+            auto onlyNew=clean;onlyNew.range=Range{{60},{120}};onlyNew.effect(Track::Video,{},EffectKind::Zoom,1.8,1.2);
+            auto beforeGraph=projectGraph(old),newGraph=projectGraph(onlyNew),changedGraph=projectGraph(replaced),cleanGraph=projectGraph(clean);
+            for(int at:{29,30,59,60,89,90,119,120}){
+                const auto expected=frame(at<30||at>=120?*cleanGraph:at<60?*beforeGraph:*newGraph,at),actual=frame(*changedGraph,at);
+                if(expected!=actual){double sum=0;int maximum=0,changed=0;for(int y=0;y<actual.height();++y)for(int x=0;x<actual.width()*3;++x){const int d=std::abs(int(expected.constScanLine(y)[x])-actual.constScanLine(y)[x]);sum+=d*d;maximum=std::max(maximum,d);changed+=d!=0;}std::printf("overlap frame %d: max=%d changed=%d RMSE=%.8f\n",at,maximum,changed,std::sqrt(sum/(actual.width()*actual.height()*3.0)));}
+                require(expected==actual,"局部替换缩放改变了范围外像素或交集使用错误效果。");
+            }
+            old.range=Range{{0},{10}};old.effect(Track::Video,{},EffectKind::Zoom,1.2,1.4);auto first=projectGraph(old);
+            auto singleRemainder=old;singleRemainder.range=Range{{1},{10}};singleRemainder.effect(Track::Video,{},EffectKind::Zoom,1.8,1.8);auto splitFx=projectGraph(singleRemainder);
+            require(frame(*first,0)==frame(*splitFx,0),"效果拆分后源首帧残留范围变化。");require(frame(*first,10)==frame(*splitFx,10),"效果拆分后单帧范围越界。");
+            auto soundOld=clean;soundOld.range=Range{{30},{90}};soundOld.effect(Track::Original,{},EffectKind::Volume,.2,.9);soundOld.effect(Track::External,{},EffectKind::Volume,.2,.9);
+            auto soundReplaced=soundOld;soundReplaced.range=Range{{60},{120}};const RangeTarget both{RangeScope::Sequence,Track::Original,{}, {Track::Original,Track::External}};soundReplaced.effect(both,EffectKind::Volume,.7,.3);
+            auto soundNew=clean;soundNew.range=Range{{60},{120}};soundNew.effect(both,EffectKind::Volume,.7,.3);
+            for(int at:{29,30,59,60,89,90,119,120}){auto expectedGraph=projectGraph(at<30||at>=120?clean:at<60?soundOld:soundNew),actualGraph=projectGraph(soundReplaced);const auto a=audio(*expectedGraph,at),b=audio(*actualGraph,at);double diff=0;for(size_t i=0;i<a.size();++i)diff=std::max(diff,std::abs(double(a[i]-b[i])));require(diff<.0001,"局部替换音量曲线改变了范围外声音。");}
+            auto gap=clean;for(auto& c:gap.clips)if(c.start.value==120)c.start={150};gap.tracks[2].muted=true;auto gapBase=projectGraph(gap);
+            gap.range=Range{{30},{240}};gap.effect(Track::Original,{},EffectKind::Volume,.2,1);gap.effect(Track::Video,{},EffectKind::Zoom,1,1.4);auto gapGraph=projectGraph(gap);
+            const double expectedGain=.2+.8*120/209.0;require(std::abs(rms(audio(*gapGraph,150))/rms(audio(*gapBase,150))-expectedGain)<.001,"跨空隙曲线错误压缩了空白时间。");
+            require(frame(*gapGraph,135).pixelColor(100,100)==QColor(Qt::black)&&rms(audio(*gapGraph,135))<1e-8,"节目空隙不是正常黑场/静音。");
+            gap.tracks[2].muted=false;gap.range=Range{{90},{180}};gap.saveRange({RangeScope::Track,Track::Video,{}},"跨空隙节目范围");
+            // Match consumer order: read-ahead PCM, video render, then AAC's
+            // float PCM request. A black generator must retain conversion too.
+            auto continuous=projectGraph(gap);
+            for(int at=90;at<180;++at){continuous->root->seek(at);auto f=std::unique_ptr<Mlt::Frame>(continuous->root->get_frame());
+                auto format=mlt_audio_s16;int rate=48000,channels=2,samples=1600;require(f->get_audio(format,rate,channels,samples)&&format==mlt_audio_s16,"预读 PCM 格式错误。");
+                auto pixels=mlt_image_yuv422;int w=1920,h=1080;require(f->get_image(pixels,w,h)!=nullptr,"连续空隙视频渲染失败。");
+                format=mlt_audio_f32le;const auto* data=static_cast<float*>(f->get_audio(format,rate,channels,samples));
+                require(data&&format==mlt_audio_f32le&&samples==1600&&channels==2,QString("视频渲染后丢失 PCM 格式转换，第 %1 帧。").arg(at));
+                require(std::all_of(data,data+samples*channels,[](float v){return std::isfinite(v)&&std::abs(v)<1;}),"连续空隙 PCM 含无效样本。");
+            }
+            QDir().mkpath(dir.filePath("ranges"));gap.save(dir.filePath("ranges/gap-project.json"));replaced.save(dir.filePath("ranges/overlap-project.json"));soundReplaced.save(dir.filePath("ranges/audio-overlap-project.json"));
+            pass("overlap replacement: exact RGB outside/intersection, PCM curves, single-frame remainder, gap time retained");
+        }
+
         auto solo=p;solo.tracks[2].solo=true;auto soloGraph=projectGraph(solo);require(std::abs(rms(audio(*soloGraph,100))-rms(two))<.0001,"独奏选择错误。");
         solo.tracks[2].muted=true;auto silent=projectGraph(solo);require(rms(audio(*silent,100))<1e-8,"静音未优先于独奏。");pass("solo and mute precedence");
         p.save(dir.filePath("test-project.json"));auto restored=Project::load(dir.filePath("test-project.json"));auto loaded=projectGraph(restored);require(frame(*cropped,120)==frame(*loaded,120),"工程恢复后画面变化。");

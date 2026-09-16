@@ -45,6 +45,16 @@ QJsonArray array(const QJsonObject& object, const char* name)
     require(object.value(QLatin1String(name)).isArray(), QString("工程列表无效：%1").arg(name));
     return object.value(QLatin1String(name)).toArray();
 }
+QString trackRole(Track track) { return track==Track::Video?"video":track==Track::Original?"original-audio":"external-audio"; }
+Track roleTrack(const QString& role) {
+    if(role=="video")return Track::Video;if(role=="original-audio")return Track::Original;
+    require(role=="external-audio","未知范围轨道引用："+role);return Track::External;
+}
+void checkTarget(const RangeTarget& target) {
+    require(target.scope>=RangeScope::Clip&&target.scope<=RangeScope::Sequence&&index(target.track)>=0&&index(target.track)<3,"范围目标类型无效。");
+    std::set<Track> unique;for(auto track:target.targets())require(index(track)>=0&&index(track)<3&&unique.insert(track).second,"范围目标轨道无效或重复。");
+    require(target.scope!=RangeScope::Clip||(!target.clip.isNull()&&unique.size()==1&&*unique.begin()==target.track),"请选择一个有效片段目标。");
+}
 }
 SourceTime frameTime(Frame frame, FrameRate rate)
 {
@@ -98,24 +108,62 @@ void Project::removeMarker(const MarkerId& id)
 {
     marker(id);std::erase_if(markers,[&](const auto& m){return m.id==id;});
 }
-void Project::markerRange(const std::vector<MarkerId>& ids,int edge,Track target,std::optional<ClipId> selected)
+std::vector<Region> Project::regions(const RangeTarget& target) const
 {
-    require(index(target)>=0&&index(target)<3,"请选择有效目标轨道。");
-    require(!tracks[index(target)].locked,"目标轨道已锁定。");
-    require((edge==0&&ids.size()==2&&ids[0]!=ids[1])||((edge==-1||edge==1)&&ids.size()==1),"请选择两个标记，或选择一个标记并指定目标起止边界。");
-    Range extent{{maximumFrames},{0}};
-    if(selected){const auto& c=clip(*selected);require(c.track==target,"所选片段不属于目标轨道。");extent={c.start,c.end()};}
-    else for(const auto& c:clips)if(c.track==target){extent.start=std::min(extent.start,c.start);extent.end=std::max(extent.end,c.end());}
-    require(extent.valid(),"目标轨道为空，请选择片段或含内容的轨道。");
-    const Frame a=marker(ids[0]).position;
-    require(a<=length(),"标记超出当前序列，请先移动标记。");
-    Range result;
-    if(edge==0){const Frame b=marker(ids[1]).position;require(b<=length(),"标记超出当前序列，请先移动标记。");result={std::min(a,b),std::max(a,b)};}
-    else result=edge<0?Range{extent.start,a}:Range{a,extent.end};
-    require(result.valid()&&result.end<=length(),"标记与目标边界未形成有效范围。");
-    require(result.start<extent.end&&result.end>extent.start,"范围与指定目标没有交集。");
-    range=result;
+    if(index(target.track)<0||index(target.track)>=3)return {};
+    std::vector<Range> content;
+    for(const auto& c:clips)if(c.track==target.track&&(target.scope!=RangeScope::Clip||c.id==target.clip))content.push_back({c.start,c.end()});
+    std::sort(content.begin(),content.end(),[](const auto& a,const auto& b){return a.start<b.start;});
+    if(content.empty()&&target.scope!=RangeScope::Sequence)return {};
+    const Range extent=target.scope==RangeScope::Sequence?Range{{0},length()}:Range{content.front().start,content.back().end};
+    if(!extent.valid())return {};
+    std::vector<int> boundaries{extent.start.value,extent.end.value};
+    for(const auto& c:content){boundaries.push_back(c.start.value);boundaries.push_back(c.end.value);}
+    for(const auto& m:markers)if(m.position>extent.start&&m.position<extent.end)boundaries.push_back(m.position.value);
+    std::sort(boundaries.begin(),boundaries.end());boundaries.erase(std::unique(boundaries.begin(),boundaries.end()),boundaries.end());
+    std::vector<Region> result;size_t at=0;
+    for(size_t i=1;i<boundaries.size();++i){
+        const Range span{{boundaries[i-1]},{boundaries[i]}};
+        while(at<content.size()&&content[at].end<=span.start)++at;
+        result.push_back({span,at<content.size()&&content[at].start<span.end&&content[at].end>span.start});
+    }
+    return result;
 }
+QString Project::rangeIssue(Range span,const RangeTarget& target) const
+{
+    try {
+        checkTarget(target);require(span.valid()&&span.end<=length(),"范围起止位置超出当前节目时长。");
+        if(target.scope==RangeScope::Clip)require(clip(target.clip).track==target.track,"目标片段不属于指定轨道。");
+        return {};
+    }catch(const std::exception& e){return QString::fromUtf8(e.what());}
+}
+void Project::selectRange(Range span,const RangeTarget& target){const auto issue=rangeIssue(span,target);require(issue.isEmpty(),issue);range=span;}
+Range Project::markerSpan(const std::vector<MarkerId>& ids,int edge,const RangeTarget& target) const
+{
+    require((edge==0&&ids.size()==2&&ids[0]!=ids[1])||((edge==-1||edge==1)&&ids.size()==1),"请选择两个标记，或选择一个标记并指定目标起止边界。");
+    const Frame a=marker(ids[0]).position;
+    Range result;
+    if(edge==0){const Frame b=marker(ids[1]).position;result={std::min(a,b),std::max(a,b)};}
+    else {const auto parts=regions(target);require(!parts.empty(),"当前目标没有起止边界；空轨道可切换到序列边界。");result=edge<0?Range{parts.front().span.start,a}:Range{a,parts.back().span.end};}
+    const auto issue=rangeIssue(result,target);require(issue.isEmpty(),issue);return result;
+}
+void Project::markerRange(const std::vector<MarkerId>& ids,int edge,Track target,std::optional<ClipId> selected)
+{const RangeTarget t{selected?RangeScope::Clip:RangeScope::Track,target,selected.value_or(ClipId{}),{}};selectRange(markerSpan(ids,edge,t),t);}
+const SavedRange& Project::savedRange(const SavedRangeId& id)const{
+    const auto it=std::find_if(savedRanges.begin(),savedRanges.end(),[&](const auto& r){return r.id==id;});require(it!=savedRanges.end(),"保存范围不存在。");return *it;
+}
+QString Project::savedRangeIssue(const SavedRange& value)const{
+    const auto issue=rangeIssue(value.span,value.target);if(!issue.isEmpty())return issue;
+    if(value.target.scope==RangeScope::Clip){const auto& c=clip(value.target.clip);if(c.start>=value.span.end||c.end()<=value.span.start)return "目标片段与保存范围已无交集，请更新范围或目标。";}
+    return {};
+}
+SavedRangeId Project::saveRange(const RangeTarget& target,const QString& name){
+    require(range.has_value(),"请先选择活动范围。");SavedRange value{QUuid::createUuid(),name,*range,target};const auto issue=savedRangeIssue(value);require(issue.isEmpty(),issue);savedRanges.push_back(value);return value.id;
+}
+void Project::updateRange(const SavedRangeId& id,const RangeTarget& target){require(range.has_value(),"请先重新选择有效范围与目标。");auto value=savedRange(id);value.span=*range;value.target=target;const auto issue=savedRangeIssue(value);require(issue.isEmpty(),issue);const_cast<SavedRange&>(savedRange(id))=value;}
+void Project::renameRange(const SavedRangeId& id,const QString& name){require(name.size()<=256,"范围名称过长。");const_cast<SavedRange&>(savedRange(id)).name=name;}
+void Project::removeRange(const SavedRangeId& id){savedRange(id);std::erase_if(savedRanges,[&](const auto& r){return r.id==id;});}
+void Project::activateRange(const SavedRangeId& id){const auto& r=savedRange(id);const auto issue=savedRangeIssue(r);require(issue.isEmpty(),issue);selectRange(r.span,r.target);}
 bool Project::sameRender(const Project& other,bool ignoreAudioControls) const
 {
     if(clips.size()!=other.clips.size())return false;
@@ -183,6 +231,8 @@ void Project::validate() const
     if (range) require(range->valid() && range->end <= length(), "入出点超出当前序列。");
     ids.clear();require(markers.size()<=10000,"标记数量超过上限。");
     for(const auto& m:markers)require(!m.id.isNull()&&ids.insert(m.id).second&&m.position.value>=0&&m.position.value<=maximumFrames&&m.name.size()<=256,"标记 ID、位置或名称无效。");
+    ids.clear();require(savedRanges.size()<=1000,"保存范围数量超过上限。");
+    for(const auto& r:savedRanges){require(!r.id.isNull()&&ids.insert(r.id).second&&r.name.size()<=256&&r.span.valid()&&r.span.end.value<=maximumFrames,"保存范围字段无效。");checkTarget(r.target);}
 }
 std::vector<ClipId> Project::linked(const ClipId& id) const
 {
@@ -258,32 +308,46 @@ void Project::toggleLink(const ClipId& id)
     }
     require(false, "没有源素材、位置和修剪范围均相同的可配对片段。");
 }
-void Project::effect(Track target, std::optional<ClipId> selected, EffectKind kind, double first, double last)
+void Project::effect(Track track,std::optional<ClipId> selected,EffectKind kind,double first,double last)
+{effect({selected?RangeScope::Clip:RangeScope::Track,track,selected.value_or(ClipId{}),{}},kind,first,last);}
+void Project::effect(const RangeTarget& target,EffectKind kind,double first,double last)
 {
-    require(range && range->valid(), "请先设置有效入出点。");
-    require(!tracks[index(target)].locked, "目标轨道已锁定。");
-    int affected = 0;
-    for (auto& c : clips) if (c.track == target && (!selected || c.id == *selected)) {
-        const auto start = std::max(range->start, c.start), end = std::min(range->end, c.end());
-        if (end <= start) continue;
-        Effect e{kind, {c.sourceIn.ticks + qint64(start.value - c.start.value) * 3000},
-                      {c.sourceIn.ticks + qint64(end.value - c.start.value) * 3000}, first, last};
-        // Keyframe values sample the original sequence curve when it crosses cuts.
-        Effect sequence{kind, frameTime(range->start), frameTime(range->end), first, last};
-        e.first = sequence.value(frameTime(start)); e.last = sequence.value(frameTime({end.value - 1}));
-        bool replaced = false;
-        for (auto& old : c.effects) if (old.kind == kind && intersects(old.start, old.end, e.start, e.end)) {
-            require(old.start == e.start && old.end == e.end, "已有同类效果部分重叠，请撤销旧效果或选择不重叠的范围。");
-            old = e; replaced = true; break;
+    require(range.has_value(),"请先选择活动范围。");const auto issue=rangeIssue(*range,target);require(issue.isEmpty(),issue);
+    const auto targets=target.targets();
+    for(auto track:targets){require(!tracks[index(track)].locked,"效果目标含锁定轨道；未修改任何内容。");require((kind==EffectKind::Volume)==(track!=Track::Video),"效果类型与所选目标不匹配；请调整目标，未修改任何内容。");}
+    auto next=*this;int affected=0;
+    for(auto& c:next.clips)if(std::find(targets.begin(),targets.end(),c.track)!=targets.end()&&(target.scope!=RangeScope::Clip||c.id==target.clip)){
+        const auto start=std::max(range->start,c.start),end=std::min(range->end,c.end());if(end<=start)continue;
+        Effect sequence{kind,frameTime(range->start),frameTime(range->end),first,last};
+        Effect e{kind,{c.sourceIn.ticks+qint64(start.value-c.start.value)*3000},{c.sourceIn.ticks+qint64(end.value-c.start.value)*3000},sequence.value(frameTime(start)),sequence.value(frameTime({end.value-1}))};
+        std::vector<Effect> updated;
+        for(const auto& old:c.effects){
+            if(old.kind!=kind||!intersects(old.start,old.end,e.start,e.end)){updated.push_back(old);continue;}
+            // Preserve old curve samples outside the replacement interval.
+            if(old.start<e.start){auto left=old;left.end=e.start;left.last=old.value({left.end.ticks-3000});updated.push_back(left);}
+            if(old.end>e.end){auto right=old;right.start=e.end;right.first=old.value(right.start);updated.push_back(right);}
         }
-        if (!replaced) c.effects.push_back(e);
-        ++affected;
+        updated.push_back(e);std::stable_sort(updated.begin(),updated.end(),[](const auto& a,const auto& b){return a.kind==b.kind?a.start<b.start:a.kind<b.kind;});c.effects=std::move(updated);++affected;
     }
-    require(affected > 0, "范围与指定片段/轨道没有交集。");
+    require(affected>0,"范围内没有匹配的片段；空隙不会创建内容。");next.validate();clips=std::move(next.clips);
+}
+void Project::splitRange(const RangeTarget& target)
+{
+    require(range.has_value(),"请先选择活动范围。");const auto issue=rangeIssue(*range,target);require(issue.isEmpty(),issue);
+    const auto targets=target.targets();for(auto t:targets)require(!tracks[index(t)].locked,"分割目标含锁定轨道；未修改任何内容。");
+    auto next=*this;bool changed=false;std::set<ClipId> clipTargets;if(target.scope==RangeScope::Clip)clipTargets.insert(target.clip);
+    for(const Frame at:{range->start,range->end}){
+        std::vector<ClipId> ids;
+        for(const auto& c:next.clips)if(std::find(targets.begin(),targets.end(),c.track)!=targets.end()&&(target.scope!=RangeScope::Clip||clipTargets.contains(c.id))&&c.start<at&&c.end()>at)ids.push_back(c.id);
+        for(auto id:ids){const auto c=next.clip(id);if(c.start>=at||c.end()<=at)continue;const auto count=next.clips.size();next.split(id,at);changed=true;
+            if(target.scope==RangeScope::Clip)for(size_t i=count;i<next.clips.size();++i)if(next.clips[i].track==target.track)clipTargets.insert(next.clips[i].id);
+        }
+    }
+    require(changed,"范围边界位于空隙或已有切点，没有需要分割的片段。");next.validate();clips=std::move(next.clips);
 }
 QJsonObject Project::json(const QString& directory) const
 {
-    QJsonArray aa, cc, tt, mm;
+    QJsonArray aa, cc, tt, mm, rr;
     for (const auto& a : assets) {
         QJsonArray ss;
         for (const auto& s : a.streams) ss.append(QJsonObject{{"index",s.index},{"video",s.video},{"codec",s.codec},
@@ -302,14 +366,18 @@ QJsonObject Project::json(const QString& directory) const
     }
     for (const auto& t : tracks) tt.append(QJsonObject{{"muted",t.muted},{"solo",t.solo},{"locked",t.locked},{"gain",t.gain}});
     for(const auto& m:markers)mm.append(QJsonObject{{"id",m.id.toString()},{"position",m.position.value},{"name",m.name}});
-    QJsonObject result{{"version",2},{"timebase",timebase},{"fpsNum",30},{"fpsDen",1},{"width",1920},{"height",1080},
-                       {"color","SDR-BT709-8"},{"assets",aa},{"clips",cc},{"tracks",tt},{"markers",mm}};
-    if (range) result["range"] = QJsonObject{{"start",range->start.value},{"end",range->end.value}};
+    for(const auto& r:savedRanges){
+        QJsonArray refs;for(auto t:r.target.targets())refs.append(trackRole(t));
+        const QJsonObject target{{"kind",r.target.scope==RangeScope::Clip?"clip":"tracks"},{"extent",int(r.target.scope)},{"displayTrack",trackRole(r.target.track)},{"clipId",r.target.clip.toString()},{"trackRoles",refs}};
+        rr.append(QJsonObject{{"id",r.id.toString()},{"name",r.name},{"start",r.span.start.value},{"end",r.span.end.value},{"target",target}});
+    }
+    QJsonObject result{{"version",3},{"timebase",timebase},{"fpsNum",30},{"fpsDen",1},{"width",1920},{"height",1080},
+                       {"color","SDR-BT709-8"},{"assets",aa},{"clips",cc},{"tracks",tt},{"markers",mm},{"savedRanges",rr}};
     return result;
 }
 Project Project::fromJson(const QJsonObject& object, const QString& directory)
 {
-    const auto version=integer(object,"version",1,2);
+    const auto version=integer(object,"version",1,3);
     integer(object,"timebase",timebase,timebase); integer(object,"fpsNum",30,30); integer(object,"fpsDen",1,1);
     integer(object,"width",1920,1920); integer(object,"height",1080,1080);
     require(string(object,"color") == "SDR-BT709-8", "不支持的工程色彩配置。");
@@ -346,8 +414,17 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
     }
     auto tracks = array(object,"tracks"); require(tracks.size()==3,"工程应包含 V1/A1/A2 三条轨道。");
     for (int i=0;i<3;++i) { auto t=tracks[i].toObject(); p.tracks[i]={boolean(t,"muted"),boolean(t,"solo"),boolean(t,"locked"),real(t,"gain")}; }
-    if (object.contains("range")) { auto r=object["range"].toObject(); p.range=Range{{int(integer(r,"start",0,maximumFrames))},{int(integer(r,"end",1,maximumFrames))}}; }
+    // Legacy range has no target context. Transient selection is not persisted.
     if(version>=2)for(const auto& item:array(object,"markers")){const auto m=item.toObject();p.markers.push_back({QUuid(string(m,"id")),{int(integer(m,"position",0,maximumFrames))},string(m,"name")});}
+    if(version>=3)for(const auto& item:array(object,"savedRanges")){
+        const auto r=item.toObject(),t=r["target"].toObject();RangeTarget target;
+        target.scope=RangeScope(integer(t,"extent",0,2));target.track=roleTrack(string(t,"displayTrack"));target.clip=QUuid(string(t,"clipId"));
+        require(string(t,"kind")== (target.scope==RangeScope::Clip?"clip":"tracks"),"范围目标引用结构不匹配。");
+        for(const auto& role:array(t,"trackRoles")){require(role.isString(),"范围轨道引用无效。");target.tracks.push_back(roleTrack(role.toString()));}
+        require(!target.tracks.empty(),"范围必须包含明确目标。");
+        if(target.tracks==std::vector<Track>{target.track})target.tracks.clear();
+        p.savedRanges.push_back({QUuid(string(r,"id")),string(r,"name"),{{int(integer(r,"start",0,maximumFrames))},{int(integer(r,"end",1,maximumFrames))}},target});
+    }
     p.validate(); return p;
 }
 void Project::save(const QString& file) const
