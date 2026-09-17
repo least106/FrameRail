@@ -127,6 +127,9 @@ struct Project {
     void move(const ClipId& id, Frame at);
     void trim(const ClipId& id, Frame newStart, Frame newEnd);
     void split(const ClipId& id, Frame at);
+    // Interior clips on explicit targets, including their linked companions.
+    std::vector<ClipId> splitTargets(const RangeTarget& target, Frame at) const;
+    void splitAt(const RangeTarget& target, Frame at);
     void remove(const ClipId& id);
     void toggleLink(const ClipId& id);
     void effect(Track target, std::optional<ClipId> selected, EffectKind kind, double first, double last);

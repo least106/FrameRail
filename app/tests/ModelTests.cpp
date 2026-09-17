@@ -13,6 +13,30 @@ class ModelTests: public QObject {
         a.streams={v,s};p.assets.push_back(a);p.insert(a.id,{0},Track::Video,1);p.validate();return p;
     }
 private slots:
+    void splitAtExplicitTargets(){
+        auto original=fixture();original.insert(original.assets.front().id,{0},Track::External,1);
+        // A2 first proves a later locked linked group cannot leave an earlier split behind.
+        std::rotate(original.clips.begin(),original.clips.end()-1,original.clips.end());original.validate();
+        const RangeTarget external{RangeScope::Track,Track::Video,{}, {Track::External}};
+        auto p=original;const auto ids=p.splitTargets(external,{60});QCOMPARE(ids.size(),size_t(1));QCOMPARE(p.clip(ids.front()).track,Track::External);
+        p.splitAt(external,{60});QCOMPARE(p.clips.size(),size_t(4));for(const auto& c:original.clips)if(c.track!=Track::External)QCOMPARE(p.clip(c.id),c);
+        const auto cut=p;QVERIFY_EXCEPTION_THROWN(p.splitAt(external,{60}),std::runtime_error);QCOMPARE(p,cut);
+        const RangeTarget all{RangeScope::Sequence,Track::Video,{}, {Track::Video,Track::Original,Track::External}};
+        History h;h.reset(original);h.apply([&](auto& q){q.splitAt(all,{60});});QCOMPARE(h.project.clips.size(),size_t(6));
+        for(const auto& c:h.project.clips)QCOMPARE(c.duration.value,60);
+        const auto split=h.project;QVERIFY(h.undo());QCOMPARE(h.project,original);QVERIFY(h.redo());QCOMPARE(h.project,split);QVERIFY(h.undo());
+        const RangeTarget linked{RangeScope::Track,Track::External,{}, {Track::Video,Track::External}};
+        for(int locked:{1,2}){
+            p=original;p.tracks[locked].locked=true;const auto before=p;
+            QVERIFY_EXCEPTION_THROWN(p.splitAt(linked,{60}),std::runtime_error);QCOMPARE(p,before);
+            h.reset(p);QVERIFY_EXCEPTION_THROWN(h.apply([&](auto& q){q.splitAt(linked,{60});}),std::runtime_error);QCOMPARE(h.project,before);QVERIFY(!h.undo());
+        }
+        p=original;for(int frame:{0,120,150}){QVERIFY(p.splitTargets(all,{frame}).empty());QVERIFY_EXCEPTION_THROWN(p.splitAt(all,{frame}),std::runtime_error);QCOMPARE(p,original);}
+        const auto video=std::find_if(p.clips.begin(),p.clips.end(),[](const auto& c){return c.track==Track::Video;})->id;
+        const RangeTarget clip{RangeScope::Clip,Track::Video,video,{}};QCOMPARE(p.splitTargets(clip,{60}).size(),size_t(2));p.splitAt(clip,{60});QCOMPARE(p.clips.size(),size_t(5));QCOMPARE(p.clip(original.clips.front().id),original.clips.front());
+        const RangeTarget cleared{RangeScope::Clip,Track::Video,{},{}};QVERIFY(p.splitTargets(cleared,{90}).empty());
+        QVERIFY_EXCEPTION_THROWN(p.splitAt(cleared,{90}),std::runtime_error);
+    }
     void rangesAcrossGapsAndTargets(){
         auto p=fixture();p.insert(p.assets.front().id,{150},Track::Video,1);
         const RangeTarget video{RangeScope::Track,Track::Video,{}};
@@ -29,7 +53,7 @@ private slots:
         p.tracks[1].locked=false;p.splitRange(video);QCOMPARE(p.clips.size(),size_t(8));for(const auto& c:p.clips)QVERIFY(c.duration.value>0);
         unchanged=p;QVERIFY_EXCEPTION_THROWN(p.splitRange(video),std::runtime_error);QCOMPARE(p,unchanged);
     }
-    void savedRangesAndMigration(){
+    void savedRangesCurrentFormat(){
         History h;h.reset(fixture());const auto clip=h.project.clips.back().id;const RangeTarget target{RangeScope::Clip,Track::Video,clip};
         for(int f:{30,60,90,120})h.project.markers.push_back({QUuid::createUuid(),{f},{}});
         SavedRangeId r1,r2;h.apply([&](auto& p){p.selectRange(p.markerSpan({p.markers[0].id,p.markers[2].id},0,target),target);r1=p.saveRange(target,"R1");});
@@ -37,7 +61,6 @@ private slots:
         QCOMPARE(h.project.savedRanges.size(),size_t(2));QVERIFY(r1!=r2);h.project.activateRange(r1);QCOMPARE(*h.project.range,(Range{{30},{90}}));h.project.activateRange(r2);QCOMPARE(*h.project.range,(Range{{60},{120}}));
         h.apply([&](auto& p){p.renameRange(r1,"重叠范围");p.removeRange(r2);});QCOMPARE(h.project.savedRanges.size(),size_t(1));QVERIFY(h.undo());QVERIFY(h.redo());QVERIFY(h.undo());
         auto p=h.project;p.range.reset();const auto json=p.json(QDir::currentPath());QCOMPARE(json["version"].toInt(),3);QCOMPARE(Project::fromJson(json,QDir::currentPath()),p);
-        auto old=json;old["version"]=2;old.remove("savedRanges");old["range"]=QJsonObject{{"start",30},{"end",90}};auto migrated=Project::fromJson(old,QDir::currentPath());QVERIFY(migrated.savedRanges.empty());QVERIFY(!migrated.range);QCOMPARE(migrated.clips,p.clips);
         const auto original=h.project.savedRanges;h.apply([&](auto& q){q.moveMarker(q.markers[0].id,{10});q.removeMarker(q.markers[1].id);});QCOMPARE(h.project.savedRanges,original);
         h.apply([&](auto& q){q.move(clip,{150});});QVERIFY(!h.project.savedRangeIssue(h.project.savedRange(r1)).isEmpty());QCOMPARE(h.project.savedRanges,original);QVERIFY(h.undo());QVERIFY(h.project.savedRangeIssue(h.project.savedRange(r1)).isEmpty());
         h.apply([&](auto& q){q.remove(clip);});QVERIFY(!h.project.savedRangeIssue(h.project.savedRange(r1)).isEmpty());h.project.validate();QCOMPARE(Project::fromJson(h.project.json(QDir::currentPath()),QDir::currentPath()).savedRanges,original);
@@ -107,13 +130,14 @@ private slots:
         QCOMPARE(h.project.clips.size(),size_t(2));}
     void serialization(){try { auto p=fixture();QTemporaryDir dir(QDir::current().filePath(".deps/prototype/model-XXXXXX"));QVERIFY(dir.isValid());const auto path=dir.filePath("工程.json");
         p.range=Range{{0},{1}};p.save(path);auto q=Project::load(path);QCOMPARE(q.json(dir.path()),p.json(dir.path()));
+        for(int version : {1,2,4}){auto unsupported=p.json(dir.path());unsupported["version"]=version;QVERIFY_EXCEPTION_THROWN(Project::fromJson(unsupported,dir.path()),std::runtime_error);}
         auto invalid=p.json(dir.path());invalid["version"]=4;QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,dir.path()),std::runtime_error);
-        auto cc=invalid["clips"].toArray();auto c=cc[0].toObject();c["duration"]=0.5;cc[0]=c;invalid["version"]=1;invalid["clips"]=cc;
+        auto cc=invalid["clips"].toArray();auto c=cc[0].toObject();c["duration"]=0.5;cc[0]=c;invalid["version"]=3;invalid["clips"]=cc;
         QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,dir.path()),std::runtime_error);
         p.clips[0].duration={0};QVERIFY_EXCEPTION_THROWN(p.save(path),std::runtime_error);
         QCOMPARE(Project::load(path).json(dir.path()),q.json(dir.path()));
         }catch(const std::exception& e){QFAIL(e.what());}}
-    void markersAndMigration(){
+    void markersCurrentFormat(){
         History h;h.reset(fixture());const auto clip=h.project.clips.back().id;
         std::vector<MarkerId> ids;for(int f:{0,30,31,60,90,120}){Marker m;m.position={f};ids.push_back(m.id);h.apply([&](auto& p){p.markers.push_back(m);});}
         auto select=[&](std::vector<MarkerId> points,int edge=0){h.apply([&](auto& p){p.markerRange(points,edge,Track::Video,clip);});};
@@ -133,7 +157,6 @@ private slots:
         h.project.tracks[0].locked=true;select({ids[1],ids[2]});QCOMPARE(*h.project.range,(Range{{31},{40}}));h.project.tracks[0].locked=false;
         QVERIFY_EXCEPTION_THROWN(h.apply([&](auto& p){p.markerRange({ids[1]},1,Track::External,{});}),std::runtime_error);
         const auto json=h.project.json(QDir::currentPath());auto persisted=h.project;persisted.range.reset();QCOMPARE(Project::fromJson(json,QDir::currentPath()),persisted);
-        auto old=json;old["version"]=1;old.remove("markers");auto migrated=Project::fromJson(old,QDir::currentPath());QVERIFY(migrated.markers.empty());QCOMPARE(migrated.clips,h.project.clips);QVERIFY(!migrated.range);
         auto invalid=json;auto mm=invalid["markers"].toArray();mm.append(mm.at(0));invalid["markers"]=mm;QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,QDir::currentPath()),std::runtime_error);
     }
     void noOpAndRenderChanges(){History h;h.reset(fixture());const auto p=h.project;QVERIFY(!h.apply([](auto&){}));QVERIFY(!h.undo());

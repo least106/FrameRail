@@ -2,6 +2,9 @@ param([switch]$SkipBuild,[switch]$Ui,[switch]$Export,[switch]$Real,[string]$Buil
 $ErrorActionPreference = 'Stop'
 if (-not $SkipBuild) { & "$PSScriptRoot\Build-Prototype.ps1" -BuildDirectory $BuildDirectory }
 . "$PSScriptRoot\Enter-Dev.ps1"
+# Native tests use repository-relative fixtures and outputs.
+Push-Location -LiteralPath $ProjectRoot
+try {
 $taskBuildDir = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$BuildDirectory))
 & "$PSScriptRoot\New-PrototypeFixtures.ps1"
 $taskDir = "$DepsRoot\prototype"
@@ -70,3 +73,5 @@ if ($Export) {
     }
     $taskMeasurements | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$taskDir\export-measurements.json" -Encoding utf8
 }
+
+} finally { Pop-Location }

@@ -7,6 +7,13 @@ using namespace cut;
 class TimelineTests:public QObject {
     Q_OBJECT
 private slots:
+    void clearClipTargetAndDerivedRegions(){
+        Project p;Asset a;a.path="sample.mp4";a.duration={360000};Stream v;v.video=true;v.index=0;a.streams={v};p.assets={a};p.insert(a.id,{0},Track::Video,-1);
+        Timeline timeline;timeline.setProject(&p);timeline.setSelected(p.clips.front().id);timeline.setRangeTarget({RangeScope::Clip,Track::Video,p.clips.front().id,{}});
+        const auto regions=timeline.regions();QVERIFY(!regions.empty());timeline.clearTimeSelection();QCOMPARE(timeline.selected(),p.clips.front().id);QCOMPARE(timeline.regions(),regions);
+        timeline.clearSelection();QVERIFY(timeline.selected().isNull());QVERIFY(timeline.regions().empty());timeline.setProject(&p);QVERIFY(timeline.regions().empty());
+        timeline.setRangeTarget({RangeScope::Track,Track::Video,{},{}});timeline.clearSelection();QCOMPARE(timeline.regions(),regions);
+    }
     void intervalsGapsAndManyMarkers(){
         Project p;Asset asset;asset.path="sample.mkv";asset.duration={timebase*20000};Stream video;video.video=true;video.index=0;asset.streams={video};p.assets={asset};p.insert(asset.id,{0},Track::Video,-1);
         p.clips.front().duration={120};p.insert(asset.id,{150},Track::Video,-1);p.clips.back().duration={120};
@@ -21,6 +28,12 @@ private slots:
         QElapsedTimer timer;timer.start();for(int i=0;i<30;++i)timeline.setProject(&p);const double deriveMs=timer.nsecsElapsed()/1.0e6/30;
         QCOMPARE(timeline.regions().size(),size_t(10001));timer.restart();for(int i=0;i<30;++i){timeline.setPosition(i);const auto screenshot=timeline.grab();QVERIFY(!screenshot.isNull());}const double paintMs=timer.nsecsElapsed()/1.0e6/30;
         QFile report(".deps/prototype/round3-interval-cost.json");QVERIFY(report.open(QIODevice::WriteOnly));report.write(QJsonDocument(QJsonObject{{"markers",10000},{"regions",10001},{"iterations",30},{"deriveAndSortMsMean",deriveMs},{"qtGrabMsMean",paintMs},{"width",timeline.width()},{"height",timeline.height()},{"dpr",timeline.devicePixelRatioF()},{"qt",qVersion()}}).toJson());
+    }
+    void layeredRangesRemainReachable(){
+        Project p;Asset a;a.path="sample.mp4";a.duration={360000};Stream v;v.video=true;v.index=0;a.streams={v};p.assets={a};p.insert(a.id,{0},Track::Video,-1);RangeTarget target{RangeScope::Track,Track::Video,{}};
+        for(int i=0;i<20;++i){p.selectRange({{i},{90+i}},target);p.saveRange(target,QString::number(i));}p.range.reset();
+        Timeline timeline;timeline.resize(800,380);timeline.setProject(&p);timeline.setRangeTarget(target);timeline.show();QVERIFY(QTest::qWaitForWindowExposed(&timeline));QSignalSpy picked(&timeline,&Timeline::rangeLinePicked),menus(&timeline,&Timeline::rangeMenu);
+        for(int i=0;i<20;++i){timeline.verticalScrollBar()->setValue(i);const auto point=timeline.rangeLineRect(i).center().toPoint();QVERIFY(point.y()<timeline.viewport()->height());QTest::mouseClick(timeline.viewport(),Qt::LeftButton,Qt::NoModifier,point);QCOMPARE(picked.last()[0].toUuid(),p.savedRanges[i].id);QTest::mouseClick(timeline.viewport(),Qt::RightButton,Qt::NoModifier,point);QCOMPARE(menus.last()[0].toUuid(),p.savedRanges[i].id);}
     }
     void dragAndTrim(){Project p;Asset a;a.path="sample.mp4";a.duration={360000};Stream video;video.index=0;video.video=true;a.streams.push_back(video);p.assets.push_back(a);p.insert(a.id,{0},Track::Video,-1);
         Timeline timeline;timeline.resize(900,280);timeline.setProject(&p);timeline.show();QVERIFY(QTest::qWaitForWindowExposed(&timeline));

@@ -1,5 +1,7 @@
 #include "Editor.h"
 #include "CheckBox.h"
+#include "NumberBox.h"
+#include <QScrollArea>
 #include "ComboBox.h"
 #include "ToolIcons.h"
 #include "model/AssetLabels.h"
@@ -32,7 +34,7 @@
 #include <algorithm>
 
 namespace cut {
-VideoSurface::VideoSurface(QWidget* parent):QWidget(parent){setMinimumSize(480,270);setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);}
+VideoSurface::VideoSurface(QWidget* parent):QWidget(parent){setMinimumSize(240,135);setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);}
 void VideoSurface::paintEvent(QPaintEvent*)
 {
     QPainter p(this);p.fillRect(rect(),QColor("#080b10"));
@@ -71,7 +73,7 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
     // History stores model ranges, but the current UI target is not serialized.
     // Never restore a range from another target while undoing actual edits.
     auto restoreHistory=[this](bool redo){const auto before=history_.project;if(redo?history_.redo():history_.undo()){
-        const bool active=before.range.has_value()||history_.project.range.has_value();history_.project.range.reset();changed(before);
+        const bool active=before.range.has_value()||history_.project.range.has_value();history_.project.range.reset();activeSavedRange_={};timeline_->setRangeLine({});changed(before);
         if(active)report("已恢复编辑，请重新选择活动区间。");
     }};
     action(edit,"撤销",QKeySequence::Undo,[restoreHistory]{restoreHistory(false);});action(edit,"重做",QKeySequence::Redo,[restoreHistory]{restoreHistory(true);});
@@ -82,7 +84,7 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
     action(edit,"普通删除（保留空隙）",QKeySequence::Delete,[this]{command([&](auto& p){p.remove(timeline_->selected());});});
     linkAction_=action(edit,"链接音视频",QKeySequence("Ctrl+L"),[this]{command([&](auto& p){p.toggleLink(timeline_->selected());});});linkAction_->setObjectName("toggleLink");
     auto* help=menuBar()->addMenu("帮助");
-    action(help,"编辑操作…",QKeySequence("F1"),[this]{QMessageBox::information(this,"编辑操作","选择 V：单击片段/下方区间，拖动片段移动，边缘修剪；区间条可跨空隙拖选。\n剃刀 C：点击片段分割，遵循音视频链接和锁定。\n序列标记 B：点击标尺添加全局点，拖动菱形移动；M 在节目播放头添加。\nEscape 返回选择工具。点击播放头手柄可在任意工具中定位。\n保存当前范围可反复调用；重叠范围的同类效果在本次范围内替换。\n截图锁定当前源/节目帧，生成全尺寸 BT.709 PNG。\n目标边界或标记变化后须重新选择区间；保存范围和已应用效果保留。\n高级两点范围：Ctrl 选择两个标记后使用“更多”。\n素材右键可复制或查看完整路径。");});
+    action(help,"编辑操作…",QKeySequence("F1"),[this]{QMessageBox::information(this,"编辑操作","V 选择，C 剃刀，B 序列标记，M 在节目播放头添加标记。\n拖动片段移动，拖动边缘修剪；剃刀点击片段或标记分割，遵循链接和锁定。\n点击基础区间选择；跨区间拖选或在下方空白拖选建立范围线，拖动端点调整。\n右键范围导出此段、分割或设置效果；右键标记组成范围。\nEscape 或空白点击清除选择；属性输入和菜单保持选择。\n轨道头部控制静音、独奏、锁定和音量；0 dB 不增不减。\n范围淡入淡出沿用线性振幅插值；-60 dB 表示静音。\nCtrl+M 打开导出，Ctrl+Shift+E 截取当前全尺寸帧。");});
     action(help,"工程信息…",{},[this]{QMessageBox::information(this,"工程信息","当前原型：1920×1080 / 30 fps / SDR BT.709 / 48 kHz 双声道。\n预览尺寸不改变导出；HDR/10-bit 输入尚不支持。\n固定 V1 / A1 / A2，当前仅 MKV 输出。同轨重叠会拒绝。\n范围效果限所选片段或目标轨道；范围导出包含该时间段的全部活动轨道。");});
     auto* bar=addToolBar("播放");bar->setMovable(false);
     auto button=[&](const QString& text,auto fn){auto* b=new QPushButton(text);bar->addWidget(b);connect(b,&QPushButton::clicked,this,fn);return b;};
@@ -90,19 +92,7 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
     auto toggle=[this]{if(!previewAvailable_)return;playing_=!playing_;preview_.transport(position_,playing_);};
     auto shortcut=[&](const QKeySequence& key,auto fn){auto* s=new QShortcut(key,this);connect(s,&QShortcut::activated,this,fn);};
     shortcut(QKeySequence(Qt::Key_Space),toggle);shortcut(QKeySequence(Qt::Key_Left),[this]{seek(std::max(0,position_-1));});shortcut(QKeySequence(Qt::Key_Right),[this]{seek(position_+1);});
-    auto setIn=[this]{if(source_){report("入出点操作用于节目时间线，请切换到节目监视器。");return;}command([&](auto& p){const int end=p.range&&p.range->end.value>position_?p.range->end.value:p.length().value;p.selectRange({{position_},{end}},rangeTarget_);});};
-    auto setOut=[this]{if(source_){report("请切换到节目监视器后设置序列出点。");return;}command([&](auto& p){const int start=p.range&&p.range->start.value<=position_?p.range->start.value:0;p.selectRange({{start},{position_+1}},rangeTarget_);});};
-    auto* markersMenu=menuBar()->addMenu("序列标记");
-    auto addMarker=[this]{if(source_){report("M 添加序列标记：请先切换到节目监视器。");return;}command([&](auto& p){require(p.length().value>0,"时间线为空。");p.markers.push_back({QUuid::createUuid(),{position_},{}});});};
-    action(markersMenu,"在节目播放头添加标记",QKeySequence("M"),addMarker);
-    action(markersMenu,"两个所选标记 → 范围",{},[this]{markerRange(0);});
-    action(markersMenu,"目标起点 → 所选标记",{},[this]{markerRange(-1);});
-    action(markersMenu,"所选标记 → 目标终点",{},[this]{markerRange(1);});
-    action(markersMenu,"在所选标记处分割所选片段",{},[this]{command([&](auto& p){const auto& ids=timeline_->selectedMarkers();require(ids.size()==1,"请选择一个序列标记。");p.split(timeline_->selected(),p.marker(ids.front()).position);});});
-    action(markersMenu,"命名所选标记…",{},[this]{try{const auto& ids=timeline_->selectedMarkers();require(ids.size()==1,"请选择一个标记。");const auto m=history_.project.marker(ids.front());bool ok=false;const auto name=QInputDialog::getText(this,"标记名称","名称（可留空）",QLineEdit::Normal,m.name,&ok);if(ok)command([&](auto& p){const_cast<Marker&>(p.marker(m.id)).name=name;});}catch(const std::exception& e){report(QString::fromUtf8(e.what()));}});
-    action(markersMenu,"删除所选标记",{},[this]{command([&](auto& p){const auto ids=timeline_->selectedMarkers();require(!ids.empty(),"请选择标记。");for(const auto& id:ids)p.removeMarker(id);});});
-    markersMenu->addSeparator();auto* inOut=markersMenu->addMenu("辅助：入出点 I / O");
-    action(inOut,"I 入点",QKeySequence("I"),setIn);action(inOut,"O 出点",QKeySequence("O"),setOut);
+    action(edit,"在节目播放头添加标记",QKeySequence("M"),[this]{if(source_){report("请先切换到节目监视器。");return;}command([&](auto& p){require(p.length().value>0,"时间线为空。");p.markers.push_back({QUuid::createUuid(),{position_},{}});});});
     button("− 时间线",[this]{timeline_->zoom(.8);});button("+ 时间线",[this]{timeline_->zoom(1.25);});
     auto* quality=new ComboBox;quality->setObjectName("previewQuality");quality->setMaximumWidth(170);quality->setToolTip("预览尺寸；不改变最终输出");quality->addItems({"预览 1/2","预览完整"});bar->addWidget(quality);
     connect(quality,&QComboBox::currentIndexChanged,this,[this](int i){half_=i==0;rebuild();});
@@ -128,28 +118,21 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
     };
     auto* select=tool("选择","V",Timeline::Tool::Select,ToolIcon::Select,"selectTool");select->setChecked(true);
     tool("剃刀","C",Timeline::Tool::Razor,ToolIcon::Razor,"razorTool");tool("序列标记","B",Timeline::Tool::Marker,ToolIcon::Marker,"markerTool");
-    shortcut(QKeySequence(Qt::Key_Escape),[select]{select->trigger();});
+    shortcut(QKeySequence(Qt::Key_Escape),[this,select]{timeline_->clearSelection();select->trigger();});
     auto* link=new QToolButton;link->setObjectName("linkButton");link->setDefaultAction(linkAction_);link->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);markerControls->addWidget(link);
-    auto* clear=new QToolButton;clear->setObjectName("clearRange");clear->setIcon(toolIcon(ToolIcon::Clear));clear->setToolTip("清除活动范围，保留标记");clear->setAccessibleName("清除活动范围");markerControls->addWidget(clear);connect(clear,&QToolButton::clicked,this,[this]{command([](auto& p){p.range.reset();});});
-    auto* more=new QToolButton;more->setText("更多 ▾");more->setMenu(markersMenu);more->setPopupMode(QToolButton::InstantPopup);markerControls->addWidget(more);markerControls->addStretch();layout->addLayout(markerControls);
-    rangeLabel_->setObjectName("rangeSummary");rangeLabel_->setToolTip("单击片段中的区间，或拖选下方连续区间。右侧设置范围目标；F1 查看帮助。");auto* rangeRow=new QHBoxLayout;savedRanges_=new ComboBox;savedRanges_->setObjectName("savedRanges");savedRanges_->setMaximumWidth(235);savedRanges_->setMinimumWidth(200);savedRanges_->setMinimumContentsLength(7);rangeRow->addWidget(savedRanges_);
-    auto* storeRange=new QToolButton;storeRange->setObjectName("saveRange");storeRange->setText("保存范围");storeRange->setToolTip("保存当前范围及明确目标，可与其他范围重叠");rangeRow->addWidget(storeRange);rangeRow->addWidget(rangeLabel_,1);layout->addLayout(rangeRow);
-    connect(storeRange,&QToolButton::clicked,this,[this]{saveCurrentRange();});connect(savedRanges_,&QComboBox::activated,this,[this](int row){if(row>0)activateSavedRange(savedRanges_->itemData(row).toUuid());else{activeSavedRange_={};command([](auto& p){p.range.reset();});}});
-    action(markersMenu,"所选两点 → 保存范围",{},[this]{saveCurrentRange(true);});
-    action(markersMenu,"更新所选保存范围为当前选择",{},[this]{command([&](auto& p){p.updateRange(activeSavedRange_,rangeTarget_);});});
-    action(markersMenu,"重命名保存范围…",{},[this]{try{const auto value=history_.project.savedRange(activeSavedRange_);bool ok=false;const auto name=QInputDialog::getText(this,"范围名称","名称",QLineEdit::Normal,value.name,&ok);if(ok)command([&](auto& p){p.renameRange(value.id,name);});}catch(const std::exception& e){report(QString::fromUtf8(e.what()));}});
-    action(markersMenu,"删除保存范围",{},[this]{command([&](auto& p){p.removeRange(activeSavedRange_);});});
-    action(markersMenu,"按活动范围边界分割",{},[this]{monitorMode(false);command([&](auto& p){p.splitRange(rangeTarget_);});});
-    timeline_=new Timeline;layout->addWidget(timeline_);setCentralWidget(central);
+    markerControls->addStretch();layout->addLayout(markerControls);
+    rangeLabel_->setObjectName("rangeSummary");rangeLabel_->setToolTip("拖选基础区间建立范围线；空白范围区可按帧拖选。右键对象执行操作。Escape 清除选择。");layout->addWidget(rangeLabel_);
+    timeline_=new Timeline;layout->addWidget(timeline_);
+    auto* workScroll=new QScrollArea;workScroll->setObjectName("workspaceScroll");workScroll->setWidgetResizable(true);workScroll->setWidget(central);workScroll->setMinimumSize(260,240);setCentralWidget(workScroll);
     auto* follow=button("跟随播放头",[this]{timeline_->resumeFollow();});follow->setToolTip("手动滚动会暂停跟随；点击返回播放头并恢复跟随。");
     connect(timeline_,&Timeline::followChanged,this,[follow](bool on){follow->setText(on?"跟随播放头":"回到播放头");});
     connect(timeline_,&Timeline::seek,this,[this](int f){if(source_){sourcePositions_[currentAsset_]=position_;source_=false;playing_=false;position_=programPosition_=f;rebuild();}else seek(f);});
     connect(timeline_,&Timeline::markerMoved,this,[this](QUuid id,int f){command([&](auto& p){p.moveMarker(id,{f});});});
     connect(timeline_,&Timeline::markerAdded,this,[this](int f){monitorMode(false);command([&](auto& p){require(p.length().value>0&&f<=p.length().value,"标记位置超出节目时间线。");p.markers.push_back({QUuid::createUuid(),{f},{}});});});
     connect(timeline_,&Timeline::splitRequested,this,[this](QUuid id,int f){monitorMode(false);command([&](auto& p){p.split(id,{f});});});
-    connect(timeline_,&Timeline::rangePicked,this,[this](int start,int end){command([&](auto& p){p.selectRange({{start},{end}},rangeTarget_);});if(history_.project.range==Range{{start},{end}})report("就绪");});
-    connect(timeline_,&Timeline::interactionRejected,this,&Editor::report);
-    connect(timeline_,&Timeline::markersSelected,this,&Editor::syncSelectionControls);
+    connect(timeline_,&Timeline::rangePicked,this,[this](int start,int end){pickRange({{start},{end}});});
+    connect(timeline_,&Timeline::interactionRejected,this,[this](const QString& message){report(message);timeline_->showFeedback(message);});
+    connect(timeline_,&Timeline::markersSelected,this,[this]{if(!timeline_->selectedMarkers().empty())clearRangeSelection();syncSelectionControls();});
     connect(timeline_,&Timeline::selectedClip,this,&Editor::selectClip);
     connect(timeline_,&Timeline::moved,this,[this](QUuid id,int start){command([&](auto& p){p.move(id,{start});});});
     connect(timeline_,&Timeline::trimmed,this,[this](QUuid id,int start,int end){command([&](auto& p){p.trim(id,{start},{end});});});
@@ -171,44 +154,53 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
     insertAudio->setToolTip("从当前视频或纯音频素材提取选用音流，只插入所选音轨。拖到音轨也可完成此操作。");
     auto* relocate=new QPushButton("重定位所选素材…");binLayout->addWidget(relocate);
     connect(relocate,&QPushButton::clicked,this,[this]{if(currentAsset_.isNull())return;const auto file=QFileDialog::getOpenFileName(this,"重定位素材");if(!file.isEmpty())relocateAsset(currentAsset_,file);});
-    binDock->setWidget(bin);addDockWidget(Qt::LeftDockWidgetArea,binDock);binDock->setMinimumWidth(240);
-    auto* effectDock=new QDockWidget("范围效果与混音",this);auto* panel=new QWidget;auto* form=new QFormLayout(panel);
+    auto* binScroll=new QScrollArea;binScroll->setWidgetResizable(true);binScroll->setWidget(bin);binDock->setWidget(binScroll);addDockWidget(Qt::LeftDockWidgetArea,binDock);binDock->setMinimumWidth(180);
+    auto* effectDock=new QDockWidget("属性 / 效果",this);effectDock->setObjectName("propertiesDock");auto* panel=new QWidget;auto* form=new QFormLayout(panel);
     scope_=new ComboBox;scope_->setObjectName("rangeScope");scope_->addItems({"所选片段","目标轨道","序列边界"});scope_->setToolTip("区间按显示轨道派生，可选择空隙；效果只写入明确勾选的目标。锁定轨道可选范围，写入时检查。");form->addRow("范围目标",scope_);
-    target_=new ComboBox;target_->setObjectName("targetTrack");target_->addItems({"V1 视频","A1 原声","A2 外部音频"});form->addRow("显示 / 混音轨",target_);
+    target_=new ComboBox;target_->setObjectName("targetTrack");target_->addItems({"V1 视频","A1 原声","A2 外部音频"});form->addRow("显示轨道",target_);
     effectTargets_=new QToolButton;effectTargets_->setObjectName("effectTargets");effectTargets_->setPopupMode(QToolButton::InstantPopup);auto* targetMenu=new QMenu(effectTargets_);effectTargets_->setMenu(targetMenu);
     for(int t=0;t<3;++t){auto* a=targetMenu->addAction(t==0?"V1 视频":t==1?"A1 原声":"A2 外部音频");a->setCheckable(true);a->setChecked(t==0);effectTrackActions_[t]=a;
         connect(a,&QAction::triggered,this,[this,t](bool checked){if(!checked&&effectTracks_.size()==1){effectTrackActions_[t]->setChecked(true);report("至少保留一个效果目标。");return;}
             if(checked)effectTracks_.push_back(Track(t));else std::erase(effectTracks_,Track(t));std::sort(effectTracks_.begin(),effectTracks_.end());changeRangeTarget();});
     }form->addRow("效果 / 分割目标",effectTargets_);
     connect(target_,&QComboBox::currentIndexChanged,this,[this]{syncTrack();changeRangeTarget();});connect(scope_,&QComboBox::currentIndexChanged,this,&Editor::changeRangeTarget);
-    auto spin=[](double min,double max,double value,double step){auto* s=new QDoubleSpinBox;s->setRange(min,max);s->setDecimals(3);s->setSingleStep(step);s->setValue(value);return s;};
-    first_=spin(0,4,1,.1);last_=spin(0,4,1,.1);crop_=spin(0,.48,.1,.01);
-    crop_->setObjectName("cropAmount");
-    form->addRow("起点值（倍率）",first_);form->addRow("终点值（线性）",last_);
-    auto* zoom=new QPushButton("应用范围缩放 / 更新");form->addRow(zoom);connect(zoom,&QPushButton::clicked,this,[this]{applyEffect(EffectKind::Zoom);});
-    form->addRow("四边裁剪比例",crop_);auto* cropButton=new QPushButton("应用范围裁剪 / 更新");form->addRow(cropButton);connect(cropButton,&QPushButton::clicked,this,[this]{applyEffect(EffectKind::Crop);});
-    auto* volume=new QPushButton("应用范围音量 / 淡入淡出");form->addRow(volume);connect(volume,&QPushButton::clicked,this,[this]{applyEffect(EffectKind::Volume);});
-    mute_=new CheckBox("静音 M");solo_=new CheckBox("独奏 S");lock_=new CheckBox("锁定编辑");form->addRow(mute_);form->addRow(solo_);form->addRow(lock_);
-    trackGain_=spin(0,8,1,.1);clipGain_=spin(0,8,1,.1);form->addRow("轨道增益",trackGain_);form->addRow("所选片段增益",clipGain_);
-    auto updateTrack=[this]{const int t=target_->currentIndex();command([&](auto& p){p.tracks[t]={mute_->isChecked(),solo_->isChecked(),lock_->isChecked(),trackGain_->value()};});};
-    connect(mute_,&QCheckBox::clicked,this,updateTrack);connect(solo_,&QCheckBox::clicked,this,updateTrack);connect(lock_,&QCheckBox::clicked,this,updateTrack);connect(trackGain_,&QDoubleSpinBox::editingFinished,this,updateTrack);
-    connect(clipGain_,&QDoubleSpinBox::editingFinished,this,[this]{command([&](auto& p){auto& c=p.clip(timeline_->selected());require(c.track!=Track::Video,"请选择音频片段。");require(!p.tracks[int(c.track)].locked,"轨道已锁定。");c.gain=clipGain_->value();});});
-    codec_=new ComboBox;codec_->addItems({"H.264 · libx264","AV1 · NVENC"});form->addRow("对照导出",codec_);
-    rangeExport_=new CheckBox("仅导出节目范围（全部活动轨道）");form->addRow(rangeExport_);
-    auto* output=new QPushButton("导出为 MKV…");form->addRow(output);
-    connect(output,&QPushButton::clicked,this,[this]{try{const auto& p=history_.project;require(p.length().value>0,"时间线为空。");if(rangeExport_->isChecked())require(p.range.has_value(),"请先选择时间线区间。");auto range=rangeExport_->isChecked()?*p.range:Range{{0},p.length()};const auto file=QFileDialog::getSaveFileName(this,"导出新文件",{},"Matroska (*.mkv)",nullptr,QFileDialog::DontConfirmOverwrite);if(file.isEmpty())return;export_.start(p,file.endsWith(".mkv",Qt::CaseInsensitive)?file:file+".mkv",range,codec_->currentIndex()==0?"libx264":"av1_nvenc");report("正在导出启动时的工程快照…");}catch(const std::exception& e){report(QString::fromUtf8(e.what()));}});
-    progress_=new QProgressBar;form->addRow(progress_);auto* cancel=new QPushButton("取消导出");form->addRow(cancel);connect(cancel,&QPushButton::clicked,&export_,&Export::cancel);
-    connect(&export_,&Export::progress,progress_,&QProgressBar::setValue);connect(&export_,&Export::done,this,[this](const QString& path,const QString& error){report(error.isEmpty()?"导出完成："+path:error);});
-    effectDock->setWidget(panel);addDockWidget(Qt::RightDockWidgetArea,effectDock);effectDock->setMinimumWidth(290);
+    auto spin=[](const QString& name,double min,double max,double value,double step,const QString& suffix){auto* s=new NumberBox;s->setObjectName(name);s->setRange(min,max);s->setDecimals(3);s->setSingleStep(step);s->setValue(value);s->setSuffix(suffix);return s;};
+    rangeStart_=spin("rangeStart",0,2592000,0,1," 帧");rangeEnd_=spin("rangeEnd",1,2592000,1,1," 帧");rangeStart_->setDecimals(0);rangeEnd_->setDecimals(0);form->addRow("范围起点",rangeStart_);form->addRow("终点（不含）",rangeEnd_);
+    auto resizeRange=[this]{const Range span{{int(rangeStart_->value())},{int(rangeEnd_->value())}};if(activeSavedRange_.isNull())pickRange(span);else{const auto id=activeSavedRange_;command([&](auto& p){p.selectRange(span,rangeTarget_);p.updateRange(id,rangeTarget_);});}syncSelectionControls();};
+    connect(rangeStart_,&QDoubleSpinBox::editingFinished,this,resizeRange);connect(rangeEnd_,&QDoubleSpinBox::editingFinished,this,resizeRange);
+    effectChoice_=new ComboBox;effectChoice_->setObjectName("effectChoice");effectChoice_->addItems({"缩放","四边裁剪","音频"});form->addRow("属性",effectChoice_);
+    effectPages_=new QStackedWidget;form->addRow(effectPages_);connect(effectChoice_,&QComboBox::currentIndexChanged,effectPages_,&QStackedWidget::setCurrentIndex);
+    auto page=[&]{auto* w=new QWidget;auto* f=new QFormLayout(w);f->setContentsMargins(0,0,0,0);effectPages_->addWidget(w);return f;};
+    auto* zoomForm=page();first_=spin("zoomFirst",.1,4,1,.1," ×");last_=spin("zoomLast",.1,4,1,.1," ×");zoomForm->addRow("缩放倍率",first_);
+    zoomAnimation_=new QToolButton;zoomAnimation_->setText("随时间变化");zoomAnimation_->setCheckable(true);zoomAnimation_->setToolTip("展开终点倍率，在所选范围内线性变化");zoomForm->addRow(zoomAnimation_);zoomForm->addRow("终点倍率",last_);zoomForm->setRowVisible(last_,false);connect(zoomAnimation_,&QToolButton::toggled,this,[zoomForm,this](bool on){zoomForm->setRowVisible(last_,on);});
+    auto* zoom=new QPushButton("应用范围缩放 / 更新");zoomForm->addRow(zoom);connect(zoom,&QPushButton::clicked,this,[this]{applyEffect(EffectKind::Zoom);});
+    auto* cropForm=page();crop_=spin("cropAmount",0,48,10,1," %");crop_->setToolTip("分别从上、下、左、右边缘裁去相同比例");cropForm->addRow("每边裁去",crop_);auto* cropButton=new QPushButton("应用范围裁剪 / 更新");cropForm->addRow(cropButton);connect(cropButton,&QPushButton::clicked,this,[this]{applyEffect(EffectKind::Crop);});
+    auto* audioForm=page();trackGain_=spin("trackGain",-60,18.061,0,1," dB");clipGain_=spin("clipGain",-60,18.061,0,1," dB");audioForm->addRow("整轨音量",trackGain_);audioForm->addRow("片段音量",clipGain_);
+    volumeFirst_=spin("volumeFirst",-60,18.061,0,1," dB");volumeLast_=spin("volumeLast",-60,18.061,0,1," dB");audioForm->addRow("范围音量",volumeFirst_);
+    volumeAnimation_=new QToolButton;volumeAnimation_->setText("淡入 / 淡出");volumeAnimation_->setCheckable(true);volumeAnimation_->setToolTip("起止 dB 转换为线性振幅后插值；-60 dB 表示静音");audioForm->addRow(volumeAnimation_);audioForm->addRow("终点音量",volumeLast_);audioForm->setRowVisible(volumeLast_,false);connect(volumeAnimation_,&QToolButton::toggled,this,[audioForm,this](bool on){audioForm->setRowVisible(volumeLast_,on);});
+    for(auto* box:{trackGain_,clipGain_,volumeFirst_,volumeLast_})box->setToolTip("0 dB 不增不减；-60 dB 表示静音。范围淡变沿用线性振幅插值。");
+    auto* volume=new QPushButton("应用范围音量 / 淡入淡出");audioForm->addRow(volume);connect(volume,&QPushButton::clicked,this,[this]{applyEffect(EffectKind::Volume);});
+    connect(trackGain_,&QDoubleSpinBox::editingFinished,this,[this]{const int t=target_->currentIndex();command([&](auto& p){require(t>0,"请选择音轨。");if(gainChanged(trackGain_,p.tracks[t].gain))p.tracks[t].gain=amplitude(trackGain_->value());});});
+    connect(clipGain_,&QDoubleSpinBox::editingFinished,this,[this]{command([&](auto& p){auto& c=p.clip(timeline_->selected());require(c.track!=Track::Video,"请选择音频片段。");require(!p.tracks[int(c.track)].locked,"轨道已锁定。");if(gainChanged(clipGain_,c.gain))c.gain=amplitude(clipGain_->value());});});
+    auto* scroll=new QScrollArea;scroll->setObjectName("propertiesScroll");scroll->setWidgetResizable(true);scroll->setWidget(panel);effectDock->setWidget(scroll);addDockWidget(Qt::RightDockWidgetArea,effectDock);effectDock->setMinimumWidth(260);
+    exportDialog_=new QDialog(this);exportDialog_->setObjectName("exportDialog");exportDialog_->setWindowTitle("导出节目");exportDialog_->setWindowModality(Qt::WindowModal);exportDialog_->resize(540,340);connect(exportDialog_,&QDialog::finished,this,[this]{timeline_->setFocus();});auto* exportForm=new QFormLayout(exportDialog_);
+    exportSummary_=new QLabel;exportSummary_->setObjectName("exportSummary");exportForm->addRow(exportSummary_);
+    rangeExport_=new CheckBox("此段（全部活动轨道）");rangeExport_->setObjectName("exportRange");exportForm->addRow(rangeExport_);connect(rangeExport_,&QCheckBox::toggled,this,[this](bool selected){exportSummary_->setText(selected&&exportRange_?QString("节目范围 [%1, %2) 帧").arg(exportRange_->start.value).arg(exportRange_->end.value):"全序列 · 全部活动轨道");});
+    codec_=new ComboBox;codec_->setObjectName("exportCodec");codec_->addItems({"H.264 · libx264","AV1 · NVENC"});exportForm->addRow("编码",codec_);
+    exportPath_=new QLineEdit;exportPath_->setObjectName("exportPath");exportForm->addRow("输出文件",exportPath_);auto* browse=new QPushButton("选择保存位置…");exportForm->addRow(browse);connect(browse,&QPushButton::clicked,this,[this]{const auto path=QFileDialog::getSaveFileName(exportDialog_,"导出新文件",exportPath_->text(),"Matroska (*.mkv)",nullptr,QFileDialog::DontConfirmOverwrite);if(!path.isEmpty())exportPath_->setText(path);});
+    auto* output=new QPushButton("开始导出 MKV");output->setObjectName("startExport");exportForm->addRow(output);exportNotice_=new QLabel;exportNotice_->setWordWrap(true);exportNotice_->setMaximumHeight(120);exportForm->addRow(exportNotice_);
+    connect(output,&QPushButton::clicked,this,[this]{try{const auto snapshot=history_.project;const auto span=rangeExport_->isChecked()?exportRange_.value():Range{{0},snapshot.length()};const auto path=exportPath_->text().trimmed();require(!path.isEmpty(),"请选择输出文件。");export_.start(snapshot,path.endsWith(".mkv",Qt::CaseInsensitive)?path:path+".mkv",span,codec_->currentIndex()==0?"libx264":"av1_nvenc");exportNotice_->setText("正在导出启动时的工程快照…");}catch(const std::exception& e){exportNotice_->setText(QString::fromUtf8(e.what()));}});
+    progress_=new QProgressBar;exportForm->addRow(progress_);auto* cancel=new QPushButton("取消导出");exportForm->addRow(cancel);connect(cancel,&QPushButton::clicked,&export_,&Export::cancel);connect(&export_,&Export::progress,progress_,&QProgressBar::setValue);connect(&export_,&Export::done,this,[this](const QString& path,const QString& error){const auto message=error.isEmpty()?"导出完成："+path:error;exportNotice_->setText(message);report(message);});
+    button("导出…",[this]{showExport();})->setObjectName("openExport");action(file,"导出节目…",QKeySequence("Ctrl+M"),[this]{showExport();});
     notice_=new QLabel("就绪");notice_->setWordWrap(true);statusBar()->addWidget(notice_,1);
     action(file,"取消当前帧截图",{},[this]{capture_.cancel();});
     connect(&capture_,&FrameCapture::done,this,[this](QString path,QString error,QString label,int frame,double ms){if(captureEpoch_==projectEpoch_){report(error.isEmpty()?QString("%1 · 第 %2 帧截图已保存：%3").arg(label).arg(frame).arg(path):error);emit frameCaptured(path,error,label,frame,ms);}syncCapture();});
-    connect(&timer_,&QTimer::timeout,this,&Editor::tick);timer_.start(16);refresh(false);
+    connectDirectEditing();connect(&timer_,&QTimer::timeout,this,&Editor::tick);timer_.start(16);refresh(false);
 }
 void Editor::report(const QString& text){notice_->setText(text);notice_->setToolTip(text);}
 void Editor::command(const std::function<void(Project&)>& edit)
 {
-    try{const auto before=history_.project;if(history_.apply([&](auto& p){edit(p);if(before.regions(rangeTarget_)!=p.regions(rangeTarget_))p.range.reset();}))changed(before);}catch(const std::exception& e){report(QString::fromUtf8(e.what()));syncTrack();}
+    try{const auto before=history_.project;if(history_.apply([&](auto& p){edit(p);if(before.regions(rangeTarget_)!=p.regions(rangeTarget_))p.range.reset();}))changed(before);}catch(const std::exception& e){report(QString::fromUtf8(e.what()));timeline_->showFeedback(QString::fromUtf8(e.what()));syncTrack();}
 }
 void Editor::changed(const Project& before)
 {
@@ -242,7 +234,6 @@ void Editor::monitorMode(bool source)
     if(source_)sourcePositions_[currentAsset_]=position_;else programPosition_=position_;
     source_=source;position_=source?sourcePositions_.value(currentAsset_,0):programPosition_;playing_=false;rebuild();
 }
-void Editor::markerRange(int edge){command([&](auto& p){p.selectRange(p.markerSpan(timeline_->selectedMarkers(),edge,rangeTarget_),rangeTarget_);});}
 void Editor::syncSelectionControls()
 {
     const auto& p=history_.project;const auto selected=std::find_if(p.clips.begin(),p.clips.end(),[&](const auto& c){return c.id==timeline_->selected();});
@@ -251,6 +242,9 @@ void Editor::syncSelectionControls()
     QStringList names;for(auto track:rangeTarget_.targets())names<<(track==Track::Video?"V1":track==Track::Original?"A1":"A2");
     effectTargets_->setText(names.join(" + ")+" ▾");effectTargets_->setEnabled(scope_->currentIndex()!=0);effectTargets_->setToolTip("明确效果/分割目标；显示轨道切换不会替代这些目标。");
     for(int t=0;t<3;++t)effectTrackActions_[t]->setChecked(std::find(effectTracks_.begin(),effectTracks_.end(),Track(t))!=effectTracks_.end());
+    if(rangeStart_){QSignalBlocker a(rangeStart_),b(rangeEnd_);rangeStart_->setEnabled(p.range.has_value());rangeEnd_->setEnabled(p.range.has_value());if(p.range){rangeStart_->setValue(p.range->start.value);rangeEnd_->setValue(p.range->end.value);}}
+    const bool audioTarget=rangeTarget_.track!=Track::Video;
+    if(effectChoice_&&audioTarget!= (effectChoice_->currentIndex()==2))effectChoice_->setCurrentIndex(audioTarget?2:0);
     const auto prefix=scope_->currentText()+" · "+names.join(" + ");
     rangeLabel_->setText(p.range?QString("%1 · [%2, %3) · %4 秒").arg(prefix).arg(p.range->start.value).arg(p.range->end.value).arg((p.range->end.value-p.range->start.value)/30.0,0,'f',2):prefix+(scope_->currentIndex()==0&&selected==p.clips.end()?" · 请选择片段":" · 未选区间"));
 }
@@ -258,34 +252,18 @@ void Editor::changeRangeTarget()
 {
     const RangeTarget target{RangeScope(scope_->currentIndex()),Track(target_->currentIndex()),scope_->currentIndex()==0?timeline_->selected():ClipId{},scope_->currentIndex()==0?std::vector<Track>{}:effectTracks_};
     if(target!=rangeTarget_){
-        const bool active=history_.project.range.has_value();history_.project.range.reset();rangeTarget_=target;timeline_->setRangeTarget(target);
+        const bool active=history_.project.range.has_value();history_.project.range.reset();activeSavedRange_={};timeline_->setRangeLine({});rangeTarget_=target;timeline_->setRangeTarget(target);
         if(active)report("范围目标已变化，请重新选择区间。");
     }
     syncSelectionControls();
 }
-void Editor::syncSavedRanges()
-{
-    QSignalBlocker block(savedRanges_);savedRanges_->clear();savedRanges_->addItem("临时选择 / 保存范围",QUuid{});
-    int row=0;
-    for(const auto& r:history_.project.savedRanges){const auto issue=history_.project.savedRangeIssue(r);const auto name=r.name.isEmpty()?"未命名范围":r.name;
-        savedRanges_->addItem(QString("%1%2 [%3,%4)").arg(issue.isEmpty()?"":"失效 · ",name).arg(r.span.start.value).arg(r.span.end.value),r.id);
-        const int i=savedRanges_->count()-1;savedRanges_->setItemData(i,issue.isEmpty()?"切换只激活本范围；保存范围可互相重叠。":issue,Qt::ToolTipRole);if(r.id==activeSavedRange_)row=i;
-    }
-    if(!row)activeSavedRange_={};savedRanges_->setCurrentIndex(row);
-}
-void Editor::saveCurrentRange(bool fromMarkers)
-{
-    SavedRangeId id;command([&](auto& p){if(fromMarkers)p.selectRange(p.markerSpan(timeline_->selectedMarkers(),0,rangeTarget_),rangeTarget_);id=p.saveRange(rangeTarget_,QString("范围 %1").arg(p.savedRanges.size()+1));});
-    if(!id.isNull()&&std::any_of(history_.project.savedRanges.begin(),history_.project.savedRanges.end(),[&](const auto& r){return r.id==id;})){activeSavedRange_=id;syncSavedRanges();report("范围已保存；可从列表切换，重叠范围会同时保留。");}
-}
-void Editor::activateSavedRange(const SavedRangeId& id)
-{
-    try{const auto value=history_.project.savedRange(id);activeSavedRange_=id;const auto issue=history_.project.savedRangeIssue(value);
-        if(!issue.isEmpty()){history_.project.range.reset();syncSelectionControls();timeline_->setProject(&history_.project);syncSavedRanges();report("保存范围失效："+issue);return;}
+void Editor::syncSavedRanges(){if(!activeSavedRange_.isNull()&&std::none_of(history_.project.savedRanges.begin(),history_.project.savedRanges.end(),[&](const auto& r){return r.id==activeSavedRange_;}))activeSavedRange_={};timeline_->setRangeLine(activeSavedRange_);}
+void Editor::activateSavedRange(const SavedRangeId& id){
+    try{const auto value=history_.project.savedRange(id);const auto issue=history_.project.savedRangeIssue(value);require(issue.isEmpty(),"范围线失效："+issue);
         QSignalBlocker a(scope_),b(target_);scope_->setCurrentIndex(int(value.target.scope));target_->setCurrentIndex(int(value.target.track));effectTracks_=value.target.targets();
-        if(value.target.scope==RangeScope::Clip)timeline_->setSelected(value.target.clip);
-        rangeTarget_=value.target;timeline_->setRangeTarget(rangeTarget_);command([&](auto& p){p.activateRange(id);});syncTrack();syncSelectionControls();report("已激活保存范围；效果仅作用于明确目标，导出仍为节目范围。");
-    }catch(const std::exception& e){report(QString::fromUtf8(e.what()));}
+        timeline_->setSelected(value.target.scope==RangeScope::Clip?value.target.clip:ClipId{});
+        rangeTarget_=value.target;timeline_->setRangeTarget(rangeTarget_);history_.project.activateRange(id);activeSavedRange_=id;timeline_->setRangeLine(id);syncTrack();syncSelectionControls();
+    }catch(const std::exception& e){clearRangeSelection();report(QString::fromUtf8(e.what()));timeline_->showFeedback(QString::fromUtf8(e.what()));}
 }
 void Editor::syncCapture()
 {
@@ -395,6 +373,7 @@ void Editor::seek(int frame){if(!previewAvailable_)return;const int length=sourc
 void Editor::selectAsset(AssetList* list)
 {
     auto* item=list->currentItem();if(!item)return;const auto id=QUuid(item->data(Qt::UserRole).toString());if(id==currentAsset_)return;
+    timeline_->clearTimeSelection();
     if(source_)sourcePositions_[currentAsset_]=position_;currentAsset_=id;
     {QSignalBlocker block(list==assets_?audioAssets_:assets_);(list==assets_?audioAssets_:assets_)->setCurrentItem(nullptr);}
     syncAssetDetails();
@@ -418,11 +397,9 @@ void Editor::relocateAsset(const AssetId& id,const QString& path)
     connect(job,&Probe::ready,this,[this,job,id](Asset a){command([&](auto& p){a.id=id;auto it=std::find_if(p.assets.begin(),p.assets.end(),[&](const auto& old){return old.id==id;});require(it!=p.assets.end(),"素材已移除。");*it=a;});job->deleteLater();});
     connect(job,&Probe::failed,this,[this,job](const QString& error){report(error);job->deleteLater();});job->start();
 }
-void Editor::selectClip(QUuid id,int track){if(scope_->currentIndex()==0)effectTracks_={Track(track)};target_->setCurrentIndex(track);changeRangeTarget();syncTrack();const auto& c=history_.project.clip(id);QSignalBlocker block(clipGain_);clipGain_->setValue(c.gain);}
-void Editor::syncTrack(){const int t=target_->currentIndex();const auto& s=history_.project.tracks[t];QSignalBlocker a(mute_),b(solo_),c(lock_),d(trackGain_),gain(clipGain_);mute_->setChecked(s.muted);solo_->setChecked(s.solo);lock_->setChecked(s.locked);trackGain_->setValue(s.gain);mute_->setEnabled(t>0);solo_->setEnabled(t>0);trackGain_->setEnabled(t>0);
-    const auto& clips=history_.project.clips;const auto selected=std::find_if(clips.begin(),clips.end(),[&](const auto& clip){return clip.id==timeline_->selected();});clipGain_->setEnabled(selected!=clips.end()&&selected->track!=Track::Video);if(selected!=clips.end())clipGain_->setValue(selected->gain);
-}
-void Editor::applyEffect(EffectKind kind){command([&](auto& p){p.effect(rangeTarget_,kind,kind==EffectKind::Crop?crop_->value():first_->value(),kind==EffectKind::Crop?crop_->value():last_->value());});}
+void Editor::selectClip(QUuid id,int track){QSignalBlocker scopeBlock(scope_);scope_->setCurrentIndex(0);effectTracks_={Track(track)};target_->setCurrentIndex(track);changeRangeTarget();syncTrack();const auto& c=history_.project.clip(id);QSignalBlocker block(clipGain_);clipGain_->setValue(decibels(c.gain));}
+void Editor::syncTrack(){const int t=target_->currentIndex();QSignalBlocker a(trackGain_),b(clipGain_);trackGain_->setValue(decibels(history_.project.tracks[t].gain));trackGain_->setEnabled(t>0);const auto it=std::find_if(history_.project.clips.begin(),history_.project.clips.end(),[&](const auto& c){return c.id==timeline_->selected();});clipGain_->setEnabled(it!=history_.project.clips.end()&&it->track!=Track::Video);if(it!=history_.project.clips.end())clipGain_->setValue(decibels(it->gain));timeline_->refreshTrackControls();}
+void Editor::applyEffect(EffectKind kind){command([&](auto& p){if(!p.range){const auto& c=p.clip(timeline_->selected());p.selectRange({c.start,c.end()},rangeTarget_);}const double first=kind==EffectKind::Crop?crop_->value()/100.:kind==EffectKind::Volume?amplitude(volumeFirst_->value()):first_->value();const double last=kind==EffectKind::Crop?first:kind==EffectKind::Volume?(volumeAnimation_->isChecked()?amplitude(volumeLast_->value()):first):(zoomAnimation_->isChecked()?last_->value():first);p.effect(rangeTarget_,kind,first,last);});}
 void Editor::importFiles(const QStringList& paths,bool arrange){pendingImports_+=paths;arrange_|=arrange;if(!probe_)nextImport();}
 void Editor::cancelImports(){pendingImports_.clear();arrange_=false;probe_.clear();for(auto* job:findChildren<Probe*>())job->cancel();}
 void Editor::nextImport()

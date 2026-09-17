@@ -60,6 +60,8 @@ private slots:
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,60});QCOMPARE(editor.project().clips.size(),original.size()+2);QVERIFY(!editor.project().range);
         QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().clips.size(),original.size());QCOMPARE(editor.project().clip(selected).effects,effects);
         QTest::keyClick(&editor,Qt::Key_Escape);QCOMPARE(timeline->tool(),Timeline::Tool::Select);QVERIFY(select->isChecked());
+        QVERIFY(timeline->selected().isNull());QVERIFY(timeline->regions().empty());
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,60});
         QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});
         QDir().mkpath(".deps/prototype/round3");editor.project().save(".deps/prototype/round3/natural-project.json");QVERIFY(editor.grab().save(".deps/prototype/round3/editor.png"));
         const auto beforeEffect=editor.project().clips;
@@ -74,7 +76,7 @@ private slots:
     void lockedTargetAndHeadPriority(){
         Editor editor;editor.openProject(QDir::current().filePath(".deps/prototype/test-project.json"));editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
         auto* timeline=editor.findChild<Timeline*>();auto* surface=editor.findChild<VideoSurface*>();QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);
-        auto* lock=editor.findChild<QCheckBox*>();for(auto* box:editor.findChildren<QCheckBox*>())if(box->text()=="锁定编辑")lock=box;
+        auto* lock=editor.findChild<QToolButton*>("track0锁");QVERIFY(lock);
         lock->click();const auto original=editor.project();editor.findChild<QToolButton*>("razorTool")->click();
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,60});QCOMPARE(editor.project().clips,original.clips);
         bool reason=false;for(auto* label:editor.findChildren<QLabel*>())reason|=label->text().contains("已锁定");QVERIFY(reason);
@@ -248,9 +250,9 @@ private slots:
         // exercise both enabled gain controls instead of an absent selection.
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{400,120});
         for(bool playing:{false,true}){emit timeline->seek(30);QTest::qWait(1000);if(playing){play->click();QTest::qWait(1000);}const auto builds=editor.graphBuildCount();painted.clear();
-            for(auto* box:editor.findChildren<QCheckBox*>())if(box->text()=="锁定编辑"){box->click();box->click();}
-            for(auto* action:editor.findChildren<QAction*>())if(action->text()=="I 入点")action->trigger();
-            editor.findChild<QToolButton*>("clearRange")->click();
+            editor.findChild<QToolButton*>("track0锁")->click();editor.findChild<QToolButton*>("track0锁")->click();
+            emit timeline->rangePicked(30,60);
+            timeline->clearSelection();
             auto* tabs=editor.findChild<QTabWidget*>("assetTabs");tabs->setCurrentIndex(1);tabs->setCurrentIndex(0);
             for(auto* spin:editor.findChildren<QDoubleSpinBox*>())if(spin->isEnabled())QMetaObject::invokeMethod(spin,"editingFinished",Qt::DirectConnection);
             for(auto* combo:editor.findChildren<QComboBox*>())if(combo->findText("AV1 · NVENC")>=0){combo->setCurrentIndex(1);combo->setCurrentIndex(0);}
@@ -268,7 +270,7 @@ private slots:
         for(int f:{10,30,60,90,120}){emit timeline->seek(f);QTRY_VERIFY_WITH_TIMEOUT(at(f),15000);QTest::keyClick(&editor,Qt::Key_M);}
         QCOMPARE(editor.project().markers.size(),size_t(5));
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{370,25});QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::ControlModifier,{190,25});
-        for(auto* a:editor.findChildren<QAction*>())if(a->text()=="两个所选标记 → 范围")a->trigger();
+        emit timeline->rangePicked(30,90);
         QVERIFY(editor.project().range.has_value());QCOMPARE(editor.project().range->start.value,30);QCOMPARE(editor.project().range->end.value,90);
         emit timeline->seek(30);QTRY_VERIFY_WITH_TIMEOUT(at(30),15000);editor.findChild<QListWidget*>("videoAssets")->setCurrentRow(0);editor.findChild<QPushButton*>("sourceMonitor")->click();QTRY_VERIFY_WITH_TIMEOUT(at(0),15000);
         for(int i=0;i<90;++i)QTest::keyClick(&editor,Qt::Key_Right);QTRY_VERIFY_WITH_TIMEOUT(at(90),15000);QTest::keyClick(&editor,Qt::Key_M);QCOMPARE(editor.project().markers.size(),size_t(5));

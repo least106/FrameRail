@@ -22,6 +22,12 @@ public:
     void setSelected(ClipId id);
     ClipId selected() const{return selected_;}
     void zoom(double factor);
+    void clearSelection();
+    void clearTimeSelection();
+    void setRangeLine(QUuid id){rangeLine_=id;viewport()->update();}
+    void showFeedback(const QString& text);
+    void refreshTrackControls();
+    QRectF rangeLineRect(int index)const;
 signals:
     void seek(int frame);
     void selectedClip(QUuid id,int track);
@@ -33,8 +39,18 @@ signals:
     void followChanged(bool enabled);
     void markerAdded(int position);
     void splitRequested(QUuid clip,int position);
+    void markerSplitRequested(QUuid marker);
     void rangePicked(int start,int end);
     void interactionRejected(QString reason);
+    void selectionCleared();
+    void rangeCreated(int start,int end);
+    void rangeLinePicked(QUuid id);
+    void rangeLineChanged(QUuid id,int start,int end);
+    void rangeMenu(QUuid id,int start,int end,QPoint global);
+    void markerMenu(QUuid id,QPoint global);
+    void clipMenu(QUuid id,int frame,QPoint global);
+    void trackChanged(int track,bool muted,bool solo,bool locked,double gain);
+    void trackSelected(int track);
 protected:
     void paintEvent(QPaintEvent*)override;
     void resizeEvent(QResizeEvent*)override;
@@ -46,6 +62,7 @@ protected:
     void dragMoveEvent(QDragMoveEvent*)override;
     void dropEvent(QDropEvent*)override;
     void leaveEvent(QEvent*)override;
+    void contextMenuEvent(QContextMenuEvent*)override;
 private:
     int frameAt(double x) const;
     double xAt(int frame) const;
@@ -57,10 +74,14 @@ private:
     int regionAt(int frame)const;
     void pickRegions(int last);
     void updateCursorAt(const QPointF& point);
+    void contextAt(const QPointF& point,const QPoint& global);
+    const Marker* markerAt(const QPointF& point)const;
+    int rangeLineAt(const QPointF& point)const;
+    void layoutTrackControls();
     const Project* project_=nullptr; // Borrowed from Editor's stable History member.
     ClipId selected_;
     std::optional<Clip> dragging_;
-    enum class Drag { None,Seek,Move,Left,Right,Marker,Range } drag_=Drag::None;
+    enum class Drag { None,Seek,Move,Left,Right,Marker,Range,ExactRange,RangeLeft,RangeRight } drag_=Drag::None;
     std::vector<MarkerId> markers_;
     MarkerId draggingMarker_;
     QTimer edgeTimer_;
@@ -71,7 +92,12 @@ private:
     std::vector<Region> regions_;
     std::vector<Marker> sortedMarkers_;
     int rangeAnchor_=-1,rangeEnd_=-1,razorPosition_=-1;
-    ClipId razorClip_;
+    std::vector<ClipId> razorClips_;
+    QUuid rangeLine_,draggingRange_;
+    Range rangeGhost_;
+    QString feedback_;
+    QTimer feedbackTimer_;
+    std::array<QWidget*,3> trackControls_{};
     int targetPosition_=0;
     int position_=0,anchor_=0,delta_=0;
     double scale_=3;

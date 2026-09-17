@@ -6,6 +6,8 @@ $taskOutputDir = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$OutputD
 $taskOldScale = $env:QT_SCALE_FACTOR
 $taskOldOutput = $env:LOCALCUT_APPEARANCE_DIR
 $taskOldBaseline = $env:LOCALCUT_APPEARANCE_BASELINE
+# Native tests use repository-relative fixtures and outputs.
+Push-Location -LiteralPath $ProjectRoot
 try {
     $env:LOCALCUT_APPEARANCE_BASELINE = $null
     foreach ($taskStyle in @('windows11','windowsvista','Windows','Fusion')) {
@@ -22,4 +24,5 @@ try {
     $env:QT_SCALE_FACTOR = $taskOldScale
     $env:LOCALCUT_APPEARANCE_DIR = $taskOldOutput
     $env:LOCALCUT_APPEARANCE_BASELINE = $taskOldBaseline
+    Pop-Location
 }

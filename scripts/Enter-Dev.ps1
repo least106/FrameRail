@@ -29,7 +29,7 @@ $MltPrefix = Join-Path $DepsRoot 'mlt'
 if (Test-Path -LiteralPath "$DepsPrefix\bin") {
     $env:Path = "$MltPrefix\bin;$DepsPrefix\bin;$DepsPrefix\tools\ffmpeg;$env:Path"
     $env:CMAKE_PREFIX_PATH = "$MltPrefix;$DepsPrefix"
-    $env:PKG_CONFIG_PATH = "$DepsPrefix\lib\pkgconfig;$DepsPrefix\share\pkgconfig"
+    $env:PKG_CONFIG_PATH = "$MltPrefix\lib\pkgconfig;$DepsPrefix\lib\pkgconfig;$DepsPrefix\share\pkgconfig"
     $env:QT_PLUGIN_PATH = "$DepsPrefix\Qt6\plugins"
     $env:MLT_REPOSITORY = "$MltPrefix\lib\mlt"
     $env:MLT_DATA = "$MltPrefix\share\mlt"

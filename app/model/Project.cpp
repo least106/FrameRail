@@ -218,7 +218,7 @@ void Project::validate() const
         std::vector<const Clip*> ordered;
         for (const auto& c : clips) if (index(c.track) == track) ordered.push_back(&c);
         std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) { return a->start < b->start; });
-        for (size_t i = 1; i < ordered.size(); ++i) require(ordered[i - 1]->end() <= ordered[i]->start, "目标区间已有片段，不能重叠。当前仅有 V1/A1/A2，请选择已有空闲轨道或位置；本阶段尚不能新增音轨。");
+        for (size_t i = 1; i < ordered.size(); ++i) require(ordered[i - 1]->end() <= ordered[i]->start, "该位置有片段，当前版本尚不能自动新增轨道。请使用空闲位置；素材和原编辑均已保留。");
     }
     for (const auto& c : clips) if (!c.link.isNull()) {
         std::vector<const Clip*> group;
@@ -288,6 +288,33 @@ void Project::split(const ClipId& id, Frame at)
         right.start = at; right.sourceIn.ticks += qint64(delta) * 3000; right.duration.value -= delta;
         c.duration.value = delta; clips.push_back(right);
     }
+}
+std::vector<ClipId> Project::splitTargets(const RangeTarget& target, Frame at) const
+{
+    const auto tracksToSplit=target.targets();
+    const auto selected=[&](const Clip& c){return c.start<at&&at<c.end()
+        &&std::find(tracksToSplit.begin(),tracksToSplit.end(),c.track)!=tracksToSplit.end()
+        &&(target.scope!=RangeScope::Clip||c.id==target.clip);};
+    std::set<QUuid> links;
+    for(const auto& c:clips)if(selected(c)&&!c.link.isNull())links.insert(c.link);
+    std::vector<ClipId> ids;
+    for(const auto& c:clips)if(selected(c)||(!c.link.isNull()&&links.contains(c.link)))ids.push_back(c.id);
+    return ids;
+}
+void Project::splitAt(const RangeTarget& target, Frame at)
+{
+    checkTarget(target);
+    if(target.scope==RangeScope::Clip)require(clip(target.clip).track==target.track,"目标片段不属于指定轨道。");
+    for(auto track:target.targets())require(!tracks[index(track)].locked,"分割目标含锁定轨道；未修改任何内容。");
+    const auto ids=splitTargets(target,at);
+    require(!ids.empty(),"分割点处没有可分割的目标片段（空隙或已有切点）。");
+    auto next=*this;
+    for(auto id:ids){
+        const auto& c=next.clip(id);
+        // A prior split may already have handled this clip through its link.
+        if(c.start<at&&at<c.end())next.split(id,at);
+    }
+    next.validate();clips=std::move(next.clips);
 }
 void Project::remove(const ClipId& id)
 {
@@ -377,7 +404,7 @@ QJsonObject Project::json(const QString& directory) const
 }
 Project Project::fromJson(const QJsonObject& object, const QString& directory)
 {
-    const auto version=integer(object,"version",1,3);
+    require(object["version"].isDouble() && object["version"].toDouble()==3, "不支持的工程版本：当前仅支持 v3，请使用当前版本生成的工程。");
     integer(object,"timebase",timebase,timebase); integer(object,"fpsNum",30,30); integer(object,"fpsDen",1,1);
     integer(object,"width",1920,1920); integer(object,"height",1080,1080);
     require(string(object,"color") == "SDR-BT709-8", "不支持的工程色彩配置。");
@@ -414,9 +441,9 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
     }
     auto tracks = array(object,"tracks"); require(tracks.size()==3,"工程应包含 V1/A1/A2 三条轨道。");
     for (int i=0;i<3;++i) { auto t=tracks[i].toObject(); p.tracks[i]={boolean(t,"muted"),boolean(t,"solo"),boolean(t,"locked"),real(t,"gain")}; }
-    // Legacy range has no target context. Transient selection is not persisted.
-    if(version>=2)for(const auto& item:array(object,"markers")){const auto m=item.toObject();p.markers.push_back({QUuid(string(m,"id")),{int(integer(m,"position",0,maximumFrames))},string(m,"name")});}
-    if(version>=3)for(const auto& item:array(object,"savedRanges")){
+    // Transient selection is not persisted. Only the current v3 format is accepted.
+    for(const auto& item:array(object,"markers")){const auto m=item.toObject();p.markers.push_back({QUuid(string(m,"id")),{int(integer(m,"position",0,maximumFrames))},string(m,"name")});}
+    for(const auto& item:array(object,"savedRanges")){
         const auto r=item.toObject(),t=r["target"].toObject();RangeTarget target;
         target.scope=RangeScope(integer(t,"extent",0,2));target.track=roleTrack(string(t,"displayTrack"));target.clip=QUuid(string(t,"clipId"));
         require(string(t,"kind")== (target.scope==RangeScope::Clip?"clip":"tracks"),"范围目标引用结构不匹配。");

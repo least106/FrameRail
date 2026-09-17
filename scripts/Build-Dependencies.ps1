@@ -59,4 +59,5 @@ $taskMltArgs += @('--fresh', '-DCMAKE_C_FLAGS=/DWIN32 /D_WINDOWS /utf-8', '-DCMA
 Invoke-Checked $CMakeExe $taskMltArgs
 Invoke-Checked $CMakeExe @('--build', "$DepsRoot\build\mlt-local", '--parallel', '16')
 Invoke-Checked $CMakeExe @('--install', "$DepsRoot\build\mlt-local")
+& "$PSScriptRoot\Set-RelocatableMlt.ps1" -Prefix $MltPrefix
 Write-Host 'Dependencies installed. Dot-source scripts/Enter-Dev.ps1 to use them.'

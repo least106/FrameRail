@@ -16,6 +16,9 @@
 #include <QTabWidget>
 #include <QPushButton>
 #include <QToolButton>
+#include <QDialog>
+#include <QStackedWidget>
+#include <QLineEdit>
 
 namespace cut {
 class VideoSurface final:public QWidget {
@@ -55,7 +58,14 @@ private:
     void command(const std::function<void(Project&)>& fn);
     void changed(const Project& before);
     void monitorMode(bool source);
-    void markerRange(int edge);
+    void pickRange(Range span,bool persist=false);
+    void clearRangeSelection();
+    void connectDirectEditing();
+    void showExport(std::optional<Range> span = {});
+    void showRangeMenu(QUuid id,int start,int end,QPoint at);
+    void showMarkerMenu(QUuid id,QPoint at);
+    void showClipMenu(QUuid id,int frame,QPoint at);
+    void splitAtMarker(QUuid id);
     void insertAsset(bool audioOnly);
     void refresh(bool rebuild=true);
     void rebuild();
@@ -76,7 +86,7 @@ private:
     void applyEffect(EffectKind kind);
     void activateSavedRange(const SavedRangeId& id);
     void syncSavedRanges();
-    void saveCurrentRange(bool fromMarkers=false);
+
     void syncCapture();
     void cancelCapture();
     History history_;
@@ -102,7 +112,14 @@ private:
     std::vector<Track> effectTracks_{Track::Video};
     std::array<QAction*,3> effectTrackActions_{};
     SavedRangeId activeSavedRange_;
-    QComboBox* savedRanges_=nullptr;
+    QComboBox* effectChoice_=nullptr;
+    QStackedWidget* effectPages_=nullptr;
+    QDoubleSpinBox *rangeStart_=nullptr,*rangeEnd_=nullptr,*volumeFirst_=nullptr,*volumeLast_=nullptr;
+    QToolButton *zoomAnimation_=nullptr,*volumeAnimation_=nullptr;
+    QDialog* exportDialog_=nullptr;
+    std::optional<Range> exportRange_;
+    QLabel *exportSummary_=nullptr,*exportNotice_=nullptr;
+    QLineEdit* exportPath_=nullptr;
     quint64 projectEpoch_=0,captureEpoch_=0;
     QString captureDirectory_;
     QPushButton* captureButton_=nullptr;
@@ -111,7 +128,7 @@ private:
     VideoSurface* monitor_=nullptr;
     QLabel *monitorTitle_=nullptr,*positionLabel_=nullptr,*rangeLabel_=nullptr,*details_=nullptr,*notice_=nullptr;
     QComboBox *audio_=nullptr,*target_=nullptr,*scope_=nullptr,*codec_=nullptr,*audioTarget_=nullptr,*placement_=nullptr;
-    QCheckBox *mute_=nullptr,*solo_=nullptr,*lock_=nullptr,*rangeExport_=nullptr;
+    QCheckBox *rangeExport_=nullptr;
     QDoubleSpinBox *first_=nullptr,*last_=nullptr,*crop_=nullptr,*trackGain_=nullptr,*clipGain_=nullptr;
     QProgressBar* progress_=nullptr;
 };

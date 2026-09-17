@@ -31,9 +31,9 @@ int main(int argc,char** argv) {
         auto* timeline=editor.findChild<Timeline*>();
         for(int at:{30,90,180,60,120,0}){const auto previous=paints;clock.restart();emit timeline->seek(at);await([&]{return shown==at&&paints>previous;});seeks.append(clock.elapsed());}
         const auto beforeBuilds=editor.graphBuildCount();const auto beforeEmpty=empty;
-        for(auto* box:editor.findChildren<QCheckBox*>())if(box->text()=="锁定编辑"){box->click();QTest::qWait(1500);box->click();QTest::qWait(1500);}
-        for(auto* action:editor.findChildren<QAction*>())if(action->text()=="I 入点"){action->trigger();QTest::qWait(1500);}
-        editor.findChild<QToolButton*>("clearRange")->click();QTest::qWait(1500);
+        auto* lock=editor.findChild<QToolButton*>("track0锁");lock->click();QTest::qWait(1500);lock->click();QTest::qWait(1500);
+        emit timeline->rangePicked(0,30);QTest::qWait(1500);
+        timeline->clearSelection();QTest::qWait(1500);
         // A focus-out commit with the same gain must not alter media state.
         const auto gains=editor.findChildren<QDoubleSpinBox*>();
         if(!gains.isEmpty()){QMetaObject::invokeMethod(gains.back(),"editingFinished",Qt::DirectConnection);QTest::qWait(1500);}
@@ -45,9 +45,9 @@ int main(int argc,char** argv) {
         QJsonArray afterSeek,effects;
         for(int at:{30,90,180,60,120,0}){emit timeline->seek(at);await([&]{return shown==at&&!surface->updating();});clock.restart();play->click();await([&]{return shown>at;});afterSeek.append(clock.elapsed());play->click();QTest::qWait(300);}
         auto click=[&](const QString& text){for(auto* b:editor.findChildren<QPushButton*>())if(b->text()==text){b->click();return;}for(auto* a:editor.findChildren<QAction*>())if(a->text()==text){a->trigger();return;}require(false,"测量缺少操作："+text);};
-        emit timeline->seek(30);await([&]{return shown==30&&!surface->updating();});click("I 入点");emit timeline->seek(60);await([&]{return shown==60&&!surface->updating();});click("O 出点");
+        emit timeline->seek(30);await([&]{return shown==30&&!surface->updating();});emit timeline->rangePicked(30,60);emit timeline->seek(60);await([&]{return shown==60&&!surface->updating();});emit timeline->rangePicked(30,61);
         auto* crop=editor.findChild<QDoubleSpinBox*>("cropAmount");require(crop,"没有裁剪输入。");
-        for(int i=0;i<6;++i){crop->setValue(.02+.01*i);const auto previous=paints;clock.restart();click("应用范围裁剪 / 更新");await([&]{return paints>previous&&!surface->updating();});effects.append(clock.elapsed());}
+        for(int i=0;i<6;++i){crop->setValue(2+i);const auto previous=paints;clock.restart();click("应用范围裁剪 / 更新");await([&]{return paints>previous&&!surface->updating();});effects.append(clock.elapsed());}
         report["resumeAfterSeekToAdvancingPaintMs"]=afterSeek;report["effectCommitToPaintMs"]=effects;
         require(editor.grab().save(QFileInfo(args[2]).absolutePath()+"/feedback-window.png"),"截图失败。");
         QFile file(args[2]);require(file.open(QIODevice::WriteOnly),"无法写入 UI 测量。");file.write(QJsonDocument(report).toJson());
