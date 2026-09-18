@@ -80,9 +80,11 @@ private:
     void syncAssetDetails();
     void selectClip(QUuid id,int track);
     void syncTrack();
+    void syncTrackList();
+    QTimer noticeTimer_;
     void save(bool as=false);
     bool canDiscard();
-    void report(const QString& message);
+    void report(const QString& message,bool persistent=false);
     void applyEffect(EffectKind kind);
     void activateSavedRange(const SavedRangeId& id);
     void syncSavedRanges();
@@ -110,7 +112,8 @@ private:
     QAction* linkAction_=nullptr;
     RangeTarget rangeTarget_;
     std::vector<Track> effectTracks_{Track::Video};
-    std::array<QAction*,3> effectTrackActions_{};
+    std::vector<QAction*> effectTrackActions_;
+    std::vector<bool> trackVideoTypes_; // Ordered types determine labels and available controls.
     SavedRangeId activeSavedRange_;
     QComboBox* effectChoice_=nullptr;
     QStackedWidget* effectPages_=nullptr;

@@ -79,6 +79,22 @@ int main(int argc,char** argv)
             require(noAudio.clips.size()==1&&rms(audio(*noAudioGraph,0))<1e-8,"无音轨素材没有产生静音。");
             pass("Unicode paths, selected second audio stream, 44.1k resampling and video-only input");
         }
+        {
+            Project layers;layers.assets={p.assets[0],p.assets[1]};layers.insert(layers.assets[0].id,{0},Track::Video,1);layers.insert(layers.assets[1].id,{30},Track::Video,1);
+            const auto upper=layers.clips.back().id;layers.trim(upper,{30},{90});layers.validate();auto graph=projectGraph(layers);
+            for(int at:{0,29,30,59,89,90,119}){auto actual=frame(*graph,at);auto expected=at>=30&&at<90?frame(*sourceB,at-30):frame(*sourceA,at);require(actual==expected,QString("自动增轨画面层次或空隙回落错误：%1").arg(at));}
+            auto lower=layers,top=layers;for(size_t t=0;t<layers.tracks.size();++t)if(!layers.tracks[t].video){lower.tracks[t].muted=t!=1;top.tracks[t].muted=t==1;}
+            auto all=projectGraph(layers),bottom=projectGraph(lower),upperAudio=projectGraph(top);const auto sum=audio(*all,60),a=audio(*bottom,60),b=audio(*upperAudio,60);
+            double error=0;for(size_t i=0;i<sum.size();++i)error=std::max(error,std::abs(double(sum[i]-a[i]-b[i])));require(error<.0001&&rms(a)>.01&&rms(b)>.01,"新增音轨未正确混音。");
+            layers.insert(layers.assets[0].id,{45},Track::Video,1);layers.trim(layers.clips.back().id,{45},{60});auto three=projectGraph(layers);
+            for(int at:{29,30,44,45,59,60,89,90}){auto expected=at>=45&&at<60?frame(*sourceA,at-45):at>=30&&at<90?frame(*sourceB,at-30):frame(*sourceA,at);require(frame(*three,at)==expected,QString("三层画面覆盖顺序错误：%1").arg(at));}
+            auto reordered=layers;reordered.reorderTrack(Track::Video,0);auto reorderedGraph=projectGraph(reordered);
+            for(int at:{0,29,30,45,59,60,89,90,119})require(frame(*reorderedGraph,at)==frame(*sourceA,at),"轨道重排未改变视频叠放顺序。");
+            const auto beforeAudio=audio(*three,50),afterAudio=audio(*reorderedGraph,50);double reorderError=0;for(size_t i=0;i<beforeAudio.size();++i)reorderError=std::max(reorderError,std::abs(double(beforeAudio[i]-afterAudio[i])));require(reorderError<.0001,"轨道重排改变了音频混音。");
+            reordered.save(dir.filePath("reordered-project.json"));pass("track reorder: top video changes, mixed audio unchanged, persisted export fixture");
+            layers.selectRange({{30},{40}},{RangeScope::Track,layers.clip(upper).track,{},{}});layers.effect({RangeScope::Track,layers.clip(upper).track,{},{}},EffectKind::Crop,.1,.1);auto effect=projectGraph(layers);require(frame(*effect,30).pixelColor(30,30).blue()<8&&frame(*effect,40)==frame(*sourceB,10),"新增视频轨效果类型或边界错误。");layers.range.reset();
+            layers.save(dir.filePath("layered-project.json"));pass("automatic tracks: upper video, lower recovery, linked audio sum and persisted export fixture");
+        }
         p.range=Range{{90},{150}};p.effect(Track::Video,std::nullopt,EffectKind::Crop,.1,.1);
         auto cropped=projectGraph(p);
         for(int at:{89,150,239})require(frame(*base,at)==frame(*cropped,at),"范围外视频受到影响。");

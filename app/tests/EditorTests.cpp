@@ -42,16 +42,16 @@ private slots:
         for(int f:{30,60,90})QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+f*3,17});
         QCOMPARE(editor.project().markers.size(),size_t(3));QCOMPARE(timeline->regions().size(),size_t(4));QCOMPARE(editor.project().clips,original);QVERIFY(!editor.project().range);
         QTest::mouseClick(select,Qt::LeftButton);QSignalSpy frames(surface,&VideoSurface::presented);
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,int(timeline->rangeStripRect().top()+12)});
         QVERIFY(editor.project().range);QCOMPARE(*editor.project().range,(Range{{30},{60}}));QCOMPARE(editor.graphBuildCount(),builds);
-        QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});QTest::mouseMove(timeline->viewport(),{325,250});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{325,250});
+        QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,int(timeline->rangeStripRect().top()+12)});QTest::mouseMove(timeline->viewport(),{325,int(timeline->rangeStripRect().top()+12)});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{325,int(timeline->rangeStripRect().top()+12)});
         QCOMPARE(*editor.project().range,(Range{{30},{90}}));QTest::qWait(100);QCOMPARE(editor.graphBuildCount(),builds);for(const auto& frame:frames)QVERIFY(frame[1].toBool());
         for(auto* button:editor.findChildren<QPushButton*>())if(button->text()=="应用范围裁剪 / 更新")button->click();
         QTRY_VERIFY_WITH_TIMEOUT(editor.graphBuildCount()>builds&&!surface->updating(),15000);const auto effects=editor.project().clip(selected).effects;
         QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{190,25});QTest::mouseMove(timeline->viewport(),{205,25});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{205,25});
         QVERIFY(!editor.project().range);QCOMPARE(editor.project().clip(selected).effects,effects);
-        QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().markers.front().position.value,30);QVERIFY(!editor.project().range);QCOMPARE(editor.project().clip(selected).effects,effects);
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});editor.findChild<QComboBox*>("rangeScope")->setCurrentIndex(1);QVERIFY(!editor.project().range);
+        QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().markers.front().position.value,30);QVERIFY(!editor.project().range);QCOMPARE(editor.project().clip(selected).effects,effects);timeline->setCurrentTrack(0);
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,int(timeline->rangeStripRect().top()+12)});editor.findChild<QComboBox*>("rangeScope")->setCurrentIndex(1);QVERIFY(!editor.project().range);
         QCOMPARE(timeline->regions().back().span.end.value,240);editor.findChild<QComboBox*>("rangeScope")->setCurrentIndex(0);
         const auto linked=editor.project().clip(selected).link;QVERIFY(!linked.isNull());
         QTest::mouseClick(editor.findChild<QToolButton*>("linkButton"),Qt::LeftButton);QVERIFY(editor.project().clip(selected).link.isNull());
@@ -62,7 +62,7 @@ private slots:
         QTest::keyClick(&editor,Qt::Key_Escape);QCOMPARE(timeline->tool(),Timeline::Tool::Select);QVERIFY(select->isChecked());
         QVERIFY(timeline->selected().isNull());QVERIFY(timeline->regions().empty());
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,60});
-        QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});
+        QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,int(timeline->rangeStripRect().top()+12)});
         QDir().mkpath(".deps/prototype/round3");editor.project().save(".deps/prototype/round3/natural-project.json");QVERIFY(editor.grab().save(".deps/prototype/round3/editor.png"));
         const auto beforeEffect=editor.project().clips;
         for(auto* button:editor.findChildren<QPushButton*>())if(button->text()=="应用范围缩放 / 更新")button->click();
@@ -80,7 +80,7 @@ private slots:
         lock->click();const auto original=editor.project();editor.findChild<QToolButton*>("razorTool")->click();
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,60});QCOMPARE(editor.project().clips,original.clips);
         bool reason=false;for(auto* label:editor.findChildren<QLabel*>())reason|=label->text().contains("已锁定");QVERIFY(reason);
-        editor.findChild<QToolButton*>("selectTool")->click();QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});QVERIFY(editor.project().range);lock->click();
+        editor.findChild<QToolButton*>("selectTool")->click();QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,int(timeline->rangeStripRect().top()+12)});QVERIFY(editor.project().range);lock->click();
         for(const auto& tool:{"razorTool","markerTool"}){emit timeline->seek(0);QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);editor.findChild<QToolButton*>(tool)->click();const auto count=editor.project().markers.size();
             QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100,5});QTest::mouseMove(timeline->viewport(),{190,5});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{190,5});
             QTRY_VERIFY_WITH_TIMEOUT(editor.findChild<QLabel*>("monitorPosition")->text().contains("第 30 / "),15000);QCOMPARE(editor.project().markers.size(),count);QCOMPARE(editor.project().clips,original.clips);
@@ -248,7 +248,7 @@ private slots:
         auto* timeline=editor.findChild<Timeline*>();auto* play=editor.findChild<QPushButton*>("playPause");
         // Select a real audio clip, so the no-change focus-out commits below
         // exercise both enabled gain controls instead of an absent selection.
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{400,120});
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,timeline->framePoint(100,1));
         for(bool playing:{false,true}){emit timeline->seek(30);QTest::qWait(1000);if(playing){play->click();QTest::qWait(1000);}const auto builds=editor.graphBuildCount();painted.clear();
             editor.findChild<QToolButton*>("track0锁")->click();editor.findChild<QToolButton*>("track0锁")->click();
             emit timeline->rangePicked(30,60);

@@ -9,6 +9,8 @@ $taskBuildDir = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$BuildDir
 & "$PSScriptRoot\New-PrototypeFixtures.ps1"
 $taskDir = "$DepsRoot\prototype"
 New-Item -ItemType Directory -Path $taskDir -Force | Out-Null
+& "$taskBuildDir\range-layout-tests.exe" -o "$taskDir\range-layout-tests.txt,txt"
+if ($LASTEXITCODE -ne 0) { throw "Range layout tests failed." }
 & "$taskBuildDir\model-tests.exe" -o "$taskDir\model-tests.txt,txt"
 $taskCode = $LASTEXITCODE
 Get-Content -LiteralPath "$taskDir\model-tests.txt"
@@ -28,7 +30,7 @@ if ($Ui) {
     $taskCode = $LASTEXITCODE
     Get-Content -LiteralPath "$taskDir\editor-tests.txt"
     if ($taskCode -ne 0) { throw 'Editor regression tests failed.' }
-    foreach ($taskCheck in @('range-editor-tests','capture-tests')) {
+    foreach ($taskCheck in @('range-display-tests','range-editor-tests','capture-tests')) {
         & "$taskBuildDir\$taskCheck.exe" -o "$taskDir\$taskCheck.txt,txt"
         $taskCode = $LASTEXITCODE
         Get-Content -LiteralPath "$taskDir\$taskCheck.txt"

@@ -2,7 +2,7 @@
 #include <QJsonObject>
 #include <QString>
 #include <QUuid>
-#include <array>
+#include <algorithm>
 #include <functional>
 #include <optional>
 #include <vector>
@@ -19,6 +19,7 @@ struct Range {
     bool operator==(const Range&) const = default;
     bool valid() const { return start.value >= 0 && end > start; }
 };
+// Stable track IDs. New IDs append; display order is independent.
 enum class Track : int { Video = 0, Original = 1, External = 2 };
 enum class EffectKind : int { Zoom, Crop, Volume };
 using ClipId = QUuid;
@@ -31,6 +32,10 @@ struct RangeTarget {
     // Explicit effect targets; empty means the display track for legacy callers.
     std::vector<Track> tracks;
     std::vector<Track> targets() const { return tracks.empty()?std::vector<Track>{track}:tracks; }
+    bool sameTargets(const RangeTarget& other)const {
+        auto a=targets(),b=other.targets();std::sort(a.begin(),a.end());std::sort(b.begin(),b.end());
+        return scope==other.scope&&(scope!=RangeScope::Clip||clip==other.clip)&&a==b;
+    }
     bool operator==(const RangeTarget& other) const { return scope==other.scope&&track==other.track&&clip==other.clip&&targets()==other.targets(); }
 };
 struct Region {
@@ -84,19 +89,22 @@ struct Clip {
     std::vector<Effect> effects;
     Frame end() const { return {start.value + duration.value}; }
 };
-struct TrackState { bool muted = false, solo = false, locked = false; double gain = 1; bool operator==(const TrackState&) const = default; };
+struct TrackState { bool muted = false, solo = false, locked = false; double gain = 1; bool video = false; int pairedAudio = -1; bool operator==(const TrackState&) const = default; };
+struct Placement { std::vector<TrackState> tracks; std::vector<Clip> clips; std::vector<Track> order; };
 using MarkerId = QUuid;
 struct Marker {
     MarkerId id = QUuid::createUuid();
     Frame position;
     QString name;
+    std::optional<Track> track; // No owner means an explicit sequence marker.
     bool operator==(const Marker&) const = default;
 };
 struct Project {
     bool operator==(const Project&) const = default;
     std::vector<Asset> assets;
     std::vector<Clip> clips;
-    std::array<TrackState, 3> tracks;
+    std::vector<TrackState> tracks{{false,false,false,1,true,1},{},{}};
+    std::vector<Track> trackOrder{Track::Video,Track::Original,Track::External};
     std::optional<Range> range;
     std::vector<Marker> markers;
     std::vector<SavedRange> savedRanges;
@@ -111,6 +119,8 @@ struct Project {
     void removeRange(const SavedRangeId& id);
     void activateRange(const SavedRangeId& id);
     const Marker& marker(const MarkerId& id) const;
+    MarkerId addMarker(Frame position, std::optional<Track> track);
+    bool markerApplies(const Marker& marker, Track track) const;
     void moveMarker(const MarkerId& id, Frame position);
     void removeMarker(const MarkerId& id);
     // 0: two markers; -1/+1: one marker to target start/end.
@@ -123,6 +133,13 @@ struct Project {
     const Clip& clip(const ClipId& id) const;
     Clip& clip(const ClipId& id);
     void validate() const;
+    bool isVideo(Track id) const;
+    QString trackName(Track id) const;
+    std::vector<Track> trackGroup(Track id) const;
+    int trackDropRow(Track id, int beforeRow) const;
+    void reorderTrack(Track id, int beforeRow);
+    Placement planInsert(const AssetId& id, Frame at, Track target, int audioStream) const;
+    Placement planMove(const ClipId& id, Frame at) const;
     void insert(const AssetId& id, Frame at, Track target, int audioStream);
     void move(const ClipId& id, Frame at);
     void trim(const ClipId& id, Frame newStart, Frame newEnd);
@@ -140,6 +157,7 @@ struct Project {
     QJsonObject json(const QString& directory) const;
     static Project fromJson(const QJsonObject& json, const QString& directory);
 private:
+    Placement place(Placement plan) const;
     std::vector<ClipId> linked(const ClipId& id) const;
 };
 // Commands are transactional snapshots. A failed validation leaves current and history untouched.

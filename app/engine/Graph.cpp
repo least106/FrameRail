@@ -101,10 +101,16 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
     Mlt::Filter backgroundAudio(g->profile,"audioconvert");attach(background,backgroundAudio);
     background.set("length",length); background.set_in_and_out(0,length-1);
     require(tractor->set_track(background,0)==0,"添加背景轨失败。");
-    const bool anySolo=project.tracks[1].solo || project.tracks[2].solo;
-    for(int t=0;t<3;++t) {
+    const bool anySolo=std::any_of(project.tracks.begin(),project.tracks.end(),[](const auto& t){return !t.video&&t.solo;});
+    // The bottom video remains the composition base with loader's conversion
+    // callbacks. MLT slots follow video stacking, while audio controls use IDs.
+    std::vector<Track> renderOrder;for(auto it=project.trackOrder.rbegin();it!=project.trackOrder.rend();++it)if(project.isVideo(*it))renderOrder.push_back(*it);
+    for(int t=0;t<int(project.tracks.size());++t)if(!project.tracks[t].video)renderOrder.push_back(Track(t));
+    int slot=0;for(auto track:renderOrder) {
+        const int t=int(track);++slot;
+        const bool video=project.tracks[t].video;
         Mlt::Playlist playlist(g->profile); require(playlist.is_valid(),"创建轨道失败。");
-        playlist.set("hide",t==0?2:1);
+        playlist.set("hide",video?2:1);
         std::vector<Clip> renderClips;
         for(const auto& c:project.clips)if(int(c.track)==t){
             // MLT out=0 means unbounded, not a one-frame interval. Isolate a
@@ -123,31 +129,35 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
             require(QFileInfo::exists(asset.path),"素材丢失，请重定位："+asset.path);
             Mlt::Producer producer(g->profile,"loader",asset.path.toUtf8().constData());
             require(producer.is_valid(),"MLT 无法读取素材："+asset.path);
-            producer.set("audio_index",t==0?-1:c->stream);
-            producer.set("video_index",t==0?c->stream:-1);
+            producer.set("audio_index",video?-1:c->stream);
+            producer.set("video_index",video?c->stream:-1);
             producer.Mlt::Properties::clear("astream");
             producer.Mlt::Properties::clear("vstream");
-            producer.set("set.test_audio",t==0?1:0);
-            producer.set("set.test_image",t==0?0:1);
+            producer.set("set.test_audio",video?1:0);
+            producer.set("set.test_image",video?0:1);
             producer.set("threads",2);
             effects(g->profile,producer,*c);
-            if(t>0)g->audioControls.push_back({c->id,t,gain(g->profile,producer,c->gain)});
+            if(!video)g->audioControls.push_back({c->id,t,gain(g->profile,producer,c->gain)});
             const int in=floorFrame(c->sourceIn).value;
             require(playlist.append(producer,in,in+c->duration.value-1)==0,"拼接片段失败。");
             cursor=c->end().value;
         }
         if(cursor<length)require(playlist.blank(length-cursor-1)==0,"补齐轨道失败。");
-        if(t>0) {
+        if(!video) {
             const auto& state=project.tracks[t];
             const bool audible=!state.muted && (!anySolo||state.solo);
             g->audioControls.push_back({{},t,gain(g->profile,playlist,audible?state.gain:0)});
         }
-        require(tractor->set_track(playlist,t+1)==0,"连接时间线轨道失败。");
-        if(t>0) {
+        require(tractor->set_track(playlist,slot)==0,"连接时间线轨道失败。");
+        if(!video) {
             Mlt::Transition mix(g->profile,"mix"); require(mix.is_valid(),"MLT 混音插件不可用。");
             mix.set("always_active",1); mix.set("sum",1); mix.set("start",1.0);
             mix.set("accepts_blanks",1); mix.set_in_and_out(0,length-1);
-            tractor->plant_transition(mix,0,t+1);
+            tractor->plant_transition(mix,0,slot);
+        }
+        if(video&&slot>1){
+            Mlt::Transition blend(g->profile,"qtblend");require(blend.is_valid(),"MLT 画面合成插件不可用。");
+            blend.set("always_active",1);blend.set_in_and_out(0,length-1);tractor->plant_transition(blend,1,slot);
         }
     }
     tractor->refresh(); tractor->set_in_and_out(0,length-1); tractor->set("eof","pause");
@@ -155,7 +165,7 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
 }
 void Graph::updateAudio(const Project& project)
 {
-    const bool solo=project.tracks[1].solo||project.tracks[2].solo;
+    const bool solo=std::any_of(project.tracks.begin(),project.tracks.end(),[](const auto& t){return !t.video&&t.solo;});
     for(auto& control:audioControls){
         const auto& state=project.tracks[control.track];
         const double value=control.clip.isNull()?((!state.muted&&(!solo||state.solo))?state.gain:0):project.clip(control.clip).gain;

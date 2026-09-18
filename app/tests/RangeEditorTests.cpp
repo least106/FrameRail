@@ -7,11 +7,17 @@
 #include <QJsonDocument>
 #include <cstring>
 #include <QProcess>
+#include <QScrollArea>
 #include <cmath>
 using namespace cut;
 namespace {
 bool pixelsEqual(const QImage& a,const QImage& b){if(a.size()!=b.size())return false;const auto x=a.convertToFormat(QImage::Format_RGB888),y=b.convertToFormat(QImage::Format_RGB888);for(int i=0;i<x.height();++i)if(std::memcmp(x.constScanLine(i),y.constScanLine(i),size_t(x.width()*3)))return false;return true;}
 QAction* action(Editor& e,const QString& text){for(auto* a:e.findChildren<QAction*>())if(a->text()==text)return a;return nullptr;}
+QPoint rangePoint(Timeline* t,int frame,bool blank=false){return {100+frame*3,int(blank?t->rangeStripRect().bottom()-7:t->rangeStripRect().top()+12)};}
+void armRange(Timeline* t){
+    QTest::mouseClick(t->viewport(),Qt::RightButton,Qt::NoModifier,rangePoint(t,42,true));
+    auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());QVERIFY(menu);QAction* create=nullptr;for(auto* a:menu->actions())if(a->text()=="新建范围")create=a;QVERIFY(create);menu->hide();create->trigger();QVERIFY(t->creatingRange());
+}
 void activate(QComboBox* box,int row){box->setCurrentIndex(row);emit box->activated(row);}
 }
 class RangeEditorTests final:public QObject {
@@ -19,16 +25,16 @@ class RangeEditorTests final:public QObject {
 private slots:
     void blankAreaDragRetainsClipTarget_data(){
         QTest::addColumn<int>("begin");QTest::addColumn<int>("end");
-        QTest::newRow("forward")<<42<<74;QTest::newRow("reverse")<<74<<42;QTest::newRow("one-frame")<<42<<43;
+        QTest::newRow("forward")<<42<<74;QTest::newRow("reverse")<<74<<42;QTest::newRow("one-frame")<<42<<43;QTest::newRow("stationary-one-frame")<<42<<42;
     }
     void blankAreaDragRetainsClipTarget(){
         QFETCH(int,begin);QFETCH(int,end);
         auto p=Project::load(".deps/prototype/test-project.json");p.markers.clear();p.savedRanges.clear();p.range.reset();for(auto& c:p.clips)c.effects.clear();
         QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);
         Editor editor;editor.openProject(file);editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
-        auto* timeline=editor.findChild<Timeline*>();auto* view=timeline->viewport();const auto selected=timeline->selected();const auto original=editor.project().clips;const auto builds=editor.graphBuildCount();
+        auto* timeline=editor.findChild<Timeline*>();editor.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(timeline,0,0);QCoreApplication::processEvents();auto* view=timeline->viewport();const auto selected=timeline->selected();const auto original=editor.project().clips;const auto builds=editor.graphBuildCount();
         QVERIFY(!selected.isNull());QCOMPARE(editor.findChild<QComboBox*>("rangeScope")->currentIndex(),0);QSignalSpy created(timeline,&Timeline::rangeCreated);
-        const QPoint first{100+begin*3,330},last{100+end*3,330};const Range expected{{std::min(begin,end)},{std::max(begin,end)}};
+        armRange(timeline);const QPoint first=rangePoint(timeline,begin,true),last=rangePoint(timeline,end,true);const Range expected{{std::min(begin,end)},{begin==end?end+1:std::max(begin,end)}};QVERIFY(view->visibleRegion().contains(first));QVERIFY(view->visibleRegion().contains(last));
         QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,first);
         QCOMPARE(timeline->selected(),selected);QVERIFY(!timeline->regions().empty());QVERIFY(!editor.windowTitle().startsWith("*"));
         QTest::mouseMove(view,last);QCOMPARE(timeline->selected(),selected);QVERIFY(editor.project().savedRanges.empty());QCOMPARE(created.size(),0);
@@ -49,12 +55,12 @@ private slots:
         const auto edited=editor.project().clips;QTest::keyClick(timeline,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().clips,original);
         QTest::keyClick(timeline,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(editor.project().clips,edited);
         // A blank click cancels selection on release, while a drag keeps its target.
-        QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,{430,330});QCOMPARE(timeline->selected(),selected);
-        QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,{430,330});QVERIFY(timeline->selected().isNull());QVERIFY(timeline->regions().empty());QVERIFY(!editor.project().range);
+        QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,rangePoint(timeline,42,true));QCOMPARE(timeline->selected(),selected);
+        QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,rangePoint(timeline,42,true));QTRY_VERIFY(timeline->selected().isNull());QVERIFY(timeline->regions().empty());QVERIFY(!editor.project().range);
         QCOMPARE(editor.project().savedRanges.size(),size_t(1));QCOMPARE(editor.project().clips,edited);QCOMPARE(created.size(),1);
         // Escape during a gesture must not create a range when the mouse is released.
         QTest::mouseClick(view,Qt::LeftButton,Qt::NoModifier,{250,60});QCOMPARE(timeline->selected(),selected);
-        QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,first);QTest::mouseMove(view,last);QTest::keyClick(timeline,Qt::Key_Escape);QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,last);
+        armRange(timeline);QTest::mousePress(view,Qt::LeftButton,Qt::NoModifier,first);QTest::mouseMove(view,last);QTest::keyClick(timeline,Qt::Key_Escape);QTest::mouseRelease(view,Qt::LeftButton,Qt::NoModifier,last);
         QCOMPARE(created.size(),1);QVERIFY(timeline->selected().isNull());QVERIFY(!editor.project().range);QCOMPARE(editor.project().savedRanges.size(),size_t(1));QCOMPARE(editor.project().clips,edited);
     }
     void clearedClipCannotReceiveEffects_data(){QTest::addColumn<bool>("escape");QTest::newRow("escape")<<true;QTest::newRow("blank-area")<<false;}
@@ -62,17 +68,18 @@ private slots:
         QFETCH(bool,escape);
         Editor editor;editor.openProject(".deps/prototype/test-project.json");editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
         auto* timeline=editor.findChild<Timeline*>();QVERIFY(!timeline->selected().isNull());QVERIFY(!timeline->regions().empty());
+        QTRY_VERIFY_WITH_TIMEOUT(!editor.findChild<VideoSurface*>()->updating(),15000);
         const auto original=editor.project().clips;const auto builds=editor.graphBuildCount();
-        if(escape)QTest::keyClick(timeline,Qt::Key_Escape);else QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{800,330});
-        QVERIFY(timeline->selected().isNull());QVERIFY(timeline->regions().empty());QVERIFY(!editor.project().range);
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});QVERIFY(!editor.project().range);
+        if(escape)QTest::keyClick(timeline,Qt::Key_Escape);else QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,rangePoint(timeline,220,true));
+        QTRY_VERIFY(timeline->selected().isNull());QVERIFY(timeline->regions().empty());QVERIFY(!editor.project().range);
+        QVERIFY(timeline->rangeStripRect().isEmpty());
         // Editor must reject even a stale range event, independently of hit testing.
         emit timeline->rangePicked(30,60);QVERIFY(!editor.project().range);
         for(auto* b:editor.findChildren<QPushButton*>())if(b->text()=="应用范围缩放 / 更新")b->click();
         QCOMPARE(editor.project().clips,original);QCOMPARE(editor.graphBuildCount(),builds);QVERIFY(!editor.windowTitle().startsWith("*"));
         // Explicit track targets remain available after clearing object selection.
         editor.findChild<QComboBox*>("rangeScope")->setCurrentIndex(1);QTest::keyClick(timeline,Qt::Key_Escape);QVERIFY(!timeline->regions().empty());
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});QVERIFY(editor.project().range);
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{20,45});QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,rangePoint(timeline,45));QVERIFY(editor.project().range);
     }
     void markerSplitUsesExplicitTracks_data(){
         QTest::addColumn<bool>("contextMenu");QTest::addColumn<int>("scope");
@@ -114,9 +121,9 @@ private slots:
         Editor editor;editor.openProject(file);editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));auto* timeline=editor.findChild<Timeline*>();auto* surface=editor.findChild<VideoSurface*>();QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);
         editor.findChild<QComboBox*>("rangeScope")->setCurrentIndex(1);const auto builds=editor.graphBuildCount();
         QVERIFY(!editor.findChild<QComboBox*>("savedRanges"));QVERIFY(!editor.findChild<QToolButton*>("saveRange"));QVERIFY(!editor.findChild<QToolButton*>("clearRange"));QVERIFY(!action(editor,"I 入点"));QVERIFY(!action(editor,"O 出点"));
-        auto pick=[&](int start,int end){QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+start*3+8,250});QTest::mouseMove(timeline->viewport(),{100+end*3-8,250});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+end*3-8,250});};
+        auto pick=[&](int start,int end){armRange(timeline);const auto a=rangePoint(timeline,start,true),b=rangePoint(timeline,end,true);QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,a);QTest::mouseMove(timeline->viewport(),b);QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,b);};
         // A single natural interval is only selection, no dirty flag or undo step.
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{235,250});QCOMPARE(*editor.project().range,(Range{{30},{60}}));QVERIFY(!editor.windowTitle().startsWith("*"));
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,rangePoint(timeline,45));QCOMPARE(*editor.project().range,(Range{{30},{60}}));QVERIFY(!editor.windowTitle().startsWith("*"));
         pick(30,90);pick(60,120);QCOMPARE(editor.project().savedRanges.size(),size_t(2));const auto r1=editor.project().savedRanges[0].id,r2=editor.project().savedRanges[1].id;
         const auto first=timeline->rangeLineRect(0).center().toPoint(),second=timeline->rangeLineRect(1).center().toPoint();QVERIFY(first.y()!=second.y());
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,first);QCOMPARE(*editor.project().range,(Range{{30},{90}}));
@@ -124,7 +131,7 @@ private slots:
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,second);QCOMPARE(*editor.project().range,(Range{{60},{120}}));QCOMPARE(editor.graphBuildCount(),builds);
         // Selection changes do not occupy history: undo removes the second line.
         QTest::keyClick(timeline,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().savedRanges.size(),size_t(1));QTest::keyClick(timeline,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(editor.project().savedRanges.size(),size_t(2));
-        QTest::mouseClick(timeline->viewport(),Qt::RightButton,Qt::NoModifier,first);auto* menu=editor.findChild<QMenu*>("timelineContext");QVERIFY(menu);QCOMPARE(*editor.project().range,(Range{{30},{90}}));
+        QTest::mouseClick(timeline->viewport(),Qt::RightButton,Qt::NoModifier,first);auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());QVERIFY(menu);QCOMPARE(*editor.project().range,(Range{{30},{90}}));
         QAction* exportAction=nullptr;for(auto* a:menu->actions())if(a->text()=="导出此段")exportAction=a;QVERIFY(exportAction);menu->hide();exportAction->trigger();
         auto* dialog=editor.findChild<QDialog*>("exportDialog");QVERIFY(dialog->isVisible());QVERIFY(editor.findChild<QLabel*>("exportSummary")->text().contains("[30, 90)"));QCOMPARE(*editor.project().range,(Range{{30},{90}}));
         const auto output=dir.filePath("range.mkv");editor.findChild<QLineEdit*>("exportPath")->setText(output);auto* exporter=editor.findChild<Export*>();QVERIFY(exporter);QSignalSpy done(exporter,&Export::done);editor.findChild<QPushButton*>("startExport")->click();QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,90000);QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));QVERIFY(QFileInfo::exists(output));
@@ -133,8 +140,9 @@ private slots:
         dialog->reject();editor.activateWindow();timeline->setFocus();QTest::qWait(100);QVERIFY(QTest::qWaitForWindowActive(&editor));
         const auto clips=editor.project().clips;
         QTest::keyClick(timeline,Qt::Key_Escape);QVERIFY(!editor.project().range);QCOMPARE(editor.project().savedRanges.size(),size_t(2));QCOMPARE(editor.project().clips,clips);
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{20,45});
         // Endpoint movement changes this line, not its overlapping neighbour.
-        const auto end=timeline->rangeLineRect(0);QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{int(end.right()-8),int(end.center().y())});QTest::mouseMove(timeline->viewport(),{100+95*3,int(end.center().y())});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+95*3,int(end.center().y())});
+        const auto end=timeline->rangeLineRect(0);QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+90*3,int(end.center().y())});QTest::mouseMove(timeline->viewport(),{100+95*3,int(end.center().y())});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+95*3,int(end.center().y())});
         QCOMPARE(editor.project().savedRange(r1).span,(Range{{30},{95}}));QCOMPARE(editor.project().savedRange(r2).span,(Range{{60},{120}}));QTest::keyClick(timeline,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().savedRange(r1).span,(Range{{30},{90}}));
         QTest::mouseClick(timeline->viewport(),Qt::RightButton,Qt::NoModifier,second);menu=static_cast<QMenu*>(QApplication::activePopupWidget());QVERIFY(menu);QAction* remove=nullptr;for(auto* a:menu->actions())if(a->text()=="删除范围线")remove=a;QVERIFY(remove);menu->hide();remove->trigger();QCOMPARE(editor.project().savedRanges.size(),size_t(1));QCOMPARE(editor.project().clips,clips);
         QTest::keyClick(timeline,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().savedRanges.size(),size_t(2));
@@ -151,20 +159,22 @@ private slots:
         editor.findChild<QToolButton*>("track1锁")->click();QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{190,25});QCOMPARE(editor.project().clips,original);editor.findChild<QToolButton*>("track1锁")->click();
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{460,25});QCOMPARE(editor.project().clips,original);
         editor.findChild<QToolButton*>("selectTool")->click();QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{190,25});QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::ControlModifier,{460,25});QCOMPARE(timeline->selectedMarkers().size(),size_t(2));QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::ControlModifier,{190,25});QCOMPARE(timeline->selectedMarkers().size(),size_t(1));QTest::keyClick(timeline,Qt::Key_Escape);QVERIFY(timeline->selectedMarkers().empty());
-        // Rejected insertion and movement leave the model unchanged, with local feedback.
-        emit timeline->assetDropped(p.assets.front().id,90,0);QCOMPARE(editor.project().clips,original);bool message=false;for(auto* label:editor.findChildren<QLabel*>())message|=label->text().contains("尚不能自动新增轨道");QVERIFY(message);
-        const auto second=std::find_if(original.begin(),original.end(),[](const auto& c){return c.track==Track::Video&&c.start.value==120;});QVERIFY(second!=original.end());emit timeline->moved(second->id,90);QCOMPARE(editor.project().clips,original);
+        // Overlap preserves time and creates linked tracks in one history step.
+        emit timeline->assetDropped(p.assets.front().id,90,0);QCOMPARE(editor.project().clips.size(),original.size()+2);QCOMPARE(editor.project().tracks.size(),size_t(5));for(const auto& c:original)QCOMPARE(editor.project().clip(c.id),c);
+        QTest::keyClick(timeline,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().clips,original);QCOMPARE(editor.project().tracks.size(),size_t(3));
+        const auto second=std::find_if(original.begin(),original.end(),[](const auto& c){return c.track==Track::Video&&c.start.value==120;});QVERIFY(second!=original.end());emit timeline->moved(second->id,90);QCOMPARE(editor.project().clip(second->id).start.value,90);QCOMPARE(editor.project().tracks.size(),size_t(5));
+
     }
     void markerMenuPreciseRangeAndAudio(){
         auto p=Project::load(".deps/prototype/test-project.json");p.markers={{QUuid::createUuid(),{30},"一"},{QUuid::createUuid(),{90},"三"}};p.savedRanges.clear();p.range.reset();p.tracks[1].gain=.7;for(auto& c:p.clips)if(c.track==Track::Original)c.gain=.73;QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);
         Editor editor;editor.openProject(file);editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));auto* timeline=editor.findChild<Timeline*>();
         QTest::mouseClick(timeline->viewport(),Qt::RightButton,Qt::NoModifier,{190,25});auto* menu=static_cast<QMenu*>(QApplication::activePopupWidget());QVERIFY(menu);QMenu* pairs=nullptr;for(auto* a:menu->actions())if(a->text()=="与另一标记组成范围")pairs=a->menu();QVERIFY(pairs&&pairs->actions().size()==1);menu->hide();pairs->actions()[0]->trigger();QCOMPARE(editor.project().savedRanges.size(),size_t(1));QCOMPARE(editor.project().savedRanges[0].span,(Range{{30},{90}}));
-        const auto original=editor.project().clips;QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{700,330});QVERIFY(!editor.project().range);QVERIFY(timeline->selectedMarkers().empty());QCOMPARE(editor.project().clips,original);
+        const auto original=editor.project().clips;QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,rangePoint(timeline,200,true));QVERIFY(!editor.project().range);QVERIFY(timeline->selectedMarkers().empty());QCOMPARE(editor.project().clips,original);
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{250,60}); // Reselect a clip after the blank click.
         QCOMPARE(editor.findChild<QComboBox*>("rangeScope")->currentIndex(),0);const auto rangeClip=timeline->selected();QVERIFY(!rangeClip.isNull());
-        QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+42*3,330});QTest::mouseMove(timeline->viewport(),{100+74*3,330});QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{100+74*3,330});QCOMPARE(editor.project().savedRanges.size(),size_t(2));QCOMPARE(editor.project().savedRanges[1].span,(Range{{42},{74}}));QCOMPARE(editor.project().savedRanges[1].target.scope,RangeScope::Clip);QCOMPARE(editor.project().savedRanges[1].target.clip,rangeClip);
+        armRange(timeline);QTest::mousePress(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,rangePoint(timeline,42,true));QTest::mouseMove(timeline->viewport(),rangePoint(timeline,74,true));QTest::mouseRelease(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,rangePoint(timeline,74,true));QCOMPARE(editor.project().savedRanges.size(),size_t(2));QCOMPARE(editor.project().savedRanges[1].span,(Range{{42},{74}}));QCOMPARE(editor.project().savedRanges[1].target.scope,RangeScope::Clip);QCOMPARE(editor.project().savedRanges[1].target.clip,rangeClip);
         // Selecting an audio clip replaces the old range target and reveals dB controls.
-        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,{250,120});QCOMPARE(editor.findChild<QComboBox*>("effectChoice")->currentIndex(),2);QVERIFY(!editor.project().range);const auto audio=timeline->selected();QCOMPARE(editor.project().clip(audio).track,Track::Original);
+        QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,timeline->framePoint(50,1));QCOMPARE(editor.findChild<QComboBox*>("effectChoice")->currentIndex(),2);QVERIFY(editor.project().range);QCOMPARE(*editor.project().range,(Range{{30},{90}}));const auto audio=timeline->selected();QCOMPARE(editor.project().clip(audio).track,Track::Original);
         auto* gain=editor.findChild<QDoubleSpinBox*>("clipGain");const auto beforeFocus=editor.project();QMetaObject::invokeMethod(gain,"editingFinished");QMetaObject::invokeMethod(editor.findChild<QDoubleSpinBox*>("trackGain"),"editingFinished");QCOMPARE(editor.project(),beforeFocus);gain->setValue(-6);QMetaObject::invokeMethod(gain,"editingFinished");QVERIFY(std::abs(editor.project().clip(audio).gain-std::pow(10.,-.3))<1e-9);
         emit timeline->rangePicked(30,60);editor.findChild<QDoubleSpinBox*>("volumeFirst")->setValue(-60);editor.findChild<QDoubleSpinBox*>("volumeLast")->setValue(0);for(auto* b:editor.findChildren<QToolButton*>())if(b->text()=="淡入 / 淡出")b->setChecked(true);
         for(auto* b:editor.findChildren<QPushButton*>())if(b->text()=="应用范围音量 / 淡入淡出")b->click();const auto& effect=editor.project().clip(audio).effects.back();QCOMPARE(effect.kind,EffectKind::Volume);QCOMPARE(effect.first,0.);QCOMPARE(effect.last,1.);QCOMPARE(effect.start,frameTime({30}));QCOMPARE(effect.end,frameTime({60}));

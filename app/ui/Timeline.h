@@ -1,7 +1,10 @@
 #pragma once
 #include "model/Project.h"
+#include "RangeLayout.h"
 #include <QAbstractScrollArea>
 #include <QTimer>
+class QPainter;
+class QToolButton;
 namespace cut {
 class Timeline final:public QAbstractScrollArea {
     Q_OBJECT
@@ -25,9 +28,17 @@ public:
     void clearSelection();
     void clearTimeSelection();
     void setRangeLine(QUuid id){rangeLine_=id;viewport()->update();}
-    void showFeedback(const QString& text);
     void refreshTrackControls();
     QRectF rangeLineRect(int index)const;
+    QRectF trackRect(int track)const;
+    QRectF rangeStripRect()const;
+    QPoint framePoint(int frame,int track)const {return {int(xAt(frame)),int(trackRect(track).center().y())};}
+    void setCurrentTrack(int track);
+    int currentTrack()const{return currentTrack_;}
+    void beginRangeCreation();
+    bool creatingRange()const{return creatingRange_;}
+    void setAudioSelection(const QHash<AssetId,int>& choices){audioChoices_=choices;}
+    std::optional<Placement> placementPreview()const{return placement_;}
 signals:
     void seek(int frame);
     void selectedClip(QUuid id,int track);
@@ -37,7 +48,8 @@ signals:
     void markerMoved(QUuid id,int position);
     void markersSelected();
     void followChanged(bool enabled);
-    void markerAdded(int position);
+    void markerAdded(int position,int track);
+    void trackReordered(int track,int beforeRow);
     void splitRequested(QUuid clip,int position);
     void markerSplitRequested(QUuid marker);
     void rangePicked(int start,int end);
@@ -56,18 +68,23 @@ protected:
     void resizeEvent(QResizeEvent*)override;
     void mousePressEvent(QMouseEvent*)override;
     void mouseMoveEvent(QMouseEvent*)override;
+    void mouseDoubleClickEvent(QMouseEvent*)override;
     void mouseReleaseEvent(QMouseEvent*)override;
     void wheelEvent(QWheelEvent*)override;
     void dragEnterEvent(QDragEnterEvent*)override;
     void dragMoveEvent(QDragMoveEvent*)override;
     void dropEvent(QDropEvent*)override;
     void leaveEvent(QEvent*)override;
+    void dragLeaveEvent(QDragLeaveEvent*)override;
     void contextMenuEvent(QContextMenuEvent*)override;
 private:
     int frameAt(double x) const;
     double xAt(int frame) const;
     QRectF clipRect(const Clip& clip) const;
-    int snap(int frame) const;
+    int snap(int frame,int track=-1) const;
+    int snapMarker(int frame,Track track)const;
+    int reorderRowAt(double y)const;
+    void drawMarkers(QPainter& painter);
     void scrollRange();
     void dragSeek();
     void scrollBy(int pixels);
@@ -78,14 +95,29 @@ private:
     const Marker* markerAt(const QPointF& point)const;
     int rangeLineAt(const QPointF& point)const;
     void layoutTrackControls();
+    void rebuildRangeLayout();
+    int trackAt(const QPointF& point)const;
+    int lineAt(const QPointF& point)const;
+    double lineY(int row)const;
+    void updatePlacement();
+    void drawRanges(QPainter& painter);
+    struct DisplayRange {Range span; int saved=-1,region=-1;};
+    std::vector<DisplayRange> lines_;
+    RangeLayout rangeLayout_;
+    int currentTrack_=-1,rangeScroll_=0,hoverLine_=-1;
+    bool creatingRange_=false;
+    std::optional<Placement> placement_;
+    QHash<AssetId,int> audioChoices_;
     const Project* project_=nullptr; // Borrowed from Editor's stable History member.
     ClipId selected_;
     std::optional<Clip> dragging_;
-    enum class Drag { None,Seek,Move,Left,Right,Marker,Range,ExactRange,RangeLeft,RangeRight } drag_=Drag::None;
+    enum class Drag { None,Seek,Move,Left,Right,Marker,Range,ExactRange,RangeLeft,RangeRight,TrackOrder } drag_=Drag::None;
     std::vector<MarkerId> markers_;
     MarkerId draggingMarker_;
-    QTimer edgeTimer_;
-    double mouseX_=0;
+    QTimer edgeTimer_,blankClickTimer_;
+    double mouseX_=0,mouseY_=0;
+    QPointF trackDragStart_;
+    int draggingTrack_=-1,reorderRow_=-1;
     bool follow_=true,autoScroll_=false,pending_=false;
     Tool tool_=Tool::Select;
     RangeTarget rangeTarget_;
@@ -95,9 +127,9 @@ private:
     std::vector<ClipId> razorClips_;
     QUuid rangeLine_,draggingRange_;
     Range rangeGhost_;
-    QString feedback_;
-    QTimer feedbackTimer_;
-    std::array<QWidget*,3> trackControls_{};
+    std::vector<QWidget*> trackControls_;
+    std::vector<QToolButton*> gainControls_;
+    std::vector<bool> trackVideoTypes_; // Ordered types determine labels and available controls.
     int targetPosition_=0;
     int position_=0,anchor_=0,delta_=0;
     double scale_=3;

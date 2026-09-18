@@ -13,6 +13,86 @@ class ModelTests: public QObject {
         a.streams={v,s};p.assets.push_back(a);p.insert(a.id,{0},Track::Video,1);p.validate();return p;
     }
 private slots:
+    void scopedMarkersFollowOnlyActualLinks(){
+        auto p=fixture();p.insert(p.assets.front().id,{0},Track::External,1);const auto video=p.clips[1].id;
+        const auto shared=p.addMarker({30},Track::Video),external=p.addMarker({60},Track::External),original=p.addMarker({90},Track::Original);
+        QVERIFY(p.markerApplies(p.marker(shared),Track::Original));QVERIFY(!p.markerApplies(p.marker(shared),Track::External));QVERIFY(!p.markerApplies(p.marker(external),Track::Video));
+        const RangeTarget v{RangeScope::Track,Track::Video,{},{}},a{RangeScope::Track,Track::External,{},{}};
+        QCOMPARE(p.regions(v),(std::vector<Region>{{{{0},{30}},true},{{{30},{90}},true},{{{90},{120}},true}}));
+        QCOMPARE(p.regions(a),(std::vector<Region>{{{{0},{60}},true},{{{60},{120}},true}}));
+        QVERIFY_EXCEPTION_THROWN(p.markerSpan({shared,external},0,v),std::runtime_error);
+        auto locked=p;locked.tracks[1].locked=true;const auto saved=locked;
+        QVERIFY_EXCEPTION_THROWN(locked.addMarker({40},Track::Video),std::runtime_error);QCOMPARE(locked,saved);
+        QVERIFY_EXCEPTION_THROWN(locked.moveMarker(shared,{40}),std::runtime_error);QCOMPARE(locked,saved);
+        QVERIFY_EXCEPTION_THROWN(locked.removeMarker(shared),std::runtime_error);QCOMPARE(locked,saved);
+        History h;h.reset(p);h.apply([&](auto& q){q.toggleLink(video);});QVERIFY(!h.project.markerApplies(h.project.marker(shared),Track::Original));QVERIFY(!h.project.markerApplies(h.project.marker(original),Track::Video));
+        QCOMPARE(h.project.regions(v),(std::vector<Region>{{{{0},{30}},true},{{{30},{120}},true}}));QVERIFY(h.undo());QCOMPARE(h.project,p);QVERIFY(h.redo());
+        auto roundtrip=h.project;QCOMPARE(Project::fromJson(roundtrip.json(QDir::currentPath()),QDir::currentPath()),roundtrip);
+        auto invalid=roundtrip.json(QDir::currentPath());auto markers=invalid["markers"].toArray();auto m=markers[0].toObject();m["track"]=99;markers[0]=m;invalid["markers"]=markers;QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,QDir::currentPath()),std::runtime_error);
+    }
+    void trackOrderKeepsPairsAndStableTargets(){
+        auto p=fixture();p.insert(p.assets.front().id,{30},Track::Video,1);
+        QCOMPARE(p.trackOrder,(std::vector<Track>{Track(4),Track(3),Track(0),Track(1),Track(2)}));
+        p.insert(p.assets.front().id,{45},Track::Video,1);QCOMPARE(p.trackOrder,(std::vector<Track>{Track(6),Track(5),Track(4),Track(3),Track(0),Track(1),Track(2)}));
+        p.addMarker({20},Track::Video);p.selectRange({{30},{60}},{RangeScope::Track,Track(4),{},{}});p.saveRange({RangeScope::Track,Track(4),{},{}},"上层范围");p.range.reset();
+        History h;h.reset(p);h.apply([](auto& q){q.reorderTrack(Track::Video,0);});
+        QCOMPARE(h.project.trackOrder,(std::vector<Track>{Track(0),Track(1),Track(6),Track(5),Track(4),Track(3),Track(2)}));QCOMPARE(h.project.clips,p.clips);QCOMPARE(h.project.markers,p.markers);QCOMPARE(h.project.savedRanges,p.savedRanges);QVERIFY(!h.project.sameRender(p,true));
+        const auto reordered=h.project;QVERIFY(h.undo());QCOMPARE(h.project,p);QVERIFY(h.redo());QCOMPARE(h.project,reordered);
+        // Dropping before the audio half cannot split a destination pair.
+        QCOMPARE(h.project.trackDropRow(Track::External,1),0);
+        h.apply([](auto& q){q.reorderTrack(Track::External,1);});QCOMPARE(h.project.trackOrder[0],Track::External);QCOMPARE(h.project.trackOrder[1],Track::Video);QCOMPARE(h.project.trackOrder[2],Track::Original);QVERIFY(h.project.sameRender(reordered));
+        QCOMPARE(Project::fromJson(h.project.json(QDir::currentPath()),QDir::currentPath()),h.project);
+        auto locked=p;locked.tracks[1].locked=true;QVERIFY_EXCEPTION_THROWN(locked.reorderTrack(Track::Video,0),std::runtime_error);QCOMPARE(locked.trackOrder,p.trackOrder);
+        auto bad=p.json(QDir::currentPath());bad["trackOrder"]=QJsonArray{0,1,2,3,4,5,5};QVERIFY_EXCEPTION_THROWN(Project::fromJson(bad,QDir::currentPath()),std::runtime_error);
+    }
+    void relinkRestoresTrackAdjacency_data(){
+        QTest::addColumn<bool>("selectAudio");QTest::addColumn<bool>("audioAbove");
+        QTest::newRow("video-audio-below")<<false<<false;QTest::newRow("audio-audio-below")<<true<<false;
+        QTest::newRow("video-audio-above")<<false<<true;QTest::newRow("audio-audio-above")<<true<<true;
+    }
+    void relinkRestoresTrackAdjacency(){
+        QFETCH(bool,selectAudio);QFETCH(bool,audioAbove);
+        auto p=fixture();const auto video=p.clips.back().id,audio=p.clips.front().id;
+        p.insert(p.assets.front().id,{30},Track::Video,1); // An unrelated linked pair must stay together.
+        p.addMarker({20},Track::Video);const RangeTarget target{RangeScope::Clip,Track::Video,video,{}};
+        p.selectRange({{20},{60}},target);p.saveRange(target);p.tracks[1].gain=.5;
+        const auto selected=selectAudio?audio:video;History h;h.reset(p);
+        h.apply([&](auto& q){q.toggleLink(selected);});QVERIFY(h.project.clip(audio).link.isNull());QCOMPARE(h.project.trackOrder,p.trackOrder);
+        h.apply([&](auto& q){q.reorderTrack(Track::Original,audioAbove?0:int(q.trackOrder.size()));});
+        const auto separated=h.project;QVERIFY(separated.trackOrder!=p.trackOrder);
+        h.apply([&](auto& q){q.toggleLink(selected);});
+        QCOMPARE(h.project.trackOrder,p.trackOrder);QCOMPARE(h.project.tracks,p.tracks);
+        QVERIFY(!h.project.clip(video).link.isNull());QCOMPARE(h.project.clip(audio).link,h.project.clip(video).link);
+        QCOMPARE(h.project.savedRanges,p.savedRanges);QCOMPARE(h.project.markers,p.markers);QCOMPARE(h.project.range,p.range);
+        for(const auto& c:separated.clips){auto expected=c;if(c.id==video||c.id==audio)expected.link=h.project.clip(video).link;QCOMPARE(h.project.clip(c.id),expected);}
+        QVERIFY(h.project.sameRender(separated));
+        const auto joined=h.project;QCOMPARE(Project::fromJson(joined.json(QDir::currentPath()),QDir::currentPath()).trackOrder,joined.trackOrder);
+        QVERIFY(h.undo());QCOMPARE(h.project,separated);QVERIFY(h.redo());QCOMPARE(h.project,joined);
+        QVERIFY(h.undo());QVERIFY(h.undo());QCOMPARE(h.project.trackOrder,p.trackOrder);QVERIFY(h.project.clip(audio).link.isNull());
+    }
+    void relinkLockedTracksIsAtomic(){
+        auto p=fixture();const auto id=p.clips.back().id;p.toggleLink(id);p.reorderTrack(Track::Original,3);
+        for(int locked:{0,1}){auto q=p;q.tracks[locked].locked=true;const auto before=q;
+            QVERIFY_EXCEPTION_THROWN(q.toggleLink(id),std::runtime_error);QCOMPARE(q,before);
+            History h;h.reset(q);QVERIFY_EXCEPTION_THROWN(h.apply([&](auto& next){next.toggleLink(id);}),std::runtime_error);QCOMPARE(h.project,before);QVERIFY(!h.undo());
+        }
+    }
+    void relinkPreservesExistingGroupsAndTheirLocks(){
+        auto p=fixture();const auto asset=p.assets.front().id;const auto original=p.clips;
+        p.insert(asset,{30},Track::Video,-1);const auto secondVideo=p.clips.back().track;
+        p.insert(asset,{150},Track::Video,1);p.toggleLink(p.clips.back().id);
+        const auto audio=std::find_if(p.clips.begin(),p.clips.end(),[](const auto& c){return c.track==Track::Original&&c.start.value==150;})->id;
+        p.insert(asset,{150},secondVideo,-1);const auto id=p.clips.back().id;
+        p.reorderTrack(Track::External,1);QCOMPARE(p.trackOrder,(std::vector<Track>{secondVideo,Track::External,Track::Video,Track::Original}));
+        auto locked=p;locked.tracks[0].locked=true;const auto before=locked;
+        QVERIFY_EXCEPTION_THROWN(locked.toggleLink(id),std::runtime_error);QCOMPARE(locked,before);
+        History h;h.reset(locked);QVERIFY_EXCEPTION_THROWN(h.apply([&](auto& q){q.toggleLink(id);}),std::runtime_error);QCOMPARE(h.project,before);QVERIFY(!h.undo());
+        h.reset(p);h.apply([&](auto& q){q.toggleLink(id);});
+        QCOMPARE(h.project.trackOrder,(std::vector<Track>{secondVideo,Track::Video,Track::Original,Track::External}));
+        QCOMPARE(h.project.trackGroup(secondVideo),(std::vector<Track>{secondVideo,Track::Video,Track::Original}));
+        QCOMPARE(h.project.clip(id).link,h.project.clip(audio).link);for(const auto& c:original)QCOMPARE(h.project.clip(c.id),c);
+        QVERIFY(h.undo());QCOMPARE(h.project,p);
+    }
     void splitAtExplicitTargets(){
         auto original=fixture();original.insert(original.assets.front().id,{0},Track::External,1);
         // A2 first proves a later locked linked group cannot leave an earlier split behind.
@@ -60,7 +140,7 @@ private slots:
         h.apply([&](auto& p){p.selectRange(p.markerSpan({p.markers[1].id,p.markers[3].id},0,target),target);r2=p.saveRange(target,"R2");});
         QCOMPARE(h.project.savedRanges.size(),size_t(2));QVERIFY(r1!=r2);h.project.activateRange(r1);QCOMPARE(*h.project.range,(Range{{30},{90}}));h.project.activateRange(r2);QCOMPARE(*h.project.range,(Range{{60},{120}}));
         h.apply([&](auto& p){p.renameRange(r1,"重叠范围");p.removeRange(r2);});QCOMPARE(h.project.savedRanges.size(),size_t(1));QVERIFY(h.undo());QVERIFY(h.redo());QVERIFY(h.undo());
-        auto p=h.project;p.range.reset();const auto json=p.json(QDir::currentPath());QCOMPARE(json["version"].toInt(),3);QCOMPARE(Project::fromJson(json,QDir::currentPath()),p);
+        auto p=h.project;p.range.reset();const auto json=p.json(QDir::currentPath());QCOMPARE(json["version"].toInt(),5);QCOMPARE(Project::fromJson(json,QDir::currentPath()),p);
         const auto original=h.project.savedRanges;h.apply([&](auto& q){q.moveMarker(q.markers[0].id,{10});q.removeMarker(q.markers[1].id);});QCOMPARE(h.project.savedRanges,original);
         h.apply([&](auto& q){q.move(clip,{150});});QVERIFY(!h.project.savedRangeIssue(h.project.savedRange(r1)).isEmpty());QCOMPARE(h.project.savedRanges,original);QVERIFY(h.undo());QVERIFY(h.project.savedRangeIssue(h.project.savedRange(r1)).isEmpty());
         h.apply([&](auto& q){q.remove(clip);});QVERIFY(!h.project.savedRangeIssue(h.project.savedRange(r1)).isEmpty());h.project.validate();QCOMPARE(Project::fromJson(h.project.json(QDir::currentPath()),QDir::currentPath()).savedRanges,original);
@@ -125,14 +205,29 @@ private slots:
         QCOMPARE(h.project.clip(id).effects[0].start.ticks,effect.start.ticks);
         h.apply([&](auto& p){p.split(id,{60});});
         for(const auto& c:h.project.clips)if(c.track==Track::Video)QCOMPARE(c.effects[0].value({180000}),effect.value({180000}));}
-    void overlapRejected(){History h;h.reset(fixture());const auto a=h.project.assets[0].id;
-        QVERIFY_EXCEPTION_THROWN(h.apply([&](auto& p){p.insert(a,{60},Track::Video,1);}),std::runtime_error);
-        QCOMPARE(h.project.clips.size(),size_t(2));}
+    void batchPlacementKeepsAssetReferences(){
+        auto p=fixture();p.clips.clear();auto b=p.assets.front();b.id=QUuid::createUuid();p.assets.push_back(b);auto sound=b;sound.id=QUuid::createUuid();sound.streams.erase(sound.streams.begin());p.assets.push_back(sound);const auto* assets=p.assets.data();
+        for(const auto& a:p.assets){p.insert(a.id,{a.videoIndex()>=0?p.length().value:60},a.videoIndex()>=0?Track::Video:Track::External,a.audioIndex());QCOMPARE(p.assets.data(),assets);}
+        QCOMPARE(p.clips.size(),size_t(5));QCOMPARE(p.length().value,240);p.validate();
+    }
+    void automaticTracks(){
+        auto p=fixture();p.assets.front().duration={timebase*12};for(auto& c:p.clips)c.duration={360};History h;h.reset(p);const auto a=p.assets.front().id;
+        const auto plan=p.planInsert(a,{90},Track::Video,1);QCOMPARE(plan.tracks.size(),size_t(5));QCOMPARE(p.tracks.size(),size_t(3));
+        h.apply([&](auto& q){q.insert(a,{90},Track::Video,1);});QCOMPARE(h.project.tracks.size(),size_t(5));QCOMPARE(h.project.clips.size(),size_t(4));
+        for(const auto& c:p.clips)QCOMPARE(h.project.clip(c.id),c);
+        for(size_t i=2;i<4;++i){const auto& c=h.project.clips[i];QCOMPARE(c.start.value,90);QCOMPARE(c.end().value,450);QVERIFY(int(c.track)>=3);QVERIFY(!c.link.isNull());}
+        const auto inserted=h.project;QVERIFY(h.undo());QCOMPARE(h.project,p);QVERIFY(h.redo());QCOMPARE(h.project,inserted);
+        QCOMPARE(Project::fromJson(inserted.json(QDir::currentPath()),QDir::currentPath()),inserted);
+        p.insert(a,{360},Track::Video,1);QCOMPARE(p.tracks.size(),size_t(3));const auto moving=p.clips.back().id;h.reset(p);
+        h.apply([&](auto& q){q.move(moving,{90});});QCOMPARE(h.project.tracks.size(),size_t(5));QCOMPARE(h.project.clip(moving).start.value,90);QVERIFY(h.undo());QCOMPARE(h.project,p);
+        for(int t:{0,1}){auto locked=p;locked.tracks[t].locked=true;const auto before=locked;QVERIFY_EXCEPTION_THROWN(locked.insert(a,{90},Track::Video,1),std::runtime_error);QVERIFY_EXCEPTION_THROWN(locked.move(moving,{90}),std::runtime_error);QCOMPARE(locked,before);}
+        auto invalid=inserted.json(QDir::currentPath());auto tracks=invalid["tracks"].toArray();auto state=tracks[0].toObject();state["pairedAudio"]=99;tracks[0]=state;invalid["tracks"]=tracks;QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,QDir::currentPath()),std::runtime_error);
+    }
     void serialization(){try { auto p=fixture();QTemporaryDir dir(QDir::current().filePath(".deps/prototype/model-XXXXXX"));QVERIFY(dir.isValid());const auto path=dir.filePath("工程.json");
         p.range=Range{{0},{1}};p.save(path);auto q=Project::load(path);QCOMPARE(q.json(dir.path()),p.json(dir.path()));
-        for(int version : {1,2,4}){auto unsupported=p.json(dir.path());unsupported["version"]=version;QVERIFY_EXCEPTION_THROWN(Project::fromJson(unsupported,dir.path()),std::runtime_error);}
-        auto invalid=p.json(dir.path());invalid["version"]=4;QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,dir.path()),std::runtime_error);
-        auto cc=invalid["clips"].toArray();auto c=cc[0].toObject();c["duration"]=0.5;cc[0]=c;invalid["version"]=3;invalid["clips"]=cc;
+        for(int version : {1,2,3,4,6}){auto unsupported=p.json(dir.path());unsupported["version"]=version;QVERIFY_EXCEPTION_THROWN(Project::fromJson(unsupported,dir.path()),std::runtime_error);}
+        auto invalid=p.json(dir.path());invalid["version"]=6;QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,dir.path()),std::runtime_error);
+        auto cc=invalid["clips"].toArray();auto c=cc[0].toObject();c["duration"]=0.5;cc[0]=c;invalid["version"]=5;invalid["clips"]=cc;
         QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,dir.path()),std::runtime_error);
         p.clips[0].duration={0};QVERIFY_EXCEPTION_THROWN(p.save(path),std::runtime_error);
         QCOMPARE(Project::load(path).json(dir.path()),q.json(dir.path()));
@@ -167,7 +262,7 @@ private slots:
     void audioOnlyPlacement(){History h;h.reset(fixture());auto a=h.project.assets.front();Stream stream=a.streams.back();stream.index=2;stream.sampleRate=441.0e2;a.streams.push_back(stream);h.project.assets[0]=a;
         const auto original=h.project.clips;
         h.apply([&](auto& p){p.insert(a.id,{30},Track::External,2);});QCOMPARE(h.project.clips.size(),size_t(3));const auto& c=h.project.clips.back();QCOMPARE(c.track,Track::External);QCOMPARE(c.start.value,30);QCOMPARE(c.stream,2);QVERIFY(c.link.isNull());
-        QVERIFY_EXCEPTION_THROWN(h.apply([&](auto& p){p.insert(a.id,{31},Track::External,2);}),std::runtime_error);
+        h.apply([&](auto& p){p.insert(a.id,{31},Track::External,2);});QCOMPARE(h.project.tracks.size(),size_t(4));QVERIFY(!h.project.tracks.back().video);QCOMPARE(h.project.clips.back().start.value,31);QVERIFY(h.undo());
         QVERIFY(h.undo());QCOMPARE(h.project.clips,original);
         h.project.tracks[2].locked=true;QVERIFY_EXCEPTION_THROWN(h.apply([&](auto& p){p.insert(a.id,{30},Track::External,2);}),std::runtime_error);h.project.tracks[2].locked=false;
         QVERIFY_EXCEPTION_THROWN(h.apply([&](auto& p){p.insert(a.id,{30},Track::External,-1);}),std::runtime_error);
