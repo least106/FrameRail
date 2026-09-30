@@ -27,10 +27,11 @@ void Editor::connectDirectEditing(){
     connect(timeline_,&Timeline::rangeLinePicked,this,&Editor::activateSavedRange);
     connect(timeline_,&Timeline::rangeLineChanged,this,[this](QUuid id,int start,int end){command([&](auto& p){const auto target=p.savedRange(id).target;p.selectRange({{start},{end}},target);p.updateRange(id,target);});activateSavedRange(id);});
     connect(timeline_,&Timeline::rangeMenu,this,&Editor::showRangeMenu);connect(timeline_,&Timeline::markerMenu,this,&Editor::showMarkerMenu);connect(timeline_,&Timeline::clipMenu,this,&Editor::showClipMenu);
+    connect(timeline_,&Timeline::trackMenu,this,&Editor::showTrackMenu);
     connect(timeline_,&Timeline::trackReordered,this,[this](int t,int before){command([&](auto& p){p.reorderTrack(Track(t),before);});});
     connect(timeline_,&Timeline::trackChanged,this,[this](int t,bool mute,bool solo,bool locked,double gain){command([&](auto& p){auto& state=p.tracks[t];state.muted=mute;state.solo=solo;state.locked=locked;state.gain=gain;});});
     connect(timeline_,&Timeline::trackSelected,this,[this](int t){const bool clip=scope_->currentIndex()==0;timeline_->setSelected({});history_.project.range.reset();activeSavedRange_={};timeline_->setRangeLine({});
-        {QSignalBlocker a(target_),b(scope_);target_->setCurrentIndex(t);scope_->setCurrentIndex(1);}if(clip)effectTracks_={Track(t)};timeline_->setCurrentTrack(t);changeRangeTarget();syncTrack();});
+        {QSignalBlocker a(target_),b(scope_);target_->setCurrentIndex(target_->findData(t));scope_->setCurrentIndex(1);}if(clip)effectTracks_={Track(t)};timeline_->setCurrentTrack(t);changeRangeTarget();syncTrack();});
 }
 void Editor::showExport(std::optional<Range> span){
     try{require(history_.project.length().value>0,"时间线为空。");if(export_.running()){exportDialog_->show();exportDialog_->raise();return;}
@@ -67,6 +68,14 @@ void Editor::showMarkerMenu(QUuid id,QPoint at){
     auto* other=menu->addMenu("与另一标记组成范围");for(const auto& m:history_.project.markers)if(m.id!=id&&history_.project.markerApplies(m,rangeTarget_.track)){const auto second=m.id;auto* a=other->addAction(QString("%1 · 第 %2 帧").arg(m.name.isEmpty()?"标记":m.name).arg(m.position.value));connect(a,&QAction::triggered,this,[this,id,second]{try{pickRange(history_.project.markerSpan({id,second},0,rangeTarget_),true);}catch(const std::exception& e){report(QString::fromUtf8(e.what()));}});}other->setEnabled(!other->actions().isEmpty());
     menu->addSeparator();connect(menu->addAction("重命名标记…"),&QAction::triggered,this,[this,id]{try{const auto m=history_.project.marker(id);bool ok=false;const auto name=QInputDialog::getText(this,"标记名称","名称",QLineEdit::Normal,m.name,&ok);if(ok)command([&](auto& p){const_cast<Marker&>(p.marker(id)).name=name;});}catch(const std::exception& e){report(QString::fromUtf8(e.what()));}});
     connect(menu->addAction("删除标记"),&QAction::triggered,this,[this,id]{command([&](auto& p){p.removeMarker(id);});});menu->popup(at);
+}
+void Editor::showTrackMenu(int track,QPoint at){
+    auto* menu=context(this);menu->setToolTipsVisible(true);
+    auto* remove=menu->addAction("删除空轨道");remove->setObjectName("deleteEmptyTrack");
+    const auto issue=history_.project.emptyTrackIssue(Track(track));remove->setEnabled(issue.isEmpty());remove->setToolTip(issue);
+    if(!issue.isEmpty()){auto* reason=menu->addAction(issue);reason->setEnabled(false);}
+    connect(remove,&QAction::triggered,this,[this,track]{command([&](auto& p){p.removeEmptyTrack(Track(track));});});
+    menu->popup(at);
 }
 void Editor::showClipMenu(QUuid id,int frame,QPoint at){
     auto* menu=context(this);connect(menu->addAction("在此处分割"),&QAction::triggered,this,[this,id,frame]{monitorMode(false);command([&](auto& p){p.split(id,{frame});});});

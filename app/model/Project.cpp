@@ -46,11 +46,28 @@ QJsonArray array(const QJsonObject& object, const char* name)
     require(object.value(QLatin1String(name)).isArray(), QString("工程列表无效：%1").arg(name));
     return object.value(QLatin1String(name)).toArray();
 }
-void checkTarget(const RangeTarget& target, size_t count) {
-    require(target.scope>=RangeScope::Clip&&target.scope<=RangeScope::Sequence&&index(target.track)>=0&&size_t(index(target.track))<count,"范围目标类型无效。");
-    std::set<Track> unique;for(auto track:target.targets())require(index(track)>=0&&size_t(index(track))<count&&unique.insert(track).second,"范围目标轨道无效或重复。");
+void checkTarget(const RangeTarget& target, const Project& project) {
+    require(target.scope>=RangeScope::Clip&&target.scope<=RangeScope::Sequence&&project.hasTrack(target.track),"范围目标类型无效。");
+    std::set<Track> unique;for(auto track:target.targets())require(project.hasTrack(track)&&unique.insert(track).second,"范围目标轨道无效或重复。");
     require(target.scope!=RangeScope::Clip||(!target.clip.isNull()&&unique.size()==1&&*unique.begin()==target.track),"请选择一个有效片段目标。");
 }
+Track reserveTrack(Placement& plan,const TrackState& state){
+    int slot=int(plan.tracks.size());
+    for(int i=3;i<int(plan.tracks.size());++i)if(std::find(plan.order.begin(),plan.order.end(),Track(i))==plan.order.end()){
+        if(slot==int(plan.tracks.size()))slot=i;
+        if(plan.tracks[i].video==state.video){slot=i;break;}
+    }
+    require(slot<128,"轨道数量已达上限。");
+    if(slot==int(plan.tracks.size()))plan.tracks.push_back(state);else plan.tracks[slot]=state;
+    plan.order.push_back(Track(slot));return Track(slot);
+}
+Track reserveAudio(Placement& plan,Track video){
+    int audio=plan.tracks[index(video)].pairedAudio;
+    if(audio<0){audio=index(reserveTrack(plan,{}));plan.tracks[index(video)].pairedAudio=audio;
+        plan.order.pop_back();const auto at=std::find(plan.order.begin(),plan.order.end(),video);plan.order.insert(at+1,Track(audio));}
+    return Track(audio);
+}
+
 }
 SourceTime frameTime(Frame frame, FrameRate rate)
 {
@@ -122,7 +139,7 @@ void Project::removeMarker(const MarkerId& id)
 }
 std::vector<Region> Project::regions(const RangeTarget& target) const
 {
-    if(index(target.track)<0||size_t(index(target.track))>=tracks.size())return {};
+    if(!hasTrack(target.track))return {};
     std::vector<Range> content;
     for(const auto& c:clips)if(c.track==target.track&&(target.scope!=RangeScope::Clip||c.id==target.clip))content.push_back({c.start,c.end()});
     std::sort(content.begin(),content.end(),[](const auto& a,const auto& b){return a.start<b.start;});
@@ -144,7 +161,7 @@ std::vector<Region> Project::regions(const RangeTarget& target) const
 QString Project::rangeIssue(Range span,const RangeTarget& target) const
 {
     try {
-        checkTarget(target,tracks.size());require(span.valid()&&span.end<=length(),"范围起止位置超出当前节目时长。");
+        checkTarget(target,*this);require(span.valid()&&span.end<=length(),"范围起止位置超出当前节目时长。");
         if(target.scope==RangeScope::Clip)require(clip(target.clip).track==target.track,"目标片段不属于指定轨道。");
         return {};
     }catch(const std::exception& e){return QString::fromUtf8(e.what());}
@@ -180,7 +197,7 @@ void Project::activateRange(const SavedRangeId& id){const auto& r=savedRange(id)
 bool Project::sameRender(const Project& other,bool ignoreAudioControls) const
 {
     if(clips.size()!=other.clips.size()||tracks.size()!=other.tracks.size())return false;
-    for(size_t t=0;t<tracks.size();++t)if(tracks[t].video!=other.tracks[t].video)return false;
+    for(size_t t=0;t<tracks.size();++t)if(tracks[t].video!=other.tracks[t].video||hasTrack(Track(t))!=other.hasTrack(Track(t)))return false;
     auto videos=[&](const Project& p){std::vector<Track> result;for(auto t:p.trackOrder)if(p.isVideo(t))result.push_back(t);return result;};
     if(videos(*this)!=videos(other))return false;
     for(size_t i=0;i<clips.size();++i){auto a=clips[i],b=other.clips[i];
@@ -194,9 +211,13 @@ bool Project::sameRender(const Project& other,bool ignoreAudioControls) const
 void Project::validate() const
 {
     require(tracks.size()>=3&&tracks.size()<=128&&tracks[0].video&&!tracks[1].video&&!tracks[2].video,"轨道配置无效。");
-    require(trackOrder.size()==tracks.size(),"轨道顺序不完整。");std::set<Track> trackIds;
+    require(trackOrder.size()>=3&&trackOrder.size()<=tracks.size(),"轨道顺序不完整。");std::set<Track> trackIds;
     for(auto t:trackOrder)require(index(t)>=0&&size_t(index(t))<tracks.size()&&trackIds.insert(t).second,"轨道顺序无效或重复。");
-    for(const auto& t:tracks)require(t.pairedAudio==-1||(t.video&&t.pairedAudio>=0&&size_t(t.pairedAudio)<tracks.size()&&!tracks[t.pairedAudio].video),"配对音轨无效。");
+    require(hasTrack(Track::Video)&&hasTrack(Track::Original)&&hasTrack(Track::External),"不能删除基础轨道。");
+    for(size_t i=0;i<tracks.size();++i){const auto& t=tracks[i];
+        require(t.pairedAudio==-1||(t.video&&hasTrack(Track(t.pairedAudio))&&!tracks[t.pairedAudio].video),"配对音轨无效。");
+        if(!hasTrack(Track(i)))require(!t.muted&&!t.solo&&!t.locked&&t.gain==1&&t.pairedAudio==-1,"已删除轨道不能保留自定义设置或配对。");
+    }
     require(assets.size() <= 1000 && clips.size() <= 10000, "原型工程大小超出支持范围。");
     std::set<QUuid> ids;
     for (const auto& a : assets) {
@@ -253,7 +274,7 @@ void Project::validate() const
     for(const auto& m:markers)require(!m.id.isNull()&&ids.insert(m.id).second&&m.position.value>=0&&m.position.value<=maximumFrames&&m.name.size()<=256,"标记 ID、位置或名称无效。");
     for(const auto& m:markers)if(m.track)isVideo(*m.track);
     ids.clear();require(savedRanges.size()<=1000,"保存范围数量超过上限。");
-    for(const auto& r:savedRanges){require(!r.id.isNull()&&ids.insert(r.id).second&&r.name.size()<=256&&r.span.valid()&&r.span.end.value<=maximumFrames,"保存范围字段无效。");checkTarget(r.target,tracks.size());}
+    for(const auto& r:savedRanges){require(!r.id.isNull()&&ids.insert(r.id).second&&r.name.size()<=256&&r.span.valid()&&r.span.end.value<=maximumFrames,"保存范围字段无效。");checkTarget(r.target,*this);}
 }
 std::vector<ClipId> Project::linked(const ClipId& id) const
 {
@@ -264,8 +285,27 @@ std::vector<ClipId> Project::linked(const ClipId& id) const
     }
     return result;
 }
+bool Project::hasTrack(Track id) const {
+    return index(id)>=0&&size_t(index(id))<tracks.size()&&std::find(trackOrder.begin(),trackOrder.end(),id)!=trackOrder.end();
+}
+QString Project::emptyTrackIssue(Track id) const {
+    if(!hasTrack(id))return "目标轨道不存在。";
+    if(index(id)<3)return "基础轨道不能删除。";
+    if(std::any_of(clips.begin(),clips.end(),[&](const auto& c){return c.track==id;}))return "轨道仍有片段。";
+    if(std::any_of(markers.begin(),markers.end(),[&](const auto& m){return m.track==id;}))return "轨道仍有标记。";
+    for(const auto& r:savedRanges){const auto refs=r.target.targets();if(r.target.track==id||std::find(refs.begin(),refs.end(),id)!=refs.end())return "轨道仍被范围引用。";}
+    for(auto t:trackOrder)if(tracks[index(t)].pairedAudio==index(id))return "轨道仍被视频轨配对引用，请先清理配对视频轨。";
+    const auto& state=tracks[index(id)];
+    if(state.locked)return "轨道已锁定。";
+    if(state.muted||state.solo||state.gain!=1)return "轨道有自定义声音设置，请先恢复默认。";
+    return {};
+}
+void Project::removeEmptyTrack(Track id){
+    const auto issue=emptyTrackIssue(id);require(issue.isEmpty(),issue);
+    std::erase(trackOrder,id);tracks[index(id)].pairedAudio=-1;
+}
 bool Project::isVideo(Track id) const {
-    require(index(id)>=0&&size_t(index(id))<tracks.size(),"目标轨道不存在。");return tracks[index(id)].video;
+    require(hasTrack(id),"目标轨道不存在。");return tracks[index(id)].video;
 }
 QString Project::trackName(Track id) const {
     const bool video=isVideo(id);int n=0;for(int i=0;i<=index(id);++i)if(tracks[i].video==video)++n;
@@ -306,10 +346,13 @@ Placement Project::place(Placement plan) const {
             &&std::none_of(plan.clips.begin(),plan.clips.end(),[&](const auto& moved){return moved.id==old.id;}))conflict=true;
     }
     if(conflict){
+        // A conflict replaces any provisional companion allocation, avoiding empty leftovers.
+        const auto destinationTracks=std::move(plan.tracks);plan.tracks=tracks;plan.order=trackOrder;
         int before=int(plan.order.size());for(const auto& c:plan.clips){const auto it=std::find(plan.order.begin(),plan.order.end(),c.track);before=std::min(before,int(it-plan.order.begin()));}
         std::vector<Track> newTracks;
-        require(plan.tracks.size()+plan.clips.size()<=128,"轨道数量已达上限。");
-        for(auto& c:plan.clips){auto state=plan.tracks[index(c.track)];state.pairedAudio=-1;c.track=Track(plan.tracks.size());plan.tracks.push_back(state);newTracks.push_back(c.track);}
+        require(plan.order.size()+plan.clips.size()<=128,"轨道数量已达上限。");
+        for(auto& c:plan.clips){auto state=destinationTracks[index(c.track)];state.pairedAudio=-1;c.track=reserveTrack(plan,state);newTracks.push_back(c.track);}
+        for(auto t:newTracks)std::erase(plan.order,t);
         if(plan.clips.size()==2){const auto& a=plan.clips[0];const auto& b=plan.clips[1];
             const auto video=plan.tracks[index(a.track)].video?a.track:b.track,audio=plan.tracks[index(a.track)].video?b.track:a.track;
             plan.tracks[index(video)].pairedAudio=index(audio);
@@ -325,22 +368,42 @@ Placement Project::planInsert(const AssetId& id,Frame at,Track target,int audioS
     Placement plan{tracks,{},trackOrder};Clip c;c.asset=id;c.track=target;c.start=at;c.duration=floorFrame(a.duration);c.stream=video?a.videoIndex():audioStream;
     require(c.stream>=0&&a.stream(c.stream).video==video,"素材不含选定类型的流。");
     if(video&&audioStream>=0){
-        require(!a.stream(audioStream).video,"选定流不是音频。");int audio=tracks[index(target)].pairedAudio;
-        if(audio<0){require(plan.tracks.size()<128,"轨道数量已达上限。");audio=int(plan.tracks.size());plan.tracks.emplace_back();plan.tracks[index(target)].pairedAudio=audio;const auto where=std::find(plan.order.begin(),plan.order.end(),target);plan.order.insert(where+1,Track(audio));}
+        require(!a.stream(audioStream).video,"选定流不是音频。");const int audio=index(reserveAudio(plan,target));
         require(!plan.tracks[audio].locked,"轨道已锁定。");c.link=QUuid::createUuid();auto sound=c;sound.id=QUuid::createUuid();sound.track=Track(audio);sound.stream=audioStream;plan.clips.push_back(sound);
     }
     plan.clips.push_back(c);return place(std::move(plan));
 }
-Placement Project::planMove(const ClipId& id,Frame at)const {
-    require(at.value>=0&&at.value<=maximumFrames,"片段位置超出时间线。");Placement plan{tracks,{},trackOrder};const int delta=at.value-clip(id).start.value;
-    for(auto key:linked(id)){auto c=clip(key);c.start.value+=delta;plan.clips.push_back(c);}return place(std::move(plan));
+Placement Project::planMove(const ClipId& id,Frame at,std::optional<Track> target)const {
+    require(at.value>=0&&at.value<=maximumFrames,"片段位置超出时间线。");
+    const auto& selected=clip(id);const auto destination=target.value_or(selected.track);
+    require(isVideo(destination)==isVideo(selected.track),"请放到同类型轨道。");
+    const auto group=linked(id);Placement plan{tracks,{},trackOrder};
+    Track video=destination,audio=destination;
+    if(group.size()>1&&destination!=selected.track){
+        if(isVideo(destination)){
+            audio=reserveAudio(plan,destination);
+        }else{
+            std::vector<Track> candidates;
+            for(auto t:trackOrder)if(tracks[index(t)].video&&tracks[index(t)].pairedAudio==index(destination))candidates.push_back(t);
+            require(candidates.size()==1,"目标音轨没有唯一配对视频轨。");video=candidates.front();
+        }
+    }
+    const int delta=at.value-selected.start.value;
+    for(auto key:group){auto c=clip(key);c.start.value+=delta;
+        if(destination!=selected.track)c.track=group.size()==1?destination:isVideo(c.track)?video:audio;
+        plan.clips.push_back(c);
+    }
+    return place(std::move(plan));
 }
 void Project::insert(const AssetId& id,Frame at,Track target,int audioStream) {
     auto plan=planInsert(id,at,target,audioStream);auto next=*this;next.tracks=std::move(plan.tracks);next.trackOrder=std::move(plan.order);next.clips.insert(next.clips.end(),plan.clips.begin(),plan.clips.end());next.validate();tracks=std::move(next.tracks);trackOrder=std::move(next.trackOrder);clips=std::move(next.clips);
 }
-void Project::move(const ClipId& id,Frame at) {
-    auto plan=planMove(id,at);auto next=*this;next.tracks=std::move(plan.tracks);next.trackOrder=std::move(plan.order);for(auto& c:plan.clips)next.clip(c.id)=std::move(c);
-    if(next.range&&next.range->end>next.length())next.range.reset();next.validate();tracks=std::move(next.tracks);trackOrder=std::move(next.trackOrder);clips=std::move(next.clips);range=next.range;
+void Project::move(const ClipId& id,Frame at,std::optional<Track> target) {
+    auto plan=planMove(id,at,target);auto next=*this;next.tracks=std::move(plan.tracks);next.trackOrder=std::move(plan.order);for(auto& c:plan.clips){
+        for(auto& r:next.savedRanges)if(r.target.scope==RangeScope::Clip&&r.target.clip==c.id){r.target.track=c.track;if(!r.target.tracks.empty())r.target.tracks={c.track};}
+        next.clip(c.id)=std::move(c);
+    }
+    if(next.range&&next.range->end>next.length())next.range.reset();next.validate();tracks=std::move(next.tracks);trackOrder=std::move(next.trackOrder);clips=std::move(next.clips);savedRanges=std::move(next.savedRanges);range=next.range;
 }
 void Project::trim(const ClipId& id, Frame start, Frame end)
 {
@@ -380,7 +443,7 @@ std::vector<ClipId> Project::splitTargets(const RangeTarget& target, Frame at) c
 }
 void Project::splitAt(const RangeTarget& target, Frame at)
 {
-    checkTarget(target,tracks.size());
+    checkTarget(target,*this);
     if(target.scope==RangeScope::Clip)require(clip(target.clip).track==target.track,"目标片段不属于指定轨道。");
     for(auto track:target.targets())require(!tracks[index(track)].locked,"轨道已锁定。");
     const auto ids=splitTargets(target,at);

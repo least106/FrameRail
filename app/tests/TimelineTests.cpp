@@ -20,6 +20,14 @@ private slots:
         p.tracks[4].gain=1;p.tracks[4].muted=false;timeline.refreshTrackControls();QVERIFY(gain);QCOMPARE(gain.data(),timeline.findChild<QToolButton*>("trackGainButton4"));QVERIFY(gain->text().contains("0.0 dB"));QVERIFY(!mute->isChecked());
         mute->click();QCOMPARE(changes.size(),2);QCOMPARE(changes[1][0].toInt(),4);QVERIFY(changes[1][1].toBool());QVERIFY(changes[1][2].toBool());QCOMPARE(changes[1][4].toDouble(),1.);
     }
+    void deletedTrackControlsKeepIds(){
+        Project p;p.tracks.resize(5);p.trackOrder={Track(0),Track(1),Track(2),Track(3),Track(4)};
+        Timeline t;t.resize(900,500);t.setProject(&p);t.setCurrentTrack(3);t.show();QVERIFY(QTest::qWaitForWindowExposed(&t));
+        p.removeEmptyTrack(Track(3));t.setProject(&p);QCOMPARE(t.currentTrack(),-1);QVERIFY(t.rangeStripRect().isEmpty());
+        QVERIFY(!t.findChild<QToolButton*>("trackGainButton3"));auto* gain=t.findChild<QToolButton*>("trackGainButton4");QVERIFY(gain);
+        QCOMPARE(gain->y(),int(t.trackRect(4).top())+2);QCOMPARE(t.trackRect(4).top(),t.trackRect(2).bottom());
+        QSignalSpy changes(&t,&Timeline::trackChanged);t.findChild<QToolButton*>("track4M")->click();QCOMPARE(changes.size(),1);QCOMPARE(changes[0][0].toInt(),4);
+    }
     void placementGhostRetainsRequestedTime(){
         Project p;Asset a;a.path="sample.mkv";a.duration={timebase*12};Stream v;v.index=0;v.video=true;Stream sound;sound.index=1;a.streams={v,sound};p.assets={a};p.insert(a.id,{0},Track::Video,1);p.insert(a.id,{360},Track::Video,1);
         Timeline timeline;timeline.resize(900,380);timeline.setProject(&p);timeline.zoom(.5);timeline.show();QVERIFY(QTest::qWaitForWindowExposed(&timeline));

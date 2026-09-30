@@ -104,6 +104,7 @@ struct Project {
     std::vector<Asset> assets;
     std::vector<Clip> clips;
     std::vector<TrackState> tracks{{false,false,false,1,true,1},{},{}};
+    // Live IDs only; removing a track does not renumber the other slots.
     std::vector<Track> trackOrder{Track::Video,Track::Original,Track::External};
     std::optional<Range> range;
     std::vector<Marker> markers;
@@ -133,15 +134,18 @@ struct Project {
     const Clip& clip(const ClipId& id) const;
     Clip& clip(const ClipId& id);
     void validate() const;
+    bool hasTrack(Track id) const;
     bool isVideo(Track id) const;
+    QString emptyTrackIssue(Track id) const;
+    void removeEmptyTrack(Track id);
     QString trackName(Track id) const;
     std::vector<Track> trackGroup(Track id) const;
     int trackDropRow(Track id, int beforeRow) const;
     void reorderTrack(Track id, int beforeRow);
     Placement planInsert(const AssetId& id, Frame at, Track target, int audioStream) const;
-    Placement planMove(const ClipId& id, Frame at) const;
+    Placement planMove(const ClipId& id, Frame at, std::optional<Track> target = {}) const;
     void insert(const AssetId& id, Frame at, Track target, int audioStream);
-    void move(const ClipId& id, Frame at);
+    void move(const ClipId& id, Frame at, std::optional<Track> target = {});
     void trim(const ClipId& id, Frame newStart, Frame newEnd);
     void split(const ClipId& id, Frame at);
     // Interior clips on explicit targets, including their linked companions.

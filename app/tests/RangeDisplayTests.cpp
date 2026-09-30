@@ -75,6 +75,72 @@ private slots:
         // Escape before release cancels a reorder gesture.
         QTest::mousePress(t->viewport(),Qt::LeftButton,Qt::NoModifier,{8,int(t->trackRect(4).center().y())});QTest::mouseMove(t->viewport(),{8,35});QTest::keyClick(t,Qt::Key_Escape);QTest::mouseRelease(t->viewport(),Qt::LeftButton,Qt::NoModifier,{8,35});QCOMPARE(e.project().trackOrder,moved.trackOrder);
     }
+    void crossTrackMouseDrop_data(){
+        QTest::addColumn<bool>("audio");QTest::addColumn<int>("target");QTest::addColumn<bool>("locked");QTest::addColumn<bool>("cancel");QTest::addColumn<bool>("reorder");
+        QTest::newRow("video-return")<<false<<0<<false<<false<<false;
+        QTest::newRow("linked-audio-return")<<true<<1<<false<<false<<false;
+        QTest::newRow("reordered")<<false<<0<<false<<false<<true;
+        QTest::newRow("wrong-kind")<<false<<1<<false<<false<<false;
+        QTest::newRow("no-video-pair")<<true<<2<<false<<false<<false;
+        QTest::newRow("locked-companion")<<false<<0<<true<<false<<false;
+        QTest::newRow("escape")<<false<<0<<false<<true<<false;
+    }
+    void crossTrackMouseDrop(){
+        QFETCH(bool,audio);QFETCH(int,target);QFETCH(bool,locked);QFETCH(bool,cancel);QFETCH(bool,reorder);
+        auto p=Project::load(".deps/prototype/test-project.json");p.markers.clear();p.savedRanges.clear();p.range.reset();
+        std::erase_if(p.clips,[](const auto& c){return c.track==Track::External||c.start.value!=0;});
+        const auto originalVideo=std::find_if(p.clips.begin(),p.clips.end(),[](const auto& c){return c.track==Track::Video;})->id;
+        p.insert(p.assets.front().id,{30},Track::Video,p.assets.front().audioIndex());const auto video=p.clips.back().id,sound=p.clips[p.clips.size()-2].id;
+        p.move(originalVideo,{180});if(reorder)p.reorderTrack(Track::Video,0);p.tracks[1].locked=locked;
+        QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);
+        Editor e;e.openProject(file);e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));auto* t=e.findChild<Timeline*>();
+        e.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(t,0,0);QCoreApplication::processEvents();t->zoom(std::min(1.,double(t->viewport()->width()-120)/240));
+        const auto id=audio?sound:video;const auto start=t->framePoint(50,int(p.clip(id).track));QVERIFY(t->viewport()->visibleRegion().contains(start));
+        QSignalSpy moved(t,&Timeline::moved),rejected(t,&Timeline::interactionRejected);
+        QTest::mousePress(t->viewport(),Qt::LeftButton,Qt::NoModifier,start);
+        t->verticalScrollBar()->setValue(std::max(0,t->verticalScrollBar()->value()+int(t->trackRect(target).bottom())-t->viewport()->height()+8));
+        const auto end=QPoint(start.x(),int(t->trackRect(target).center().y()));QVERIFY(t->viewport()->visibleRegion().contains(end));
+        QTest::mouseMove(t->viewport(),end);const auto plan=t->placementPreview();const bool valid=!locked&&target==(audio?1:0);
+        QCOMPARE(plan.has_value(),valid);QCOMPARE(e.project().clips,p.clips);QCOMPARE(e.project().tracks,p.tracks);
+        if(valid&&!cancel&&!audio&&!reorder){const auto dir=QDir::current().filePath(".deps/prototype/cross-track");QDir().mkpath(dir);QVERIFY(t->grab().save(dir+"/preview.png"));}
+        if(cancel)QTest::keyClick(t,Qt::Key_Escape);
+        QTest::mouseRelease(t->viewport(),Qt::LeftButton,Qt::NoModifier,end);
+        if(cancel)QCOMPARE(t->viewport()->cursor().shape(),Qt::ArrowCursor);
+        if(!valid||cancel){QCOMPARE(e.project().clips,p.clips);QCOMPARE(e.project().tracks,p.tracks);QCOMPARE(moved.size(),0);if(!cancel)QCOMPARE(rejected.size(),1);return;}
+        QCOMPARE(moved.size(),1);QCOMPARE(moved[0][1].toInt(),30);QCOMPARE(moved[0][2].toInt(),target);
+        for(const auto& c:plan->clips)QCOMPARE(e.project().clip(c.id),c);
+        QCOMPARE(e.project().clip(video).track,Track::Video);QCOMPARE(e.project().clip(sound).track,Track::Original);
+        const auto landed=e.project();QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(e.project().clips,p.clips);
+        QTest::keyClick(t,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(e.project().clips,landed.clips);
+        auto remove=[&](int track){
+            t->verticalScrollBar()->setValue(0);const QPoint at(8,int(t->trackRect(track).top()+5));QVERIFY(t->viewport()->visibleRegion().contains(at));
+            QTest::mouseClick(t->viewport(),Qt::RightButton,Qt::NoModifier,at);auto* menu=e.findChild<QMenu*>("timelineContext");QVERIFY(menu);
+            auto* action=menu->findChild<QAction*>("deleteEmptyTrack");QVERIFY(action&&action->isEnabled());action->trigger();menu->close();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+            QVERIFY(!e.project().hasTrack(Track(track)));
+        };
+        remove(4);remove(3);QCOMPARE(e.project().trackOrder.size(),size_t(3));QCOMPARE(e.project().clips,landed.clips);
+        if(!audio&&!reorder)QVERIFY(t->grab().save(QDir::current().filePath(".deps/prototype/cross-track/cleaned.png")));
+        const auto cleaned=dir.filePath("cleaned.json");e.project().save(cleaned);e.openProject(cleaned);QCOMPARE(e.project().trackOrder.size(),size_t(3));QCOMPARE(e.project().clips,landed.clips);
+    }
+    void deletedMiddleTrackUsesStoredTargetId(){
+        auto p=Project::load(".deps/prototype/test-project.json");p.clips.clear();p.markers.clear();p.savedRanges.clear();p.range.reset();p.tracks.resize(5);p.trackOrder={Track(0),Track(1),Track(2),Track(3),Track(4)};
+        p.insert(p.assets.front().id,{0},Track(4),p.assets.front().audioIndex());p.addMarker({20},Track(4));p.selectRange({{0},{30}},{RangeScope::Track,Track(4),{},{}});p.saveRange({RangeScope::Track,Track(4),{},{}});p.range.reset();
+        QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);Editor e;e.openProject(file);e.show();QVERIFY(QTest::qWaitForWindowExposed(&e));auto* t=e.findChild<Timeline*>();
+        auto* target=e.findChild<QComboBox*>("targetTrack");target->setCurrentIndex(target->findData(4));e.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(t,0,0);QCoreApplication::processEvents();
+        QTest::mouseClick(t->viewport(),Qt::RightButton,Qt::NoModifier,{8,int(t->trackRect(3).top()+5)});auto* menu=e.findChild<QMenu*>("timelineContext");QVERIFY(menu);auto* action=menu->findChild<QAction*>("deleteEmptyTrack");QVERIFY(action&&action->isEnabled());action->trigger();menu->close();
+        QCOMPARE(target->count(),4);QCOMPARE(target->currentIndex(),3);QCOMPARE(target->currentData().toInt(),4);QCOMPARE(e.project().markers,p.markers);QCOMPARE(e.project().savedRanges,p.savedRanges);
+        auto* gain=e.findChild<QDoubleSpinBox*>("trackGain");gain->setValue(-6);emit gain->editingFinished();QVERIFY(e.project().tracks[4].gain<.51);QCOMPARE(e.project().tracks[2].gain,1.);
+        QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QVERIFY(e.project().hasTrack(Track(3)));QCOMPARE(target->currentData().toInt(),4);
+    }
+    void deleteSelectedEmptyTrackClearsRange(){
+        auto p=Project::load(".deps/prototype/test-project.json");p.markers.clear();p.savedRanges.clear();p.range.reset();p.tracks.emplace_back();p.trackOrder.push_back(Track(3));
+        QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);Editor e;e.openProject(file);e.show();QVERIFY(QTest::qWaitForWindowExposed(&e));auto* t=e.findChild<Timeline*>();
+        e.findChild<QComboBox*>("rangeScope")->setCurrentIndex(1);auto* target=e.findChild<QComboBox*>("targetTrack");target->setCurrentIndex(target->findData(3));emit t->rangePicked(0,30);QVERIFY(e.project().range);
+        e.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(t,0,0);QCoreApplication::processEvents();
+        QTest::mouseClick(t->viewport(),Qt::RightButton,Qt::NoModifier,{8,int(t->trackRect(3).top()+5)});auto* menu=e.findChild<QMenu*>("timelineContext");QVERIFY(menu);auto* remove=menu->findChild<QAction*>("deleteEmptyTrack");QVERIFY(remove&&remove->isEnabled());remove->trigger();menu->close();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        QVERIFY(!e.project().range);QCOMPARE(target->currentData().toInt(),0);QCOMPARE(t->currentTrack(),-1);
+        QTest::mouseClick(t->viewport(),Qt::RightButton,Qt::NoModifier,{8,int(t->trackRect(0).top()+5)});menu=e.findChild<QMenu*>("timelineContext");QVERIFY(menu);remove=menu->findChild<QAction*>("deleteEmptyTrack");QVERIFY(remove&&!remove->isEnabled());QVERIFY(!remove->toolTip().isEmpty());menu->close();
+    }
     void relinkAfterHeaderReorder_data(){
         QTest::addColumn<bool>("selectAudio");QTest::newRow("from-video")<<false;QTest::newRow("from-audio")<<true;
     }

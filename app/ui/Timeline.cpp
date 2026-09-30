@@ -13,6 +13,7 @@
 #include <QMenu>
 #include <QWidgetAction>
 #include <cmath>
+#include <stdexcept>
 namespace cut {
 namespace {constexpr int header=100,ruler=32,lane=68,rowHeight=14;}
 Timeline::Timeline(QWidget* parent):QAbstractScrollArea(parent)
@@ -26,6 +27,10 @@ Timeline::Timeline(QWidget* parent):QAbstractScrollArea(parent)
     edgeTimer_.setInterval(30);
     connect(&edgeTimer_,&QTimer::timeout,this,[this]{
         if(drag_==Drag::TrackOrder){const int step=mouseY_<ruler+20?-12:mouseY_>viewport()->height()-20?12:0;if(step){verticalScrollBar()->setValue(verticalScrollBar()->value()+step);reorderRow_=reorderRowAt(mouseY_);viewport()->update();}return;}
+        if(drag_==Drag::Move&&moveGesture_){
+            const int step=mouseY_<ruler+20?-12:mouseY_>viewport()->height()-20?12:0;
+            if(step){verticalScrollBar()->setValue(verticalScrollBar()->value()+step);updatePlacement();viewport()->update();}return;
+        }
         if(drag_!=Drag::Seek)return;
         const int delta=mouseX_<header+24?-24:mouseX_>viewport()->width()-24?24:0;
         if(delta){scrollBy(delta);dragSeek();}
@@ -37,7 +42,7 @@ void Timeline::setProject(const Project* p){blankClickTimer_.stop();project_=p;c
     regions_=std::move(regions);sortedMarkers_=p?p->markers:std::vector<Marker>{};
     std::stable_sort(sortedMarkers_.begin(),sortedMarkers_.end(),[](const auto& a,const auto& b){return a.position<b.position;});
     if(p&&std::none_of(p->clips.begin(),p->clips.end(),[&](const auto& c){return c.id==selected_;}))selected_={};
-    if(currentTrack_>=(p?int(p->tracks.size()):0))currentTrack_=-1;rebuildRangeLayout();scrollRange();refreshTrackControls();viewport()->update();if(before!=markers_)emit markersSelected();}
+    if(!p||!p->hasTrack(Track(currentTrack_)))currentTrack_=-1;rebuildRangeLayout();scrollRange();refreshTrackControls();viewport()->update();if(before!=markers_)emit markersSelected();}
 void Timeline::setTool(Tool tool){blankClickTimer_.stop();creatingRange_=false;placement_.reset();tool_=tool;edgeTimer_.stop();dragging_.reset();drag_=Drag::None;razorPosition_=-1;razorClips_.clear();viewport()->setCursor(tool==Tool::Select?Qt::ArrowCursor:Qt::CrossCursor);viewport()->update();}
 void Timeline::setRangeTarget(RangeTarget target){razorClips_.clear();rangeTarget_=target;regions_=project_?project_->regions(target):std::vector<Region>{};if(drag_==Drag::Range)drag_=Drag::None;rangeAnchor_=rangeEnd_=-1;rebuildRangeLayout();scrollRange();layoutTrackControls();viewport()->update();}
 int Timeline::regionAt(int frame)const{const auto it=std::upper_bound(regions_.begin(),regions_.end(),frame,[](int f,const auto& r){return f<r.span.end.value;});return it!=regions_.end()&&frame>=it->span.start.value?int(it-regions_.begin()):-1;}
@@ -56,7 +61,7 @@ void Timeline::scrollBy(int pixels){autoScroll_=true;horizontalScrollBar()->setV
 void Timeline::resumeFollow(){follow_=true;scrollBy(int(xAt(targetPosition_)-(header+48)));emit followChanged(true);}
 void Timeline::setSelected(ClipId id){selected_=id;if(project_&&!id.isNull())setCurrentTrack(int(project_->clip(id).track));viewport()->update();}
 void Timeline::zoom(double factor){scale_=std::clamp(scale_*factor,.05,24.0);scrollRange();viewport()->update();}
-void Timeline::scrollRange(){int length=project_?project_->length().value:0;if(project_)for(const auto& m:project_->markers)length=std::max(length,m.position.value);autoScroll_=true;horizontalScrollBar()->setRange(0,std::max(0,int(std::max(240,length+60)*scale_)-viewport()->width()+header));horizontalScrollBar()->setPageStep(viewport()->width()-header);autoScroll_=false;verticalScrollBar()->setRange(0,std::max(0,ruler+(project_?int(project_->tracks.size()):3)*lane+int(rangeStripRect().height())-viewport()->height()));verticalScrollBar()->setPageStep(viewport()->height()-ruler);}
+void Timeline::scrollRange(){int length=project_?project_->length().value:0;if(project_)for(const auto& m:project_->markers)length=std::max(length,m.position.value);autoScroll_=true;horizontalScrollBar()->setRange(0,std::max(0,int(std::max(240,length+60)*scale_)-viewport()->width()+header));horizontalScrollBar()->setPageStep(viewport()->width()-header);autoScroll_=false;verticalScrollBar()->setRange(0,std::max(0,ruler+(project_?int(project_->trackOrder.size()):3)*lane+int(rangeStripRect().height())-viewport()->height()));verticalScrollBar()->setPageStep(viewport()->height()-ruler);}
 
 void Timeline::resizeEvent(QResizeEvent* event){QAbstractScrollArea::resizeEvent(event);scrollRange();layoutTrackControls();}
 int Timeline::frameAt(double x)const{return std::max(0,int(std::round((x-header+horizontalScrollBar()->value())/scale_)));}
@@ -75,7 +80,7 @@ int Timeline::snap(int frame,int track)const
 void Timeline::paintEvent(QPaintEvent*)
 {
     QPainter p(viewport());p.fillRect(viewport()->rect(),QColor("#161b24"));p.setFont(QFont("Microsoft YaHei UI",9));
-    for(int t=0;t<(project_?int(project_->tracks.size()):3);++t){p.fillRect(header,trackRect(t).top(),viewport()->width()-header,lane,QColor((t%2)?"#202631":"#1b212b"));p.setPen(QColor("#303b49"));p.drawLine(QPointF(header,trackRect(t).bottom()),QPointF(viewport()->width(),trackRect(t).bottom()));}
+    for(int t=0;t<(project_?int(project_->tracks.size()):3);++t){if(project_&&!project_->hasTrack(Track(t)))continue;p.fillRect(header,trackRect(t).top(),viewport()->width()-header,lane,QColor((t%2)?"#202631":"#1b212b"));p.setPen(QColor("#303b49"));p.drawLine(QPointF(header,trackRect(t).bottom()),QPointF(viewport()->width(),trackRect(t).bottom()));}
     p.save();p.setClipRect(header,0,viewport()->width()-header,viewport()->height());
     const int spacing=std::max(1,int(std::ceil(80/(scale_*30))))*30;
     for(int f=frameAt(header)/spacing*spacing;xAt(f)<viewport()->width();f+=spacing){p.setPen(QColor("#8493a7"));p.drawText(QPointF(xAt(f)+3,20),QString("%1:%2").arg(f/1800,2,10,QChar('0')).arg(f/30%60,2,10,QChar('0')));p.setPen(QColor("#303b49"));p.drawLine(QPointF(xAt(f),26),QPointF(xAt(f),viewport()->height()));}
@@ -93,9 +98,12 @@ void Timeline::paintEvent(QPaintEvent*)
         p.setPen(QColor("#c0d2de"));p.drawText(rect.adjusted(8,0,-6,-5),Qt::AlignBottom|Qt::AlignLeft,QString("%1f  %2%3").arg(c.duration.value).arg(c.link.isNull()?"":"↔ ").arg(c.effects.empty()?"":"◆ FX"));p.restore();
     }
     if(placement_){p.setBrush(QColor(255,255,255,35));p.setPen(QPen(QColor("#f1cf74"),2,Qt::DashLine));
-        int newRow=0;for(const auto& c:placement_->clips){auto area=clipRect(c);if(int(c.track)>=int(project_->tracks.size())){const bool video=placement_->tracks[int(c.track)].video;int number=0;for(int t=0;t<=int(c.track);++t)if(placement_->tracks[t].video==video)++number;
+        int newRow=0;for(auto track:placement_->order)for(const auto& c:placement_->clips)if(c.track==track){auto area=clipRect(c);if(!project_->hasTrack(c.track)){const bool video=placement_->tracks[int(c.track)].video;int number=0;for(int t=0;t<=int(c.track);++t)if(placement_->tracks[t].video==video)++number;
             area.setHeight(30);area.moveTop(std::max(double(ruler+20),double(viewport()->height()-88+newRow*42)));++newRow;p.drawText(area.topLeft()+QPointF(4,-4),QString("新增 %1%2 · 第 %3 帧").arg(video?"V":"A").arg(number).arg(c.start.value));}p.drawRect(area);}
-    }else if(dragging_){auto ghost=*dragging_;if(drag_==Drag::Move)ghost.start.value+=delta_;if(drag_==Drag::Left){ghost.start.value+=delta_;ghost.duration.value-=delta_;}if(drag_==Drag::Right)ghost.duration.value+=delta_;p.setBrush(QColor(255,255,255,35));p.setPen(QPen(QColor("#f1cf74"),2,Qt::DashLine));p.drawRect(clipRect(ghost));}
+    }else if(dragging_&&drag_!=Drag::Move){auto ghost=*dragging_;if(drag_==Drag::Left){ghost.start.value+=delta_;ghost.duration.value-=delta_;}if(drag_==Drag::Right)ghost.duration.value+=delta_;p.setBrush(QColor(255,255,255,35));p.setPen(QPen(QColor("#f1cf74"),2,Qt::DashLine));p.drawRect(clipRect(ghost));}
+    if(drag_==Drag::Move&&!placementIssue_.isEmpty()){
+        p.setPen(QColor("#ffad8c"));p.drawText(QRectF(header+8,ruler+4,viewport()->width()-header-16,40),Qt::AlignLeft|Qt::AlignTop,placementIssue_);
+    }
     p.setClipRect(header,0,viewport()->width()-header,viewport()->height());
     drawMarkers(p);
     drawRanges(p);
@@ -108,7 +116,7 @@ void Timeline::paintEvent(QPaintEvent*)
     if(drag_==Drag::TrackOrder&&reorderRow_>=0){const double y=reorderRow_==int(project_->trackOrder.size())?trackRect(int(project_->trackOrder.back())).bottom():trackRect(int(project_->trackOrder[reorderRow_])).top();p.setPen(QPen(QColor("#70d5f2"),3));p.drawLine(QPointF(header,y),QPointF(viewport()->width(),y));}
     p.restore();
     if(currentTrack_>=0){auto area=rangeStripRect();p.fillRect(QRectF(0,area.top(),header,area.height()),QColor("#252e3b"));p.setPen(QColor("#acd3e2"));p.drawText(QRectF(8,area.top(),header-12,area.height()),Qt::AlignVCenter,creatingRange_?"拖选新范围":"区间 / 范围");}
-    if(project_)for(int t=0;t<int(project_->tracks.size());++t){auto area=trackRect(t);p.fillRect(QRectF(0,area.top(),header,lane),QColor(t==currentTrack_?"#34445b":"#252e3b"));p.setPen(QColor("#7f91a5"));for(int d=0;d<3;++d){p.drawPoint(QPointF(6,area.top()+24+d*5));p.drawPoint(QPointF(10,area.top()+24+d*5));}if(project_->tracks[t].video){p.setPen(QColor("#d6e0ed"));p.drawText(QRectF(19,area.top()+2,header-21,22),Qt::AlignVCenter,project_->trackName(Track(t))+" 视频");}}
+    if(project_)for(int t=0;t<int(project_->tracks.size());++t){if(!project_->hasTrack(Track(t)))continue;auto area=trackRect(t);p.fillRect(QRectF(0,area.top(),header,lane),QColor(t==currentTrack_?"#34445b":"#252e3b"));p.setPen(QColor("#7f91a5"));for(int d=0;d<3;++d){p.drawPoint(QPointF(6,area.top()+24+d*5));p.drawPoint(QPointF(10,area.top()+24+d*5));}if(project_->tracks[t].video){p.setPen(QColor("#d6e0ed"));p.drawText(QRectF(19,area.top()+2,header-21,22),Qt::AlignVCenter,project_->trackName(Track(t))+" 视频");}}
 
 }
 void Timeline::mousePressEvent(QMouseEvent* e)
@@ -150,7 +158,7 @@ void Timeline::mousePressEvent(QMouseEvent* e)
     }
     if(e->position().y()<ruler||std::abs(xAt(targetPosition_)-mouseX_)<=7){if(e->position().y()<ruler){markers_.clear();rangeLine_={};emit selectionCleared();emit markersSelected();}drag_=Drag::Seek;dragSeek();edgeTimer_.start();return;}
     for(const auto& c:project_->clips)if(clipRect(c).contains(e->position())){
-        clearSelection();selected_=c.id;setCurrentTrack(int(c.track));emit selectedClip(c.id,int(c.track));dragging_=c;
+        clearSelection();selected_=c.id;setCurrentTrack(int(c.track));emit selectedClip(c.id,int(c.track));dragging_=c;clipDragStart_=e->position();mouseY_=e->position().y();moveTrack_=int(c.track);moveGesture_=false;placementIssue_.clear();
         const auto rect=clipRect(c);drag_=e->position().x()-rect.left()<8?Drag::Left:rect.right()-e->position().x()<8?Drag::Right:Drag::Move;viewport()->update();return;
     }
     const int t=trackAt(e->position());if(t>=0){emit trackSelected(t);const int region=regionAt(anchor_);rangeAnchor_=region;pickRegions(region);}else clearSelection();
@@ -170,13 +178,17 @@ void Timeline::mouseMoveEvent(QMouseEvent* e)
     if(drag_==Drag::Seek){dragSeek();return;}
     if(drag_==Drag::Marker){delta_=frameAt(mouseX_)-anchor_;viewport()->update();return;}
     if(!dragging_){updateCursorAt(e->position());return;}
+    if(drag_==Drag::Move){
+        moveGesture_|=std::abs(e->position().y()-clipDragStart_.y())>=QApplication::startDragDistance()||frameAt(mouseX_)!=anchor_;
+        if(moveGesture_){updatePlacement();edgeTimer_.start();}viewport()->update();return;
+    }
     const int raw=frameAt(e->position().x())-anchor_;
     const int edge=drag_==Drag::Right?dragging_->end().value:dragging_->start.value;
-    delta_=snap(edge+raw,int(dragging_->track))-edge;if(drag_==Drag::Move)updatePlacement();viewport()->update();
+    delta_=snap(edge+raw,int(dragging_->track))-edge;viewport()->update();
 }
 void Timeline::mouseReleaseEvent(QMouseEvent* e)
 {
-    edgeTimer_.stop();mouseX_=e->position().x();
+    edgeTimer_.stop();mouseX_=e->position().x();mouseY_=e->position().y();
     if(e->button()!=Qt::LeftButton)return;
     if(drag_==Drag::ExactRange){
         const int end=snapMarker(frameAt(mouseX_),rangeTarget_.track);
@@ -190,13 +202,17 @@ void Timeline::mouseReleaseEvent(QMouseEvent* e)
         if(reorderRow_>=0)emit trackReordered(draggingTrack_,reorderRowAt(e->position().y()));
         else emit trackSelected(draggingTrack_);
     }
-    if(drag_==Drag::Move&&dragging_&&delta_==0){rangeAnchor_=regionAt(frameAt(mouseX_));pickRegions(rangeAnchor_);}
+    if(drag_==Drag::Move&&dragging_){
+        moveGesture_|=std::abs(e->position().y()-clipDragStart_.y())>=QApplication::startDragDistance()||frameAt(mouseX_)!=anchor_;
+        if(moveGesture_){updatePlacement();if(placement_)emit moved(dragging_->id,dragging_->start.value+delta_,moveTrack_);else emit interactionRejected(placementIssue_);}
+        else{rangeAnchor_=regionAt(frameAt(mouseX_));pickRegions(rangeAnchor_);}
+    }
     if((drag_==Drag::RangeLeft||drag_==Drag::RangeRight)&&project_->savedRange(draggingRange_).span!=rangeGhost_)emit rangeLineChanged(draggingRange_,rangeGhost_.start.value,rangeGhost_.end.value);
     if(drag_==Drag::Seek)dragSeek();
     if(drag_==Drag::Marker&&delta_!=0)emit markerMoved(draggingMarker_,anchor_+delta_);
     if(drag_==Drag::Range)pickRegions(regionAt(frameAt(mouseX_)));
-    if(dragging_&&delta_!=0){auto c=*dragging_;if(drag_==Drag::Move)emit moved(c.id,c.start.value+delta_);else emit trimmed(c.id,c.start.value+(drag_==Drag::Left?delta_:0),c.end().value+(drag_==Drag::Right?delta_:0));}
-    placement_.reset();dragging_.reset();drag_=Drag::None;reorderRow_=-1;viewport()->update();
+    if(dragging_&&delta_!=0&&(drag_==Drag::Left||drag_==Drag::Right)){auto c=*dragging_;emit trimmed(c.id,c.start.value+(drag_==Drag::Left?delta_:0),c.end().value+(drag_==Drag::Right?delta_:0));}
+    placement_.reset();placementIssue_.clear();dragging_.reset();drag_=Drag::None;reorderRow_=-1;viewport()->setCursor(tool_==Tool::Select?Qt::ArrowCursor:Qt::CrossCursor);viewport()->update();
 }
 void Timeline::updateCursorAt(const QPointF& point){
     razorPosition_=-1;razorClips_.clear();
@@ -239,38 +255,53 @@ void Timeline::dragMoveEvent(QDragMoveEvent* e){
 }
 void Timeline::dragLeaveEvent(QDragLeaveEvent* e){placement_.reset();viewport()->update();e->accept();}
 void Timeline::dropEvent(QDropEvent* e){placement_.reset();if(e->mimeData()->hasFormat("application/x-localcut-asset")){const int t=trackAt(e->position());if(t>=0){emit assetDropped(QUuid(QString::fromUtf8(e->mimeData()->data("application/x-localcut-asset"))),snap(frameAt(e->position().x()),t),t);e->acceptProposedAction();}}viewport()->update();}
-void Timeline::updatePlacement(){placement_.reset();if(project_&&dragging_)try{placement_=project_->planMove(dragging_->id,{dragging_->start.value+delta_});}catch(const std::exception&){} }
+void Timeline::updatePlacement(){
+    placement_.reset();placementIssue_.clear();if(!project_||!dragging_)return;
+    try{
+        if(mouseX_<header||mouseX_>=viewport()->width()||mouseY_<ruler||mouseY_>=viewport()->height())throw std::runtime_error("请放到时间线轨道内。");
+        moveTrack_=std::abs(mouseY_-clipDragStart_.y())<QApplication::startDragDistance()?int(dragging_->track):trackAt({mouseX_,mouseY_});
+        if(moveTrack_<0)throw std::runtime_error("请放到轨道内，而不是范围区。");
+        const int raw=frameAt(mouseX_)-anchor_;
+        delta_=raw==0?0:snap(dragging_->start.value+raw,moveTrack_)-dragging_->start.value;
+        placement_=project_->planMove(dragging_->id,{dragging_->start.value+delta_},Track(moveTrack_));
+        viewport()->setCursor(Qt::ClosedHandCursor);
+    }catch(const std::exception& e){placementIssue_=QString::fromUtf8(e.what());viewport()->setCursor(Qt::ForbiddenCursor);}
+}
 
 void Timeline::clearTimeSelection(){markers_.clear();rangeLine_={};emit selectionCleared();emit markersSelected();viewport()->update();}
 void Timeline::clearSelection(){
     blankClickTimer_.stop();edgeTimer_.stop();
-    creatingRange_=false;placement_.reset();drag_=Drag::None;dragging_.reset();setCurrentTrack(-1);selected_={};
+    creatingRange_=false;placement_.reset();placementIssue_.clear();moveGesture_=false;drag_=Drag::None;dragging_.reset();setCurrentTrack(-1);selected_={};
+    viewport()->setCursor(tool_==Tool::Select?Qt::ArrowCursor:Qt::CrossCursor);
     // Clip-derived intervals must disappear with selection; explicit track targets remain.
     if(rangeTarget_.scope==RangeScope::Clip){auto target=rangeTarget_;target.clip={};setRangeTarget(target);}
     clearTimeSelection();
 }
-void Timeline::layoutTrackControls(){for(int t=0;t<int(trackControls_.size());++t){const auto area=trackRect(t);trackControls_[t]->setGeometry(17,int(area.top())+32,78,28);trackControls_[t]->setVisible(area.top()>=ruler&&area.top()<viewport()->height());if(gainControls_[t]){gainControls_[t]->setGeometry(17,int(area.top())+2,80,26);gainControls_[t]->setVisible(area.top()>=ruler&&area.top()<viewport()->height());}}}
+void Timeline::layoutTrackControls(){for(int t=0;t<int(trackControls_.size());++t){if(!trackControls_[t])continue;const auto area=trackRect(t);trackControls_[t]->setGeometry(17,int(area.top())+32,78,28);trackControls_[t]->setVisible(area.top()>=ruler&&area.top()<viewport()->height());if(gainControls_[t]){gainControls_[t]->setGeometry(17,int(area.top())+2,80,26);gainControls_[t]->setVisible(area.top()>=ruler&&area.top()<viewport()->height());}}}
 void Timeline::refreshTrackControls(){
     if(!project_)return;
     std::vector<bool> videoTypes;for(const auto& track:project_->tracks)videoTypes.push_back(track.video);
-    if(trackVideoTypes_!=videoTypes){
-        trackVideoTypes_=std::move(videoTypes);
+    auto live=project_->trackOrder;std::sort(live.begin(),live.end());
+    if(trackVideoTypes_!=videoTypes||liveTrackIds_!=live){
+        liveTrackIds_=std::move(live);trackVideoTypes_=std::move(videoTypes);
         for(auto* c:trackControls_)delete c;for(auto* g:gainControls_)delete g;trackControls_.clear();gainControls_.clear();
         for(int t=0;t<int(project_->tracks.size());++t){
+            if(!project_->hasTrack(Track(t))){trackControls_.push_back(nullptr);gainControls_.push_back(nullptr);continue;}
             auto* controls=new QWidget(viewport());trackControls_.push_back(controls);auto* row=new QHBoxLayout(controls);row->setContentsMargins(0,0,0,0);row->setSpacing(2);
             for(const auto& name:QStringList{"M","S","锁"}){auto* b=new QToolButton(controls);b->setText(name);b->setCheckable(true);b->setFixedSize(24,24);b->setObjectName(QString("track%1%2").arg(t).arg(name));row->addWidget(b);b->setToolTip(name=="锁"?"锁定编辑":name=="M"?"静音":"独奏");b->setVisible(!project_->tracks[t].video||name=="锁");
                 connect(b,&QToolButton::clicked,this,[this,t]{const auto buttons=trackControls_[t]->findChildren<QToolButton*>(QString(),Qt::FindDirectChildrenOnly);emit trackChanged(t,buttons[0]->isChecked(),buttons[1]->isChecked(),buttons[2]->isChecked(),project_->tracks[t].gain);});}
             QToolButton* gain=nullptr;
             if(!project_->tracks[t].video){gain=new QToolButton(viewport());gain->setObjectName(QString("trackGainButton%1").arg(t));gain->setToolTip("轨道音量（0 dB 不增不减）");
-                connect(gain,&QToolButton::clicked,this,[this,t,gain]{auto* menu=new QMenu(this);connect(menu,&QMenu::aboutToHide,menu,&QObject::deleteLater);auto* action=new QWidgetAction(menu);auto* value=new NumberBox;value->setObjectName("trackGainPopup");value->setRange(-60,18.061);value->setDecimals(3);value->setSuffix(" dB");value->setSingleStep(1);value->setValue(decibels(project_->tracks[t].gain));value->setMinimumWidth(160);action->setDefaultWidget(value);menu->addAction(action);connect(value,&QDoubleSpinBox::editingFinished,this,[this,t,value]{if(t>=int(project_->tracks.size()))return;const auto state=project_->tracks[t];if(gainChanged(value,state.gain))emit trackChanged(t,state.muted,state.solo,state.locked,amplitude(value->value()));});menu->popup(gain->mapToGlobal(QPoint(0,gain->height())));});}
+                connect(gain,&QToolButton::clicked,this,[this,t,gain]{auto* menu=new QMenu(this);connect(menu,&QMenu::aboutToHide,menu,&QObject::deleteLater);auto* action=new QWidgetAction(menu);auto* value=new NumberBox;value->setObjectName("trackGainPopup");value->setRange(-60,18.061);value->setDecimals(3);value->setSuffix(" dB");value->setSingleStep(1);value->setValue(decibels(project_->tracks[t].gain));value->setMinimumWidth(160);action->setDefaultWidget(value);menu->addAction(action);connect(value,&QDoubleSpinBox::editingFinished,this,[this,t,value]{if(!project_->hasTrack(Track(t)))return;const auto state=project_->tracks[t];if(gainChanged(value,state.gain))emit trackChanged(t,state.muted,state.solo,state.locked,amplitude(value->value()));});menu->popup(gain->mapToGlobal(QPoint(0,gain->height())));});}
             gainControls_.push_back(gain);
         }
     }
-    for(int t=0;t<int(trackControls_.size());++t){const auto buttons=trackControls_[t]->findChildren<QToolButton*>(QString(),Qt::FindDirectChildrenOnly);const auto& state=project_->tracks[t];buttons[0]->setChecked(state.muted);buttons[1]->setChecked(state.solo);buttons[2]->setChecked(state.locked);if(gainControls_[t])gainControls_[t]->setText(project_->trackName(Track(t))+QString(" · %1 dB").arg(decibels(state.gain),0,'f',1));}layoutTrackControls();
+    for(int t=0;t<int(trackControls_.size());++t){if(!trackControls_[t])continue;const auto buttons=trackControls_[t]->findChildren<QToolButton*>(QString(),Qt::FindDirectChildrenOnly);const auto& state=project_->tracks[t];buttons[0]->setChecked(state.muted);buttons[1]->setChecked(state.solo);buttons[2]->setChecked(state.locked);if(gainControls_[t])gainControls_[t]->setText(project_->trackName(Track(t))+QString(" · %1 dB").arg(decibels(state.gain),0,'f',1));}layoutTrackControls();
 }
 void Timeline::contextMenuEvent(QContextMenuEvent* e){if(e->reason()==QContextMenuEvent::Keyboard)contextAt(viewport()->mapFromGlobal(QCursor::pos()),QCursor::pos());e->accept();}
 void Timeline::contextAt(const QPointF& point,const QPoint& global){
     if(!project_)return;
+    if(point.x()<header){const int t=trackAt(point);if(t>=0)emit trackMenu(t,global);return;}
     if(const auto* m=markerAt(point)){const int t=trackAt(point);if(m->track&&t>=0&&t!=int(rangeTarget_.track))emit trackSelected(t);if(std::find(markers_.begin(),markers_.end(),m->id)==markers_.end())markers_={m->id};emit markersSelected();emit markerMenu(m->id,global);viewport()->update();return;}
     const int row=rangeLineAt(point);if(row>=0){markers_.clear();emit markersSelected();const auto r=project_->savedRanges[row];rangeLine_=r.id;emit rangeLinePicked(r.id);emit rangeMenu(r.id,r.span.start.value,r.span.end.value,global);return;}
     if(rangeStripRect().contains(point)){const int hit=lineAt(point);if(hit>=0){const auto line=lines_[hit];emit rangePicked(line.span.start.value,line.span.end.value);emit rangeMenu({},line.span.start.value,line.span.end.value,global);}else emit rangeMenu({},0,0,global);return;}

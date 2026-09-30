@@ -65,6 +65,7 @@ private:
     void showRangeMenu(QUuid id,int start,int end,QPoint at);
     void showMarkerMenu(QUuid id,QPoint at);
     void showClipMenu(QUuid id,int frame,QPoint at);
+    void showTrackMenu(int track,QPoint at);
     void splitAtMarker(QUuid id);
     void insertAsset(bool audioOnly);
     void refresh(bool rebuild=true);
@@ -113,6 +114,7 @@ private:
     RangeTarget rangeTarget_;
     std::vector<Track> effectTracks_{Track::Video};
     std::vector<QAction*> effectTrackActions_;
+    std::vector<Track> liveTrackIds_;
     std::vector<bool> trackVideoTypes_; // Ordered types determine labels and available controls.
     SavedRangeId activeSavedRange_;
     QComboBox* effectChoice_=nullptr;

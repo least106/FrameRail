@@ -162,7 +162,7 @@ private slots:
         // Overlap preserves time and creates linked tracks in one history step.
         emit timeline->assetDropped(p.assets.front().id,90,0);QCOMPARE(editor.project().clips.size(),original.size()+2);QCOMPARE(editor.project().tracks.size(),size_t(5));for(const auto& c:original)QCOMPARE(editor.project().clip(c.id),c);
         QTest::keyClick(timeline,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().clips,original);QCOMPARE(editor.project().tracks.size(),size_t(3));
-        const auto second=std::find_if(original.begin(),original.end(),[](const auto& c){return c.track==Track::Video&&c.start.value==120;});QVERIFY(second!=original.end());emit timeline->moved(second->id,90);QCOMPARE(editor.project().clip(second->id).start.value,90);QCOMPARE(editor.project().tracks.size(),size_t(5));
+        const auto second=std::find_if(original.begin(),original.end(),[](const auto& c){return c.track==Track::Video&&c.start.value==120;});QVERIFY(second!=original.end());emit timeline->moved(second->id,90,int(second->track));QCOMPARE(editor.project().clip(second->id).start.value,90);QCOMPARE(editor.project().tracks.size(),size_t(5));
 
     }
     void markerMenuPreciseRangeAndAudio(){

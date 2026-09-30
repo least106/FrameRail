@@ -42,6 +42,7 @@ Desktop.ini
 !.env.example
 /local/
 /media/
+/data/
 /exports/
 /cache/
 *.log

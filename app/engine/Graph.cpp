@@ -105,7 +105,7 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
     // The bottom video remains the composition base with loader's conversion
     // callbacks. MLT slots follow video stacking, while audio controls use IDs.
     std::vector<Track> renderOrder;for(auto it=project.trackOrder.rbegin();it!=project.trackOrder.rend();++it)if(project.isVideo(*it))renderOrder.push_back(*it);
-    for(int t=0;t<int(project.tracks.size());++t)if(!project.tracks[t].video)renderOrder.push_back(Track(t));
+    for(int t=0;t<int(project.tracks.size());++t)if(project.hasTrack(Track(t))&&!project.tracks[t].video)renderOrder.push_back(Track(t));
     int slot=0;for(auto track:renderOrder) {
         const int t=int(track);++slot;
         const bool video=project.tracks[t].video;

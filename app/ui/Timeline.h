@@ -42,7 +42,7 @@ public:
 signals:
     void seek(int frame);
     void selectedClip(QUuid id,int track);
-    void moved(QUuid id,int start);
+    void moved(QUuid id,int start,int track);
     void trimmed(QUuid id,int start,int end);
     void assetDropped(QUuid asset,int position,int track);
     void markerMoved(QUuid id,int position);
@@ -50,6 +50,7 @@ signals:
     void followChanged(bool enabled);
     void markerAdded(int position,int track);
     void trackReordered(int track,int beforeRow);
+    void trackMenu(int track,QPoint global);
     void splitRequested(QUuid clip,int position);
     void markerSplitRequested(QUuid marker);
     void rangePicked(int start,int end);
@@ -107,6 +108,10 @@ private:
     int currentTrack_=-1,rangeScroll_=0,hoverLine_=-1;
     bool creatingRange_=false;
     std::optional<Placement> placement_;
+    QString placementIssue_;
+    QPointF clipDragStart_;
+    int moveTrack_=-1;
+    bool moveGesture_=false;
     QHash<AssetId,int> audioChoices_;
     const Project* project_=nullptr; // Borrowed from Editor's stable History member.
     ClipId selected_;
@@ -129,6 +134,7 @@ private:
     Range rangeGhost_;
     std::vector<QWidget*> trackControls_;
     std::vector<QToolButton*> gainControls_;
+    std::vector<Track> liveTrackIds_;
     std::vector<bool> trackVideoTypes_; // Ordered types determine labels and available controls.
     int targetPosition_=0;
     int position_=0,anchor_=0,delta_=0;
