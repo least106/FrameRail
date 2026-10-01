@@ -217,13 +217,50 @@ private slots:
         const auto id=fromAudio?audio:video;const auto original=p;History h;h.reset(p);
         // The destination is intentionally different from the source track.
         const auto target=fromAudio?Track::Original:Track::Video;
-        const auto plan=p.planMove(id,{150},target);QCOMPARE(p,original);QCOMPARE(plan.tracks,p.tracks);
+        const auto plan=p.planMove(id,{150},target);QCOMPARE(p,original);QCOMPARE(plan.order.size(),size_t(3));
         h.apply([&](auto& q){q.move(id,{150},target);});
         QCOMPARE(h.project.clip(video).track,Track::Video);QCOMPARE(h.project.clip(audio).track,Track::Original);
         for(const auto& expected:plan.clips)QCOMPARE(h.project.clip(expected.id),expected);
         for(auto key:{video,audio}){auto expected=p.clip(key);expected.start={150};expected.track=key==video?Track::Video:Track::Original;QCOMPARE(h.project.clip(key),expected);}
         const auto moved=h.project;QVERIFY(h.undo());QCOMPARE(h.project,p);QVERIFY(h.redo());QCOMPARE(h.project,moved);
         QCOMPARE(Project::fromJson(moved.json(QDir::currentPath()),QDir::currentPath()),moved);
+    }
+    void automaticPairCleanupReverse(){
+        auto p=fixture();const auto video=p.clips.back().id;
+        p.insert(p.assets.front().id,{30},Track::Video,1);
+        QCOMPARE(p.firstTrack(true),Track::Video);
+        const auto before=p;History h;h.reset(p);
+        const auto plan=p.planMove(video,{180},Track(4));
+        h.apply([&](auto& q){q.move(video,{180},Track(4));});
+        QVERIFY(!h.project.hasTrack(Track::Video));QVERIFY(!h.project.hasTrack(Track::Original));
+        QCOMPARE(h.project.trackOrder,plan.order);QCOMPARE(h.project.firstTrack(true),Track(4));
+        const auto after=h.project;QVERIFY(h.undo());QCOMPARE(h.project,before);QVERIFY(h.redo());QCOMPARE(h.project,after);
+        auto reopened=Project::fromJson(after.json(QDir::currentPath()),QDir::currentPath());QCOMPARE(reopened,after);
+        reopened.insert(reopened.assets.front().id,{360},reopened.firstTrack(true),1);reopened.validate();
+        auto empty=after;empty.clips.clear();empty.removeEmptyTrack(Track::External);empty.validate();
+        QVERIFY_EXCEPTION_THROWN(empty.removeEmptyTrack(Track(4)),std::runtime_error);
+    }
+    void automaticPairCleanupProtection(){
+        for(int protection=0;protection<7;++protection){
+            auto p=fixture();p.insert(p.assets.front().id,{30},Track::Video,1);const auto id=p.clips.back().id;
+            if(protection==0)p.addMarker({10},Track(3));
+            if(protection==1)p.addMarker({10},Track(4));
+            if(protection==2)p.tracks[3].gain=.5;
+            if(protection==3)p.tracks[4].muted=true;
+            if(protection==4){p.selectRange({{30},{60}},{RangeScope::Track,Track(3),{},{}});p.saveRange({RangeScope::Track,Track(3),{},{}});}
+            if(protection==5){auto extra=p.clip(id);extra.id=QUuid::createUuid();extra.link={};extra.start={180};p.clips.push_back(extra);}
+            if(protection==6){p.tracks.push_back({false,false,false,1,true,3});p.trackOrder.push_back(Track(5));}
+            p.move(id,{150},Track::Video);QVERIFY(p.hasTrack(Track(3)));QVERIFY(p.hasTrack(Track(4)));p.validate();
+        }
+    }
+    void automaticPairCleanupClipRangeAndReuse(){
+        auto p=fixture();p.insert(p.assets.front().id,{30},Track::Video,1);const auto id=p.clips.back().id;
+        const RangeTarget target{RangeScope::Clip,Track(4),id,{}};p.selectRange({{30},{60}},target);const auto range=p.saveRange(target);
+        p.tracks.emplace_back();p.trackOrder.push_back(Track(5)); // An unrelated empty track must survive.
+        p=Project::fromJson(p.json(QDir::currentPath()),QDir::currentPath());
+        p.move(id,{150},Track::Video);QVERIFY(!p.hasTrack(Track(3)));QVERIFY(!p.hasTrack(Track(4)));QVERIFY(p.hasTrack(Track(5)));
+        QCOMPARE(p.savedRange(range).target.track,Track::Video);p.validate();
+        p.insert(p.assets.front().id,{30},Track::Video,1);QCOMPARE(p.tracks.size(),size_t(6));QVERIFY(p.hasTrack(Track(3)));QVERIFY(p.hasTrack(Track(4)));p.validate();
     }
     void crossTrackFailuresAreAtomic(){
         auto p=fixture();p.insert(p.assets.front().id,{30},Track::Video,1);const auto id=p.clips.back().id,audio=p.clips[p.clips.size()-2].id;
@@ -239,7 +276,7 @@ private slots:
     }
     void deleteEmptyTracksKeepsStableIds(){
         auto p=fixture();p.insert(p.assets.front().id,{30},Track::Video,1);const auto id=p.clips.back().id;
-        p.move(id,{150},Track::Video);p.addMarker({10},Track::Original);
+        p.tracks[3].muted=true;p.move(id,{150},Track::Video);p.tracks[3].muted=false;p.addMarker({10},Track::Original);
         const auto before=p;History h;h.reset(p);
         QVERIFY(!p.emptyTrackIssue(Track(3)).isEmpty()); // Still paired from the empty V2.
         h.apply([](auto& q){q.removeEmptyTrack(Track(4));});
@@ -254,8 +291,8 @@ private slots:
     void deleteEmptyTrackProtections(){
         auto p=fixture();p.insert(p.assets.front().id,{30},Track::Video,1);const auto video=p.clips.back().id;
         const auto occupied=p;QVERIFY_EXCEPTION_THROWN(p.removeEmptyTrack(Track(4)),std::runtime_error);QCOMPARE(p,occupied);
-        p.move(video,{150},Track::Video);
-        for(int t:{0,1,2,3}){const auto before=p;QVERIFY_EXCEPTION_THROWN(p.removeEmptyTrack(Track(t)),std::runtime_error);QCOMPARE(p,before);}
+        p.tracks[3].muted=true;p.move(video,{150},Track::Video);p.tracks[3].muted=false;
+        for(int t:{0,1,3}){const auto before=p;QVERIFY_EXCEPTION_THROWN(p.removeEmptyTrack(Track(t)),std::runtime_error);QCOMPARE(p,before);}
         for(int setting=0;setting<4;++setting){auto q=p;if(setting==0)q.tracks[4].locked=true;else if(setting==1)q.tracks[4].muted=true;else if(setting==2)q.tracks[4].solo=true;else q.tracks[4].gain=.5;
             const auto before=q;QVERIFY_EXCEPTION_THROWN(q.removeEmptyTrack(Track(4)),std::runtime_error);QCOMPARE(q,before);
         }

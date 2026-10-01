@@ -136,6 +136,7 @@ struct Project {
     void validate() const;
     bool hasTrack(Track id) const;
     bool isVideo(Track id) const;
+    Track firstTrack(bool video) const;
     QString emptyTrackIssue(Track id) const;
     void removeEmptyTrack(Track id);
     QString trackName(Track id) const;

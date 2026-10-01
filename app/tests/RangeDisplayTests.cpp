@@ -78,6 +78,8 @@ private slots:
     void crossTrackMouseDrop_data(){
         QTest::addColumn<bool>("audio");QTest::addColumn<int>("target");QTest::addColumn<bool>("locked");QTest::addColumn<bool>("cancel");QTest::addColumn<bool>("reorder");
         QTest::newRow("video-return")<<false<<0<<false<<false<<false;
+        QTest::newRow("reverse-video")<<false<<4<<false<<false<<false;
+        QTest::newRow("reverse-audio")<<true<<3<<false<<false<<false;
         QTest::newRow("linked-audio-return")<<true<<1<<false<<false<<false;
         QTest::newRow("reordered")<<false<<0<<false<<false<<true;
         QTest::newRow("wrong-kind")<<false<<1<<false<<false<<false;
@@ -90,8 +92,8 @@ private slots:
         auto p=Project::load(".deps/prototype/test-project.json");p.markers.clear();p.savedRanges.clear();p.range.reset();
         std::erase_if(p.clips,[](const auto& c){return c.track==Track::External||c.start.value!=0;});
         const auto originalVideo=std::find_if(p.clips.begin(),p.clips.end(),[](const auto& c){return c.track==Track::Video;})->id;
-        p.insert(p.assets.front().id,{30},Track::Video,p.assets.front().audioIndex());const auto video=p.clips.back().id,sound=p.clips[p.clips.size()-2].id;
-        p.move(originalVideo,{180});if(reorder)p.reorderTrack(Track::Video,0);p.tracks[1].locked=locked;
+        p.insert(p.assets.front().id,{30},Track::Video,p.assets.front().audioIndex());auto video=p.clips.back().id,sound=p.clips[p.clips.size()-2].id;
+        if(target>=3){p.move(video,{180});video=originalVideo;sound=std::find_if(p.clips.begin(),p.clips.end(),[&](const auto& c){return c.id!=video&&c.link==p.clip(video).link;})->id;}else p.move(originalVideo,{180});if(reorder)p.reorderTrack(Track::Video,0);p.tracks[1].locked=locked;
         QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);
         Editor e;e.openProject(file);e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));auto* t=e.findChild<Timeline*>();
         e.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(t,0,0);QCoreApplication::processEvents();t->zoom(std::min(1.,double(t->viewport()->width()-120)/240));
@@ -100,27 +102,26 @@ private slots:
         QTest::mousePress(t->viewport(),Qt::LeftButton,Qt::NoModifier,start);
         t->verticalScrollBar()->setValue(std::max(0,t->verticalScrollBar()->value()+int(t->trackRect(target).bottom())-t->viewport()->height()+8));
         const auto end=QPoint(start.x(),int(t->trackRect(target).center().y()));QVERIFY(t->viewport()->visibleRegion().contains(end));
-        QTest::mouseMove(t->viewport(),end);const auto plan=t->placementPreview();const bool valid=!locked&&target==(audio?1:0);
+        QTest::mouseMove(t->viewport(),end);const auto plan=t->placementPreview();const bool valid=!locked&&(target==(audio?1:0)||target==(audio?3:4));
         QCOMPARE(plan.has_value(),valid);QCOMPARE(e.project().clips,p.clips);QCOMPARE(e.project().tracks,p.tracks);
         if(valid&&!cancel&&!audio&&!reorder){const auto dir=QDir::current().filePath(".deps/prototype/cross-track");QDir().mkpath(dir);QVERIFY(t->grab().save(dir+"/preview.png"));}
         if(cancel)QTest::keyClick(t,Qt::Key_Escape);
         QTest::mouseRelease(t->viewport(),Qt::LeftButton,Qt::NoModifier,end);
         if(cancel)QCOMPARE(t->viewport()->cursor().shape(),Qt::ArrowCursor);
         if(!valid||cancel){QCOMPARE(e.project().clips,p.clips);QCOMPARE(e.project().tracks,p.tracks);QCOMPARE(moved.size(),0);if(!cancel)QCOMPARE(rejected.size(),1);return;}
-        QCOMPARE(moved.size(),1);QCOMPARE(moved[0][1].toInt(),30);QCOMPARE(moved[0][2].toInt(),target);
+        QCOMPARE(moved.size(),1);QCOMPARE(moved[0][1].toInt(),target>=3?0:30);QCOMPARE(moved[0][2].toInt(),target);
         for(const auto& c:plan->clips)QCOMPARE(e.project().clip(c.id),c);
-        QCOMPARE(e.project().clip(video).track,Track::Video);QCOMPARE(e.project().clip(sound).track,Track::Original);
-        const auto landed=e.project();QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(e.project().clips,p.clips);
+        QCOMPARE(e.project().clip(video).track,target>=3?Track(4):Track::Video);QCOMPARE(e.project().clip(sound).track,target>=3?Track(3):Track::Original);
+        const auto landed=e.project();QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(e.project().clips,p.clips);QCOMPARE(e.project().trackOrder,p.trackOrder);
         QTest::keyClick(t,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(e.project().clips,landed.clips);
-        auto remove=[&](int track){
-            t->verticalScrollBar()->setValue(0);const QPoint at(8,int(t->trackRect(track).top()+5));QVERIFY(t->viewport()->visibleRegion().contains(at));
-            QTest::mouseClick(t->viewport(),Qt::RightButton,Qt::NoModifier,at);auto* menu=e.findChild<QMenu*>("timelineContext");QVERIFY(menu);
-            auto* action=menu->findChild<QAction*>("deleteEmptyTrack");QVERIFY(action&&action->isEnabled());action->trigger();menu->close();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
-            QVERIFY(!e.project().hasTrack(Track(track)));
-        };
-        remove(4);remove(3);QCOMPARE(e.project().trackOrder.size(),size_t(3));QCOMPARE(e.project().clips,landed.clips);
+        QCOMPARE(e.project().trackOrder,plan->order);QCOMPARE(e.project().trackOrder.size(),size_t(3));
+        QVERIFY(!e.project().hasTrack(target>=3?Track(0):Track(4)));QVERIFY(!e.project().hasTrack(target>=3?Track(1):Track(3)));
         if(!audio&&!reorder)QVERIFY(t->grab().save(QDir::current().filePath(".deps/prototype/cross-track/cleaned.png")));
         const auto cleaned=dir.filePath("cleaned.json");e.project().save(cleaned);e.openProject(cleaned);QCOMPARE(e.project().trackOrder.size(),size_t(3));QCOMPARE(e.project().clips,landed.clips);
+        QVERIFY(e.project().hasTrack(Track(e.findChild<QComboBox*>("targetTrack")->currentData().toInt())));
+        if(target>=3){QCOMPARE(e.findChild<QComboBox*>("targetTrack")->currentData().toInt(),4);auto* button=e.findChild<QPushButton*>("insertVideo");QVERIFY(button->text().contains("V2"));
+            e.findChild<QListWidget*>("videoAssets")->setCurrentRow(0);e.findChild<QComboBox*>("insertPlacement")->setCurrentIndex(1);const auto count=e.project().clips.size();button->click();
+            QCOMPARE(e.project().clips.size(),count+2);QCOMPARE(e.project().clips.back().track,Track(4));QVERIFY(!e.project().hasTrack(Track::Video));}
     }
     void deletedMiddleTrackUsesStoredTargetId(){
         auto p=Project::load(".deps/prototype/test-project.json");p.clips.clear();p.markers.clear();p.savedRanges.clear();p.range.reset();p.tracks.resize(5);p.trackOrder={Track(0),Track(1),Track(2),Track(3),Track(4)};

@@ -211,9 +211,9 @@ bool Project::sameRender(const Project& other,bool ignoreAudioControls) const
 void Project::validate() const
 {
     require(tracks.size()>=3&&tracks.size()<=128&&tracks[0].video&&!tracks[1].video&&!tracks[2].video,"轨道配置无效。");
-    require(trackOrder.size()>=3&&trackOrder.size()<=tracks.size(),"轨道顺序不完整。");std::set<Track> trackIds;
+    require(trackOrder.size()>=2&&trackOrder.size()<=tracks.size(),"轨道顺序不完整。");std::set<Track> trackIds;
     for(auto t:trackOrder)require(index(t)>=0&&size_t(index(t))<tracks.size()&&trackIds.insert(t).second,"轨道顺序无效或重复。");
-    require(hasTrack(Track::Video)&&hasTrack(Track::Original)&&hasTrack(Track::External),"不能删除基础轨道。");
+    firstTrack(true);firstTrack(false);
     for(size_t i=0;i<tracks.size();++i){const auto& t=tracks[i];
         require(t.pairedAudio==-1||(t.video&&hasTrack(Track(t.pairedAudio))&&!tracks[t.pairedAudio].video),"配对音轨无效。");
         if(!hasTrack(Track(i)))require(!t.muted&&!t.solo&&!t.locked&&t.gain==1&&t.pairedAudio==-1,"已删除轨道不能保留自定义设置或配对。");
@@ -290,7 +290,7 @@ bool Project::hasTrack(Track id) const {
 }
 QString Project::emptyTrackIssue(Track id) const {
     if(!hasTrack(id))return "目标轨道不存在。";
-    if(index(id)<3)return "基础轨道不能删除。";
+    if(std::count_if(trackOrder.begin(),trackOrder.end(),[&](auto t){return tracks[index(t)].video==tracks[index(id)].video;})==1)return "至少保留一条同类型轨道。";
     if(std::any_of(clips.begin(),clips.end(),[&](const auto& c){return c.track==id;}))return "轨道仍有片段。";
     if(std::any_of(markers.begin(),markers.end(),[&](const auto& m){return m.track==id;}))return "轨道仍有标记。";
     for(const auto& r:savedRanges){const auto refs=r.target.targets();if(r.target.track==id||std::find(refs.begin(),refs.end(),id)!=refs.end())return "轨道仍被范围引用。";}
@@ -303,6 +303,11 @@ QString Project::emptyTrackIssue(Track id) const {
 void Project::removeEmptyTrack(Track id){
     const auto issue=emptyTrackIssue(id);require(issue.isEmpty(),issue);
     std::erase(trackOrder,id);tracks[index(id)].pairedAudio=-1;
+}
+Track Project::firstTrack(bool video) const {
+    // Default insertion follows the lowest live ID, independent of display order.
+    int found=-1;for(auto t:trackOrder)if(tracks[index(t)].video==video&&(found<0||index(t)<found))found=index(t);
+    require(found>=0,"工程须保留视频和音频轨道。");return Track(found);
 }
 bool Project::isVideo(Track id) const {
     require(hasTrack(id),"目标轨道不存在。");return tracks[index(id)].video;
@@ -393,7 +398,30 @@ Placement Project::planMove(const ClipId& id,Frame at,std::optional<Track> targe
         if(destination!=selected.track)c.track=group.size()==1?destination:isVideo(c.track)?video:audio;
         plan.clips.push_back(c);
     }
-    return place(std::move(plan));
+    plan=place(std::move(plan));
+    // Only recycle the pair vacated by this linked cross-track move. Never sweep
+    // unrelated empty tracks, and retain the whole pair if either has user data.
+    if(group.size()==2&&destination!=selected.track){
+        const auto a=clip(group[0]).track,b=clip(group[1]).track;
+        const auto sourceVideo=isVideo(a)?a:b,sourceAudio=isVideo(a)?b:a;
+        const bool existingDestination=std::all_of(plan.clips.begin(),plan.clips.end(),[&](const auto& c){return hasTrack(c.track)&&c.track!=sourceVideo&&c.track!=sourceAudio;});
+        if(isVideo(sourceVideo)&&!isVideo(sourceAudio)
+            &&tracks[index(sourceVideo)].pairedAudio==index(sourceAudio)&&existingDestination){
+            auto cleaned=*this;cleaned.tracks=plan.tracks;cleaned.trackOrder=plan.order;
+            for(const auto& c:plan.clips){
+                cleaned.clip(c.id)=c;
+                for(auto& r:cleaned.savedRanges)if(r.target.scope==RangeScope::Clip&&r.target.clip==c.id){r.target.track=c.track;if(!r.target.tracks.empty())r.target.tracks={c.track};}
+            }
+            if(cleaned.emptyTrackIssue(sourceVideo).isEmpty()){
+                cleaned.removeEmptyTrack(sourceVideo);
+                if(cleaned.emptyTrackIssue(sourceAudio).isEmpty()){
+                    cleaned.removeEmptyTrack(sourceAudio);
+                    plan.tracks=std::move(cleaned.tracks);plan.order=std::move(cleaned.trackOrder);
+                }
+            }
+        }
+    }
+    return plan;
 }
 void Project::insert(const AssetId& id,Frame at,Track target,int audioStream) {
     auto plan=planInsert(id,at,target,audioStream);auto next=*this;next.tracks=std::move(plan.tracks);next.trackOrder=std::move(plan.order);next.clips.insert(next.clips.end(),plan.clips.begin(),plan.clips.end());next.validate();tracks=std::move(next.tracks);trackOrder=std::move(next.trackOrder);clips=std::move(next.clips);

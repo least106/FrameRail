@@ -95,20 +95,20 @@ int main(int argc,char** argv)
             layers.selectRange({{30},{40}},{RangeScope::Track,layers.clip(upper).track,{},{}});layers.effect({RangeScope::Track,layers.clip(upper).track,{},{}},EffectKind::Crop,.1,.1);auto effect=projectGraph(layers);require(frame(*effect,30).pixelColor(30,30).blue()<8&&frame(*effect,40)==frame(*sourceB,10),"新增视频轨效果类型或边界错误。");layers.range.reset();
             layers.save(dir.filePath("layered-project.json"));pass("automatic tracks: upper video, lower recovery, linked audio sum and persisted export fixture");
         }
-        {
+        for(bool reverse:{false,true}){
             Project returned;returned.assets={p.assets[0]};returned.insert(returned.assets[0].id,{0},Track::Video,1);
             const auto original=returned.clips.back().id;returned.insert(returned.assets[0].id,{0},Track::Video,1);
-            const auto moving=returned.clips.back().id;returned.remove(original);
+            const auto added=returned.clips.back().id,moving=reverse?original:added;returned.remove(reverse?added:original);
             returned.range=Range{{30},{60}};returned.effect(returned.clip(moving).track,moving,EffectKind::Crop,.1,.1);returned.range.reset();
             for(auto& c:returned.clips)if(!returned.isVideo(c.track))c.gain=.5;
-            auto before=projectGraph(returned);returned.move(moving,{0},Track::Video);returned.removeEmptyTrack(Track(4));returned.removeEmptyTrack(Track(3));
+            auto before=projectGraph(returned);returned.move(moving,{0},reverse?Track(4):Track::Video);require(!returned.hasTrack(reverse?Track(0):Track(4))&&!returned.hasTrack(reverse?Track(1):Track(3)),"拖回未自动清理空轨。");
             auto after=projectGraph(returned);
             for(int at:{0,29,30,59,60,119}){
                 require(frame(*before,at)==frame(*after,at),QString("跨轨拖回改变源帧或效果边界：%1").arg(at));
                 const auto a=audio(*before,at),b=audio(*after,at);double error=0;for(size_t i=0;i<a.size();++i)error=std::max(error,std::abs(double(a[i]-b[i])));
                 require(error<.0001&&rms(b)>.001,QString("跨轨拖回音频不同步或缺失：%1").arg(at));
             }
-            returned.save(dir.filePath("cross-track-returned.json"));pass("cross-track return and empty-track removal: identical frames/effects and PCM within 1e-4");
+            returned.save(dir.filePath(reverse?"cross-track-reverse.json":"cross-track-returned.json"));pass("cross-track return and empty-track removal: identical frames/effects and PCM within 1e-4");
         }
         p.range=Range{{90},{150}};p.effect(Track::Video,std::nullopt,EffectKind::Crop,.1,.1);
         auto cropped=projectGraph(p);

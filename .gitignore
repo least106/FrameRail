@@ -62,3 +62,6 @@ Desktop.ini
 *.flac
 *.ogg
 *.opus
+
+# Local development notes and review records
+/.chat/
