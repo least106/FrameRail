@@ -1,6 +1,6 @@
 # 项目现状
 
-更新：2026-10-01。个人自用的本地视频剪辑工具，处于原型收尾。本次变更包含双向自动清轨及文档整理。本页描述当前实现，不表示稳定版本已交付；已知问题见下文。
+更新：2026-10-01。个人自用的本地视频剪辑工具，处于原型收尾。本次修复自动清轨后选中片段的范围区消失问题。本页描述当前实现，不表示稳定版本已交付；已知问题见下文。
 
 ## 已经能做什么
 
@@ -13,11 +13,12 @@
 
 ## 当前问题和下一步
 
-**下一项建议只修复自动清轨后范围区消失的 P2。** 片段仍被选中，范围区却可能隐藏，需重新点选。检查拖动结束、撤销及重做后能否直接继续选择和绘制范围；目前尚未修复。
+**自动清轨后范围区消失的 P2：已修复并验证。** 拖动结束、撤销和重做后，范围区跟随选中片段所在轨道，可以直接选择自然区间、双击并拖动绘制范围，无需重新点选片段。Escape 或切换素材后主动隐藏的范围区，不会因保存刷新而重新展开。
+
+**下一项建议处理 A2 默认常驻。** 取消新工程预建外加音轨，放入外部音频时按需创建；保留既有工程数据。本轮尚未实施。
 
 其他问题继续保留，不展开远期实施计划：
 
-- **A2 默认常驻：待处理。** 后续取消预建外加音轨，放入外部音频时按需创建；不删除既有工程里的数据。
 - **导出慢、文件变大：未优化。** 用户反馈约 16 分钟素材插入不到 2 秒黑场后导出约 30 分钟。当前 H.264 使用 libx264、CRF 18、fast，解码和编码均有固定两线程设置，之后还有全帧计数和全解码验证；分阶段耗时尚未测清。先测量再决定改动，不承诺加线程就能解决。
 - **外观测试失败：未关闭。** AppearanceTests.cpp 的数值按钮屏幕命中检查失败，原因尚未确认。
 - 图片片段、自由画布与源规格配置、MP4、波形、素材排序、波纹删除仍未完成；保留需求，暂不细化。硬件能力检测与负载调度也是待讨论需求，不能静默改变画质或编码器。
@@ -26,16 +27,18 @@
 
 ## 最近的验证结论
 
-双向自动清轨已有模型 36 项、范围界面 38 项验证；九组 CTest 通过（111.42 秒，排除已知失败的外观测试）。最后调整工程重开后的目标选择，又复验三组界面测试通过（63.54 秒）。构建启用 /analyze，短素材双向移动前后的帧、裁剪与 PCM 对照通过。
+本次启用 /analyze 的构建通过；范围布局、时间线、编辑器、范围显示、范围编辑五组 CTest 全部通过（72.82 秒）。已知失败的外观测试未纳入本次回归，仍未关闭。
 
-后续静态审查发现上述 P2，原有测试未检查清理后范围区是否仍可见，因此不能称本轮全部收尾。此次文档精简没有重新测试或修改应用代码。
+新增 12 个双向视音频拖回交互用例，分别检查拖动后、撤销后、重做后的选中片段、显示轨道、可见范围区、自然区间选择及实际绘制；另有 2 个用例检查 Escape／切换素材后保存不会重新展开范围区。修复前复现 4 项失败，修复后全部通过；150% 和 200% 缩放下这 14 个用例也全部通过。
+
+此次仅调整界面显示轨道同步，未改动清轨模型、工程格式或媒体处理，未重跑媒体对照。此前双向自动清轨的模型 36 项、短素材移动前后帧／裁剪／PCM 对照通过结论保留为上次验证记录。
 
 <details>
 <summary>排查时需要的证据与定位</summary>
 
-- P2 调用链：app/ui/Editor.cpp 的 refresh → Timeline::setProject 清空已删除的 currentTrack_ → syncTrackList 提前更新 rangeTarget_.track → refresh 的轨道差异判断不成立，漏掉 setCurrentTrack。app/ui/TimelineRanges.cpp 因 currentTrack_<0 隐藏范围区，创建范围也直接返回。应独立恢复显示轨道，并补充正反拖回后的 currentTrack、范围区可见性与绘制断言。此为静态审查结论，未追加运行复现结论。
+- 已关闭 P2：app/ui/Editor.cpp 的 refresh → Timeline::setProject 清空已删除的 currentTrack_ → syncTrackList 提前修复 rangeTarget_.track，原轨道差异判断因此跳过 setCurrentTrack。修复在刷新前记录范围区是否展开，独立恢复选中片段的显示轨道。运行复现确认视频双向拖回及重做共 4 项出现 currentTrack=-1；回归位于 app/tests/RangeDisplayTests.cpp 的 rangesAfterAutomaticTrackCleanup 与 refreshKeepsDismissedRangeHidden。
 - 导出文件对比：test.mkv 为 1,111,226,259 字节、1012.458 秒、1080p30、总码率约 8.78 Mbps；所检查源文件为 1,031,785,826 字节、1010.950 秒、1440p60、约 8.16 Mbps。两者增加 79,440,433 字节（约 79.4 MB、7.7%），与用户感知的 128 MB 不一致，下一次测量须确认源文件和工程。平均码率提高可解释体积增加，黑场不是主要原因；没有该次任务的分阶段计时。
-- 本机 .deps/logs/auto-clean-model.txt、symmetric-clean-model.txt、symmetric-clean-full-ui.txt 保存模型/界面结果；最近的 CTest 明细在 .deps/build/prototype-direct/Testing/Temporary，后续运行会覆盖，不能当作永久证据。原始媒体与日志不进 Git。
+- 本次原始输出：.deps/logs/range-cleanup-before.txt、range-cleanup-after.txt、range-cleanup-ui.txt、range-cleanup-dpi-1.5.txt、range-cleanup-dpi-2.txt 与 range-cleanup-analyze-build.txt。此前模型/界面记录保留在 auto-clean-model.txt、symmetric-clean-model.txt、symmetric-clean-full-ui.txt。最近的 CTest 明细位于 .deps/build/prototype-direct/Testing/Temporary，后续运行会覆盖。原始媒体与日志不进 Git。
 
 </details>
 

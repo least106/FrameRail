@@ -123,6 +123,102 @@ private slots:
             e.findChild<QListWidget*>("videoAssets")->setCurrentRow(0);e.findChild<QComboBox*>("insertPlacement")->setCurrentIndex(1);const auto count=e.project().clips.size();button->click();
             QCOMPARE(e.project().clips.size(),count+2);QCOMPARE(e.project().clips.back().track,Track(4));QVERIFY(!e.project().hasTrack(Track::Video));}
     }
+    void rangesAfterAutomaticTrackCleanup_data(){
+        QTest::addColumn<bool>("reverse");
+        QTest::addColumn<bool>("audio");
+        QTest::addColumn<int>("historyStep");
+        for(bool reverse:{false,true})for(bool audio:{false,true})for(int step=0;step<3;++step){
+            const auto name=QString("%1-%2-%3").arg(reverse?"base-to-added":"added-to-base",audio?"audio":"video",QStringList{"drop","undo","redo"}[step]);
+            QTest::newRow(qPrintable(name))<<reverse<<audio<<step;
+        }
+    }
+    void rangesAfterAutomaticTrackCleanup(){
+        QFETCH(bool,reverse);QFETCH(bool,audio);QFETCH(int,historyStep);
+        auto p=Project::load(".deps/prototype/test-project.json");
+        p.markers.clear();p.savedRanges.clear();p.range.reset();
+        std::erase_if(p.clips,[](const auto& c){return c.track==Track::External||c.start.value!=0;});
+        const auto original=std::find_if(p.clips.begin(),p.clips.end(),[](const auto& c){return c.track==Track::Video;})->id;
+        p.insert(p.assets.front().id,{30},Track::Video,p.assets.front().audioIndex());
+        const auto added=p.clips.back().id;
+        p.move(reverse?added:original,{180});
+        const auto video=reverse?original:added;
+        const auto sound=std::find_if(p.clips.begin(),p.clips.end(),[&](const auto& c){return c.id!=video&&c.link==p.clip(video).link;})->id;
+        const auto id=audio?sound:video;
+        const int source=int(p.clip(id).track),target=reverse?(audio?3:4):(audio?1:0);
+        QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);
+        Editor e;e.openProject(file);e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));
+        auto* t=e.findChild<Timeline*>();
+        e.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(t,0,0);QCoreApplication::processEvents();
+        t->zoom(std::min(1.,double(t->viewport()->width()-120)/240));
+        const auto start=t->framePoint(50,source);
+        QVERIFY(t->viewport()->visibleRegion().contains(start));
+        QTest::mousePress(t->viewport(),Qt::LeftButton,Qt::NoModifier,start);
+        t->verticalScrollBar()->setValue(std::max(0,t->verticalScrollBar()->value()+int(t->trackRect(target).bottom())-t->viewport()->height()+8));
+        const QPoint end(start.x(),int(t->trackRect(target).center().y()));
+        QVERIFY(t->viewport()->visibleRegion().contains(end));
+        QTest::mouseMove(t->viewport(),end);
+        QTest::mouseRelease(t->viewport(),Qt::LeftButton,Qt::NoModifier,end);
+        QCOMPARE(e.project().trackOrder.size(),size_t(3));
+        QVERIFY(!e.project().hasTrack(Track(source)));
+        QCOMPARE(int(e.project().clip(id).track),target);
+        const auto landed=e.project();
+        if(historyStep>=1){
+            QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);
+            QCOMPARE(e.project().clips,p.clips);QCOMPARE(e.project().trackOrder,p.trackOrder);
+        }
+        if(historyStep==2){
+            QTest::keyClick(t,Qt::Key_Y,Qt::ControlModifier);
+            QCOMPARE(e.project().clips,landed.clips);QCOMPARE(e.project().trackOrder,landed.trackOrder);
+        }
+        // Do not reselect the clip: selection and its visible range strip must survive history.
+        const auto selected=e.project().clip(id);
+        QCOMPARE(t->selected(),id);
+        QCOMPARE(t->currentTrack(),int(selected.track));
+        QCOMPARE(e.findChild<QComboBox*>("targetTrack")->currentData().toInt(),int(selected.track));
+        QVERIFY(!t->rangeStripRect().isEmpty());
+        QCOMPARE(t->rangeStripRect().top(),t->trackRect(int(selected.track)).bottom());
+        QVERIFY(!t->regions().empty());
+        QCOMPARE(t->regions().front().span,(Range{selected.start,selected.end()}));
+        t->verticalScrollBar()->setValue(std::max(0,t->verticalScrollBar()->value()+int(t->rangeStripRect().bottom())-t->viewport()->height()+8));
+        const QPoint natural(t->framePoint(60,int(selected.track)).x(),int(t->rangeStripRect().top()+12));
+        QVERIFY(t->viewport()->visibleRegion().contains(natural));
+        QTest::mouseClick(t->viewport(),Qt::LeftButton,Qt::NoModifier,natural);
+        QVERIFY(e.project().range);QCOMPARE(*e.project().range,(Range{selected.start,selected.end()}));
+        QVERIFY(e.project().savedRanges.empty());
+        const auto blank=[&](int frame){return QPoint(t->framePoint(frame,int(selected.track)).x(),int(t->rangeStripRect().bottom()-7));};
+        QVERIFY(t->viewport()->visibleRegion().contains(blank(42)));
+        QVERIFY(t->viewport()->visibleRegion().contains(blank(74)));
+        QTest::mouseClick(t->viewport(),Qt::LeftButton,Qt::NoModifier,blank(60));
+        QTest::mouseDClick(t->viewport(),Qt::LeftButton,Qt::NoModifier,blank(60));
+        QTest::mouseRelease(t->viewport(),Qt::LeftButton,Qt::NoModifier,blank(60));
+        QVERIFY(t->creatingRange());
+        QTest::mousePress(t->viewport(),Qt::LeftButton,Qt::NoModifier,blank(42));
+        QTest::mouseMove(t->viewport(),blank(74));
+        QTest::mouseRelease(t->viewport(),Qt::LeftButton,Qt::NoModifier,blank(74));
+        QCOMPARE(e.project().savedRanges.size(),size_t(1));
+        const auto& range=e.project().savedRanges.front();
+        QCOMPARE(range.span,(Range{{42},{74}}));QCOMPARE(range.target.scope,RangeScope::Clip);
+        QCOMPARE(range.target.clip,id);QCOMPARE(range.target.track,selected.track);
+        QCOMPARE(t->currentTrack(),int(selected.track));QVERIFY(!t->rangeLineRect(0).isEmpty());
+        QCOMPARE(e.project().clips,historyStep==1?p.clips:landed.clips);
+    }
+    void refreshKeepsDismissedRangeHidden_data(){
+        QTest::addColumn<bool>("selectAsset");
+        QTest::newRow("escape")<<false;QTest::newRow("asset-selection")<<true;
+    }
+    void refreshKeepsDismissedRangeHidden(){
+        QFETCH(bool,selectAsset);
+        auto p=Project::load(".deps/prototype/test-project.json");QTemporaryDir dir;
+        const auto file=dir.filePath("project.json");p.save(file);
+        Editor e;e.openProject(file);e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));
+        auto* t=e.findChild<Timeline*>();QVERIFY(!t->rangeStripRect().isEmpty());
+        if(selectAsset)e.findChild<QListWidget*>("videoAssets")->setCurrentRow(0);
+        else QTest::keyClick(t,Qt::Key_Escape);
+        const auto selected=t->selected();
+        QCOMPARE(t->currentTrack(),-1);QVERIFY(t->rangeStripRect().isEmpty());
+        QTest::keyClick(&e,Qt::Key_S,Qt::ControlModifier);
+        QCOMPARE(t->selected(),selected);QCOMPARE(t->currentTrack(),-1);QVERIFY(t->rangeStripRect().isEmpty());
+    }
     void deletedMiddleTrackUsesStoredTargetId(){
         auto p=Project::load(".deps/prototype/test-project.json");p.clips.clear();p.markers.clear();p.savedRanges.clear();p.range.reset();p.tracks.resize(5);p.trackOrder={Track(0),Track(1),Track(2),Track(3),Track(4)};
         p.insert(p.assets.front().id,{0},Track(4),p.assets.front().audioIndex());p.addMarker({20},Track(4));p.selectRange({{0},{30}},{RangeScope::Track,Track(4),{},{}});p.saveRange({RangeScope::Track,Track(4),{},{}});p.range.reset();

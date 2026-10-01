@@ -315,9 +315,16 @@ void Editor::refresh(bool build)
     }
     assetTabs_->setTabText(0,QString("视频 (%1)").arg(assets_->count()));assetTabs_->setTabText(1,QString("音频 (%1)").arg(audioAssets_->count()));
     if(!currentAsset_.isNull()&&std::none_of(history_.project.assets.begin(),history_.project.assets.end(),[&](const auto& a){return a.id==currentAsset_;}))currentAsset_={};
+    const bool hadDisplayedTrack=timeline_->currentTrack()>=0;
     syncAssetDetails();timeline_->setProject(&history_.project);syncTrackList();
     const auto selected=std::find_if(history_.project.clips.begin(),history_.project.clips.end(),[&](const auto& c){return c.id==timeline_->selected();});
-    if(scope_->currentIndex()==0&&selected!=history_.project.clips.end()&&selected->track!=rangeTarget_.track){QSignalBlocker b(target_);target_->setCurrentIndex(target_->findData(int(selected->track)));effectTracks_={selected->track};changeRangeTarget();timeline_->setCurrentTrack(int(selected->track));}
+    if(scope_->currentIndex()==0&&selected!=history_.project.clips.end()){
+        const bool targetChanged=selected->track!=rangeTarget_.track;
+        if(targetChanged){QSignalBlocker b(target_);target_->setCurrentIndex(target_->findData(int(selected->track)));effectTracks_={selected->track};changeRangeTarget();}
+        // Cleanup can clear the display while syncTrackList already repairs the target.
+        // Restore it independently, without reopening an intentionally hidden strip.
+        if(hadDisplayedTrack||targetChanged)timeline_->setCurrentTrack(int(selected->track));
+    }
     syncTrack();syncSelectionControls();syncSavedRanges();syncCapture();
     setWindowTitle(QString("%1LocalCut · %2").arg(dirty_?"* ":"").arg(projectFile_.isEmpty()?"未命名工程":QFileInfo(projectFile_).fileName()));
     if(build)rebuild();
