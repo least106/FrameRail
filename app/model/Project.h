@@ -19,7 +19,7 @@ struct Range {
     bool operator==(const Range&) const = default;
     bool valid() const { return start.value >= 0 && end > start; }
 };
-// Stable track IDs. New IDs append; display order is independent.
+// Stable track IDs. Inactive slots may be reused; display order is independent.
 enum class Track : int { Video = 0, Original = 1, External = 2 };
 enum class EffectKind : int { Zoom, Crop, Volume };
 using ClipId = QUuid;
@@ -103,9 +103,10 @@ struct Project {
     bool operator==(const Project&) const = default;
     std::vector<Asset> assets;
     std::vector<Clip> clips;
+    // v5 keeps the first three typed slots; the external audio slot starts inactive.
     std::vector<TrackState> tracks{{false,false,false,1,true,1},{},{}};
     // Live IDs only; removing a track does not renumber the other slots.
-    std::vector<Track> trackOrder{Track::Video,Track::Original,Track::External};
+    std::vector<Track> trackOrder{Track::Video,Track::Original};
     std::optional<Range> range;
     std::vector<Marker> markers;
     std::vector<SavedRange> savedRanges;
@@ -143,9 +144,10 @@ struct Project {
     std::vector<Track> trackGroup(Track id) const;
     int trackDropRow(Track id, int beforeRow) const;
     void reorderTrack(Track id, int beforeRow);
-    Placement planInsert(const AssetId& id, Frame at, Track target, int audioStream) const;
+    // No target requests a new audio track, allocated only in the placement plan.
+    Placement planInsert(const AssetId& id, Frame at, std::optional<Track> target, int audioStream) const;
     Placement planMove(const ClipId& id, Frame at, std::optional<Track> target = {}) const;
-    void insert(const AssetId& id, Frame at, Track target, int audioStream);
+    ClipId insert(const AssetId& id, Frame at, std::optional<Track> target, int audioStream);
     void move(const ClipId& id, Frame at, std::optional<Track> target = {});
     void trim(const ClipId& id, Frame newStart, Frame newEnd);
     void split(const ClipId& id, Frame at);

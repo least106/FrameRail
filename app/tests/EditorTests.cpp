@@ -6,12 +6,120 @@
 #include <QScrollBar>
 #include <QClipboard>
 #include <QMenu>
+#include <QMimeData>
+#include <QScrollArea>
 
 using namespace cut;
 
 class EditorTests final : public QObject {
     Q_OBJECT
 private slots:
+    void importAndSourceKeepOnlyBaseTracks(){
+        Editor e;e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));
+        const std::vector<Track> base{Track::Video,Track::Original};
+        QCOMPARE(e.project().trackOrder,base);QCOMPARE(e.findChild<QComboBox*>("audioTarget")->currentData().toInt(),-1);
+        e.importFiles({QDir::current().filePath(".deps/prototype/s3.wav")});QTRY_VERIFY_WITH_TIMEOUT(!e.importing(),15000);
+        auto* surface=e.findChild<VideoSurface*>();QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);
+        QCOMPARE(e.project().trackOrder,base);QVERIFY(e.project().clips.empty());QVERIFY(e.graphBuildCount()>0);
+        e.findChild<QPushButton*>("programMonitor")->click();e.findChild<QPushButton*>("sourceMonitor")->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);QCOMPARE(e.project().trackOrder,base);
+        QTemporaryDir dir;const auto file=dir.filePath("audio-only-bin.json");e.project().save(file);e.openProject(file);
+        QTest::keyClick(&e,Qt::Key_S,Qt::ControlModifier);QCOMPARE(Project::load(file).trackOrder,base);QVERIFY(e.project().clips.empty());
+        e.importFiles({QDir::current().filePath(".deps/prototype/s1.mkv")});QTRY_VERIFY_WITH_TIMEOUT(!e.importing(),15000);
+        QCOMPARE(e.project().trackOrder,base);QVERIFY(e.project().clips.empty());
+    }
+    void audioPlacementCreatesTrack_data(){
+        QTest::addColumn<bool>("drop");QTest::addColumn<bool>("video");
+        QTest::newRow("audio-button")<<false<<false;QTest::newRow("video-audio-button")<<false<<true;
+        QTest::newRow("audio-drop")<<true<<false;QTest::newRow("video-audio-drop")<<true<<true;
+    }
+    void audioPlacementCreatesTrack(){
+        QFETCH(bool,drop);QFETCH(bool,video);
+        Project p;p.assets=Project::load(".deps/prototype/test-project.json").assets;
+        QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);
+        Editor e;e.openProject(file);e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));
+        auto* t=e.findChild<Timeline*>();auto* target=e.findChild<QComboBox*>("audioTarget");
+        QCOMPARE(target->currentData().toInt(),-1);QCOMPARE(target->count(),2);QCOMPARE(target->findData(2),-1);
+        e.findChild<QTabWidget*>("assetTabs")->setCurrentIndex(video?0:1);
+        auto* bin=e.findChild<QListWidget*>(video?"videoAssets":"audioAssets");bin->setCurrentRow(0);
+        const auto id=QUuid(bin->currentItem()->data(Qt::UserRole).toString());const auto before=e.project();
+        if(drop){
+            e.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(t,0,0);QCoreApplication::processEvents();
+            const QPoint point(t->framePoint(60,0).x(),int(t->trackRect(1).bottom()+20));QVERIFY(t->viewport()->visibleRegion().contains(point));
+            QMimeData mime;mime.setData("application/x-localcut-asset",id.toString().toUtf8());
+            QDragEnterEvent enter(point,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QCoreApplication::sendEvent(t->viewport(),&enter);
+            QDragMoveEvent move(point,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QCoreApplication::sendEvent(t->viewport(),&move);
+            QVERIFY(move.isAccepted());QVERIFY(t->placementPreview());QCOMPARE(e.project(),before);
+            QDragLeaveEvent leave;QCoreApplication::sendEvent(t->viewport(),&leave);QCOMPARE(e.project(),before);
+            QCoreApplication::sendEvent(t->viewport(),&enter);QCoreApplication::sendEvent(t->viewport(),&move);
+            QDropEvent release(point,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QCoreApplication::sendEvent(t->viewport(),&release);QVERIFY(release.isAccepted());
+        }else e.findChild<QPushButton*>("insertAudio")->click();
+        QCOMPARE(e.project().trackOrder,(std::vector<Track>{Track::Video,Track::Original,Track::External}));
+        QCOMPARE(e.project().clips.size(),size_t(1));const auto clip=e.project().clips.front();
+        QCOMPARE(clip.track,Track::External);QCOMPARE(clip.asset,id);QCOMPARE(clip.start.value,drop?60:0);QVERIFY(clip.link.isNull());
+        QCOMPARE(target->currentData().toInt(),2);QCOMPARE(t->selected(),clip.id);QCOMPARE(t->currentTrack(),2);QVERIFY(!t->rangeStripRect().isEmpty());
+        const auto placed=e.project();
+        e.findChild<QComboBox*>("insertPlacement")->setCurrentIndex(1);e.findChild<QPushButton*>("insertAudio")->click();
+        QCOMPARE(e.project().clips.size(),size_t(2));QCOMPARE(e.project().trackOrder.size(),size_t(3));QCOMPARE(e.project().clips.back().track,Track::External);
+        QCOMPARE(e.project().clips.back().start,placed.length());QCOMPARE(target->currentData().toInt(),2);
+        QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(e.project(),placed);
+        QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(e.project(),before);QCOMPARE(target->currentData().toInt(),-1);QCOMPARE(target->findData(2),-1);
+        QVERIFY(t->selected().isNull());QCOMPARE(t->currentTrack(),-1);
+        QTest::keyClick(t,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(e.project(),placed);QVERIFY(target->findData(2)>=0);
+        // Choosing an existing track remains explicit, and does not allocate another track.
+        target->setCurrentIndex(target->findData(1));e.findChild<QPushButton*>("insertAudio")->click();
+        QCOMPARE(e.project().clips.back().track,Track::Original);QCOMPARE(e.project().trackOrder.size(),size_t(3));QCOMPARE(target->currentData().toInt(),1);
+        QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(e.project(),placed);QCOMPARE(target->currentData().toInt(),1);
+    }
+    void audioDragChoiceResetsOnReopen(){
+        Project p;p.assets=Project::load(".deps/prototype/test-project.json").assets;
+        QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);
+        Editor e;e.openProject(file);e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));
+        auto* bin=e.findChild<QListWidget*>("videoAssets");bin->setCurrentRow(0);
+        auto* stream=e.findChild<QComboBox*>("sourceAudio");stream->setCurrentIndex(stream->findData(-1));
+        e.openProject(file);bin->setCurrentRow(0);QVERIFY(stream->currentData().toInt()>=0);
+        auto* t=e.findChild<Timeline*>();e.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(t,0,0);QCoreApplication::processEvents();
+        const QPoint point(t->framePoint(60,0).x(),int(t->trackRect(1).bottom()+20));
+        QMimeData mime;mime.setData("application/x-localcut-asset",p.assets.front().id.toString().toUtf8());
+        QDragEnterEvent enter(point,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QCoreApplication::sendEvent(t->viewport(),&enter);
+        QDragMoveEvent move(point,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QCoreApplication::sendEvent(t->viewport(),&move);
+        QVERIFY(move.isAccepted());QVERIFY(t->placementPreview());QCOMPARE(e.project(),p);
+        QDropEvent release(point,Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QCoreApplication::sendEvent(t->viewport(),&release);
+        QVERIFY(release.isAccepted());QCOMPARE(e.project().clips.size(),size_t(1));QCOMPARE(e.project().clips.front().stream,stream->currentData().toInt());
+    }
+    void audioPlacementOverlapAndFailures(){
+        Project p;p.assets=Project::load(".deps/prototype/test-project.json").assets;
+        QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);
+        Editor e;e.openProject(file);e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));
+        e.findChild<QListWidget*>("videoAssets")->setCurrentRow(0);e.findChild<QPushButton*>("insertVideo")->click();
+        QCOMPARE(e.project().trackOrder.size(),size_t(2));const auto pair=e.project().clips;QCOMPARE(pair.size(),size_t(2));QVERIFY(!pair[0].link.isNull());QCOMPARE(pair[0].link,pair[1].link);
+        auto* target=e.findChild<QComboBox*>("audioTarget");target->setCurrentIndex(target->findData(1));
+        e.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(e.project().clips.size(),size_t(3));QCOMPARE(e.project().clips.back().track,Track::External);QCOMPARE(target->currentData().toInt(),1);
+        for(const auto& c:pair)QCOMPARE(e.project().clip(c.id),c);
+        auto* t=e.findChild<Timeline*>();e.findChild<QToolButton*>("track1锁")->click();const auto locked=e.project();
+        e.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(e.project(),locked);
+        target->setCurrentIndex(target->findData(-1));auto* stream=e.findChild<QComboBox*>("sourceAudio");stream->setCurrentIndex(stream->findData(-1));
+        e.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(e.project(),locked);QCOMPARE(target->currentData().toInt(),-1);
+        QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QVERIFY(!e.project().tracks[1].locked); // Failed insertions added no history entries.
+    }
+    void batchAudioPlacementAndExistingProject(){
+        Editor e;e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));
+        e.importFiles({QDir::current().filePath(".deps/prototype/s1.mkv"),QDir::current().filePath(".deps/prototype/s3.wav")},true);
+        QTRY_VERIFY_WITH_TIMEOUT(!e.importing(),15000);QCOMPARE(e.project().clips.size(),size_t(3));QCOMPARE(e.project().trackOrder.size(),size_t(3));
+        QCOMPARE(e.project().clips.back().track,Track::External);QCOMPARE(e.project().clips.back().start.value,60);
+        const auto arranged=e.project();QTest::keyClick(&e,Qt::Key_Z,Qt::ControlModifier);QVERIFY(e.project().clips.empty());QCOMPARE(e.project().trackOrder.size(),size_t(2));
+        QTest::keyClick(&e,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(e.project(),arranged);
+        auto saved=arranged;saved.tracks[2].gain=.5;saved.tracks[2].muted=true;saved.addMarker({75},Track::External);
+        saved.selectRange({{60},{90}},{RangeScope::Track,Track::External,{},{}});saved.saveRange({RangeScope::Track,Track::External,{},{}});saved.range.reset();
+        saved.reorderTrack(Track::External,0);QTemporaryDir dir;const auto file=dir.filePath("existing-v5.json");saved.save(file);e.openProject(file);
+        QCOMPARE(e.project(),saved);QTest::keyClick(&e,Qt::Key_S,Qt::ControlModifier);QCOMPARE(Project::load(file),saved);
+        e.findChild<QListWidget*>("audioAssets")->setCurrentRow(0);e.findChild<QPushButton*>("sourceMonitor")->click();
+        QTRY_VERIFY_WITH_TIMEOUT(!e.findChild<VideoSurface*>()->updating(),15000);QCOMPARE(e.project(),saved);
+        QTest::keyClick(&e,Qt::Key_N,Qt::ControlModifier);
+        QCOMPARE(e.project().trackOrder,(std::vector<Track>{Track::Video,Track::Original}));QVERIFY(e.project().assets.empty());QVERIFY(e.project().clips.empty());
+        QCOMPARE(e.findChild<QComboBox*>("audioTarget")->currentData().toInt(),-1);
+        const auto empty=dir.filePath("new-project.json");e.project().save(empty);e.openProject(empty);QCOMPARE(e.project(),Project{});
+    }
     void assetNamesFitAndRelocate(){
         QTemporaryDir dir(QDir::current().filePath(".deps/prototype/names-XXXXXX"));QVERIFY(dir.isValid());
         const auto a=dir.filePath("旅行/原片/相机/clip.mkv"),b=dir.filePath("工作/原片/相机/clip.mkv");
@@ -96,6 +204,7 @@ private slots:
         const auto original=editor.project();tabs->setCurrentIndex(1);tabs->setCurrentIndex(0);QCOMPARE(editor.project(),original);
         QTest::mouseClick(video->viewport(),Qt::LeftButton,Qt::NoModifier,video->visualItemRect(video->item(0)).center());
         const auto videoId=QUuid(video->currentItem()->data(Qt::UserRole).toString());
+        auto* target=editor.findChild<QComboBox*>("audioTarget");target->setCurrentIndex(target->findData(int(Track::External)));
         editor.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(editor.project().clips.size(),size_t(1));QCOMPARE(editor.project().clips.front().track,Track::External);QCOMPARE(editor.project().clips.front().asset,videoId);
         QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project(),original);
         tabs->setCurrentIndex(1);QTest::mouseClick(audio->viewport(),Qt::LeftButton,Qt::NoModifier,audio->visualItemRect(audio->item(0)).center());
@@ -243,9 +352,15 @@ private slots:
     }
     void controlsKeepPicture_data(){QTest::addColumn<QString>("file");QTest::newRow("synthetic")<<"test-project.json";QTest::newRow("real")<<"real-project.json";}
     void controlsKeepPicture(){QFETCH(QString,file);const auto path=QDir::current().filePath(".deps/prototype/"+file);if(!QFileInfo::exists(path))QSKIP("没有真实样本。");
-        Editor editor;editor.openProject(path);editor.show();QVERIFY(QTest::qWaitForWindowExposed(&editor));
-        auto* surface=editor.findChild<VideoSurface*>();QSignalSpy painted(surface,&VideoSurface::presented);QTRY_VERIFY_WITH_TIMEOUT(!painted.empty()&&painted.last()[1].toBool(),15000);
-        auto* timeline=editor.findChild<Timeline*>();auto* play=editor.findChild<QPushButton*>("playPause");
+        const auto fixture=Project::load(path);
+        for(const auto& asset:fixture.assets)QVERIFY2(QFileInfo(asset.path).isFile(),qPrintable("测试素材不存在："+asset.path));
+        Editor editor;auto* surface=editor.findChild<VideoSurface*>();QVERIFY(surface);
+        // Subscribe before loading/showing: the exposure wait can present the only paused frame.
+        QSignalSpy painted(surface,&VideoSurface::presented);QVERIFY(painted.isValid());
+        editor.openProject(path);QCOMPARE(editor.project().clips,fixture.clips);
+        editor.show();QVERIFY(QTest::qWaitForWindowExposed(&editor));
+        QTRY_VERIFY_WITH_TIMEOUT(!painted.empty()&&painted.last()[1].toBool(),15000);
+        auto* timeline=editor.findChild<Timeline*>();auto* play=editor.findChild<QPushButton*>("playPause");QVERIFY(timeline&&play);
         // Select a real audio clip, so the no-change focus-out commits below
         // exercise both enabled gain controls instead of an absent selection.
         QTest::mouseClick(timeline->viewport(),Qt::LeftButton,Qt::NoModifier,timeline->framePoint(100,1));
@@ -255,7 +370,10 @@ private slots:
             timeline->clearSelection();
             auto* tabs=editor.findChild<QTabWidget*>("assetTabs");tabs->setCurrentIndex(1);tabs->setCurrentIndex(0);
             for(auto* spin:editor.findChildren<QDoubleSpinBox*>())if(spin->isEnabled())QMetaObject::invokeMethod(spin,"editingFinished",Qt::DirectConnection);
-            for(auto* combo:editor.findChildren<QComboBox*>())if(combo->findText("AV1 · NVENC")>=0){combo->setCurrentIndex(1);combo->setCurrentIndex(0);}
+            auto* codec=editor.findChild<QComboBox*>("exportCodec");QVERIFY(codec);
+            for(const auto& name:{QString("h264_nvenc"),QString("av1_nvenc"),QString("libx264")}) {
+                const int row=codec->findData(name);QVERIFY(row>=0);codec->setCurrentIndex(row);
+            }
             QTest::qWait(800);QCOMPARE(editor.graphBuildCount(),builds);for(const auto& row:painted)QVERIFY(row[1].toBool());
             if(playing)play->click();
         }
@@ -274,7 +392,7 @@ private slots:
         QVERIFY(editor.project().range.has_value());QCOMPARE(editor.project().range->start.value,30);QCOMPARE(editor.project().range->end.value,90);
         emit timeline->seek(30);QTRY_VERIFY_WITH_TIMEOUT(at(30),15000);editor.findChild<QListWidget*>("videoAssets")->setCurrentRow(0);editor.findChild<QPushButton*>("sourceMonitor")->click();QTRY_VERIFY_WITH_TIMEOUT(at(0),15000);
         for(int i=0;i<90;++i)QTest::keyClick(&editor,Qt::Key_Right);QTRY_VERIFY_WITH_TIMEOUT(at(90),15000);QTest::keyClick(&editor,Qt::Key_M);QCOMPARE(editor.project().markers.size(),size_t(5));
-        const auto clips=editor.project().clips;editor.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(editor.project().clips.size(),clips.size()+1);const auto c=editor.project().clips.back();QCOMPARE(c.track,Track::External);QCOMPARE(c.start.value,30);QCOMPARE(c.stream,p.assets.front().audioIndex());
+        const auto clips=editor.project().clips;editor.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(editor.project().clips.size(),clips.size()+1);const auto c=editor.project().clips.back();QVERIFY(!p.hasTrack(c.track));QCOMPARE(editor.project().trackOrder.size(),p.trackOrder.size()+1);QCOMPARE(editor.findChild<QComboBox*>("audioTarget")->currentData().toInt(),int(c.track));QCOMPARE(c.start.value,30);QCOMPARE(c.stream,p.assets.front().audioIndex());
         for(size_t i=0;i<clips.size();++i)QCOMPARE(editor.project().clips[i],clips[i]);
         QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project().clips,clips);
         editor.findChild<QComboBox*>("insertPlacement")->setCurrentIndex(1);editor.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(editor.project().clips.back().start,p.length());

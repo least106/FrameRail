@@ -126,25 +126,26 @@ private slots:
     void rangesAfterAutomaticTrackCleanup_data(){
         QTest::addColumn<bool>("reverse");
         QTest::addColumn<bool>("audio");
-        QTest::addColumn<int>("historyStep");
-        for(bool reverse:{false,true})for(bool audio:{false,true})for(int step=0;step<3;++step){
-            const auto name=QString("%1-%2-%3").arg(reverse?"base-to-added":"added-to-base",audio?"audio":"video",QStringList{"drop","undo","redo"}[step]);
-            QTest::newRow(qPrintable(name))<<reverse<<audio<<step;
+        QTest::addColumn<int>("historyStep");QTest::addColumn<bool>("withExternal");
+        for(bool withExternal:{true,false})for(bool reverse:{false,true})for(bool audio:{false,true})for(int step=0;step<3;++step){
+            const auto name=QString("%1-%2-%3-%4").arg(withExternal?"existing-A2":"no-A2",reverse?"base-to-added":"added-to-base",audio?"audio":"video",QStringList{"drop","undo","redo"}[step]);
+            QTest::newRow(qPrintable(name))<<reverse<<audio<<step<<withExternal;
         }
     }
     void rangesAfterAutomaticTrackCleanup(){
-        QFETCH(bool,reverse);QFETCH(bool,audio);QFETCH(int,historyStep);
+        QFETCH(bool,reverse);QFETCH(bool,audio);QFETCH(int,historyStep);QFETCH(bool,withExternal);
         auto p=Project::load(".deps/prototype/test-project.json");
         p.markers.clear();p.savedRanges.clear();p.range.reset();
         std::erase_if(p.clips,[](const auto& c){return c.track==Track::External||c.start.value!=0;});
+        if(!withExternal)p.removeEmptyTrack(Track::External);
         const auto original=std::find_if(p.clips.begin(),p.clips.end(),[](const auto& c){return c.track==Track::Video;})->id;
         p.insert(p.assets.front().id,{30},Track::Video,p.assets.front().audioIndex());
-        const auto added=p.clips.back().id;
+        const auto added=p.clips.back().id;const int addedVideo=int(p.clip(added).track),addedAudio=p.tracks[addedVideo].pairedAudio;
         p.move(reverse?added:original,{180});
         const auto video=reverse?original:added;
         const auto sound=std::find_if(p.clips.begin(),p.clips.end(),[&](const auto& c){return c.id!=video&&c.link==p.clip(video).link;})->id;
         const auto id=audio?sound:video;
-        const int source=int(p.clip(id).track),target=reverse?(audio?3:4):(audio?1:0);
+        const int source=int(p.clip(id).track),target=reverse?(audio?addedAudio:addedVideo):(audio?1:0);
         QTemporaryDir dir;const auto file=dir.filePath("project.json");p.save(file);
         Editor e;e.openProject(file);e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));
         auto* t=e.findChild<Timeline*>();
@@ -158,7 +159,7 @@ private slots:
         QVERIFY(t->viewport()->visibleRegion().contains(end));
         QTest::mouseMove(t->viewport(),end);
         QTest::mouseRelease(t->viewport(),Qt::LeftButton,Qt::NoModifier,end);
-        QCOMPARE(e.project().trackOrder.size(),size_t(3));
+        QCOMPARE(e.project().trackOrder.size(),size_t(withExternal?3:2));
         QVERIFY(!e.project().hasTrack(Track(source)));
         QCOMPARE(int(e.project().clip(id).track),target);
         const auto landed=e.project();
@@ -350,7 +351,7 @@ private slots:
         audio->setCurrentIndex(audio->count()-1);const int previousAudio=audio->currentData().toInt();target->setCurrentIndex(4);
         e.openProject(second);
         const QStringList labels=afterVideo<0?QStringList{"V1","A1","A2","A3","A4"}:afterVideo==4?QStringList{"V1","A1","A2","A3","V2"}:QStringList{"V1","A1","A2","V2","A3"};
-        QCOMPARE(target->count(),5);QCOMPARE(effects->menu()->actions().size(),5);QCOMPARE(audio->count(),afterVideo<0?4:3);
+        QCOMPARE(target->count(),5);QCOMPARE(effects->menu()->actions().size(),5);QCOMPARE(audio->count(),afterVideo<0?5:4);
         for(int t=0;t<5;++t){
             QCOMPARE(target->itemText(t),labels[t]);QCOMPARE(effects->menu()->actions()[t]->text(),labels[t]);
             const bool video=t==0||t==afterVideo;const int row=audio->findData(t);QCOMPARE(row<0,video);if(row>=0)QCOMPARE(audio->itemText(row),labels[t]);
@@ -358,12 +359,12 @@ private slots:
             QVERIFY(mute&&solo&&lock);QCOMPARE(mute->isHidden(),video);QCOMPARE(solo->isHidden(),video);QVERIFY(!lock->isHidden());QCOMPARE(lock->isChecked(),after.tracks[t].locked);
             QCOMPARE(e.findChild<QToolButton*>(QString("trackGainButton%1").arg(t))==nullptr,video);
         }
-        QCOMPARE(audio->currentData().toInt(),afterVideo==previousAudio?1:previousAudio);
+        QCOMPARE(audio->currentData().toInt(),afterVideo==previousAudio?-1:previousAudio);
         QCOMPARE(e.project(),after);QVERIFY(!e.windowTitle().startsWith("*"));
         target->setCurrentIndex(4);QCOMPARE(e.findChild<QDoubleSpinBox*>("trackGain")->isEnabled(),afterVideo!=4);
         QPointer<QToolButton> lock=e.findChild<QToolButton*>("track4锁");lock->click();QVERIFY(lock);QVERIFY(!e.project().tracks[4].locked);QCOMPARE(e.project().tracks[3],after.tracks[3]);
         auto* bin=e.findChild<QListWidget*>("videoAssets");bin->setCurrentRow(0);const int audioTrack=audio->currentData().toInt();
-        e.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(e.project().clips.size(),size_t(1));const auto& clip=e.project().clips.front();QCOMPARE(int(clip.track),audioTrack);QVERIFY(!e.project().asset(clip.asset).stream(clip.stream).video);
+        e.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(e.project().clips.size(),size_t(1));const auto& clip=e.project().clips.front();if(audioTrack>=0)QCOMPARE(int(clip.track),audioTrack);else {QCOMPARE(e.project().trackOrder.size(),after.trackOrder.size()+1);QCOMPARE(audio->currentData().toInt(),int(clip.track));}QVERIFY(!e.project().asset(clip.asset).stream(clip.stream).video);
     }
     void ordinarySelectionHasNoHistory(){
         Editor e;e.openProject(".deps/prototype/test-project.json");e.show();e.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&e));auto* t=e.findChild<Timeline*>();e.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(t,0,0);QCoreApplication::processEvents();const auto original=e.project().json(QDir::currentPath());

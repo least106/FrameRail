@@ -12,6 +12,8 @@
 #include <QToolButton>
 #include <QScrollBar>
 #include <QScrollArea>
+#include <QScreen>
+#include <QWindow>
 #include <cmath>
 
 using namespace cut;
@@ -21,12 +23,96 @@ double luminance(const QColor& c){
     return .2126*linear(c.redF())+.7152*linear(c.greenF())+.0722*linear(c.blueF());
 }
 double contrast(const QColor& a,const QColor& b){const double x=luminance(a),y=luminance(b);return (std::max(x,y)+.05)/(std::min(x,y)+.05);}
+// Use the real available screen and wait for native exposure/layout, including
+// after a resize. A visible QWidget can still be outside the desktop or clipped.
+bool showOnScreen(QWidget& window,QSize requested={1440,900}){
+    // Keep only the test window above desktop overlays. raise()/activation
+    // cannot put a normal window above another application's topmost window.
+    if(!window.windowFlags().testFlag(Qt::WindowStaysOnTopHint))window.setWindowFlag(Qt::WindowStaysOnTopHint);
+    window.ensurePolished();
+    const auto available=window.screen()->availableGeometry().adjusted(8,8,-8,-8);
+    window.resize(requested.boundedTo(available.size()-QSize(16,48)));
+    window.move(available.topLeft());window.show();window.raise();window.activateWindow();
+    if(!QTest::qWaitForWindowExposed(&window)||!QTest::qWaitForWindowActive(&window))return false;
+    const auto margins=window.windowHandle()->frameMargins();
+    window.resize(requested.boundedTo(available.marginsRemoved(margins).size()));
+    window.move(available.topLeft());
+    return QTest::qWaitFor([&]{return available.contains(window.frameGeometry());},2000);
+}
+void reveal(QWidget* widget){
+    for(auto* parent=widget->parentWidget();parent&&parent->window()==widget->window();parent=parent->parentWidget()){
+        if(auto* area=qobject_cast<QScrollArea*>(parent))area->ensureWidgetVisible(widget,8,8);
+        else if(auto* timeline=qobject_cast<Timeline*>(parent);timeline&&timeline->viewport()->isAncestorOf(widget)){
+            const QRect rect(widget->mapTo(timeline->viewport(),QPoint(0,0)),widget->size());
+            auto* bar=timeline->verticalScrollBar();
+            if(rect.bottom()>=timeline->viewport()->height())bar->setValue(bar->value()+rect.bottom()-timeline->viewport()->height()+8);
+            else if(rect.top()<0)bar->setValue(bar->value()+rect.top()-8);
+        }
+    }
+}
+bool fullyVisible(QWidget* widget){
+    if(!widget)return false;
+    // Native menus may cover the taskbar. They must fit the physical desktop;
+    // normal test windows stay within the available work area.
+    const auto desktop=widget->window()->windowType()==Qt::Popup?widget->screen()->geometry():widget->screen()->availableGeometry();
+    return widget->isVisible()&&widget->visibleRegion().contains(widget->rect())
+        &&desktop.contains(QRect(widget->mapToGlobal(QPoint(0,0)),widget->size()));
+}
+bool readyForMouse(QWidget* widget){
+    return widget&&QTest::qWaitFor([&]{reveal(widget);return fullyVisible(widget)
+        &&QApplication::widgetAt(widget->mapToGlobal(widget->rect().center()))==widget;},2000);
+}
+void mouseOnWindow(QWidget* widget,QTest::MouseAction action=QTest::MouseClick){
+    // Dispatch through the window: Qt must hit-test the child under the cursor.
+    auto* window=widget->window()->windowHandle();
+    QTest::mouseEvent(action,window,Qt::LeftButton,Qt::NoModifier,window->mapFromGlobal(widget->mapToGlobal(widget->rect().center())));
+}
+QJsonObject rectJson(const QRect& r){return {{"x",r.x()},{"y",r.y()},{"width",r.width()},{"height",r.height()}};}
+QJsonObject widgetJson(QWidget* widget){
+    if(!widget)return {{"null",true}};
+    return {{"class",widget->metaObject()->className()},{"name",widget->objectName()},
+        {"globalRect",rectJson(QRect(widget->mapToGlobal(QPoint(0,0)),widget->size()))},
+        {"visible",widget->isVisible()},{"enabled",widget->isEnabled()},
+        {"visibleRegion",rectJson(widget->visibleRegion().boundingRect())}};
+}
+void recordNumericHit(Editor& editor,NumberBox* box,const QString& phase){
+    const auto directory=qEnvironmentVariable("LOCALCUT_APPEARANCE_DIR",QDir::current().filePath(".deps/prototype/appearance"));
+    QDir().mkpath(directory);QJsonArray screens,buttons;
+    for(auto* screen:QGuiApplication::screens())screens.append(QJsonObject{{"name",screen->name()},
+        {"geometry",rectJson(screen->geometry())},{"available",rectJson(screen->availableGeometry())},
+        {"dpr",screen->devicePixelRatio()},{"logicalDpi",screen->logicalDotsPerInch()},{"physicalDpi",screen->physicalDotsPerInch()}});
+    for(bool increase:{true,false}){
+        auto* button=box->childAt(box->stepRect(increase).center());
+        const auto point=button?button->mapToGlobal(button->rect().center()):QPoint();
+        buttons.append(QJsonObject{{"increase",increase},{"paintRect",rectJson(box->stepRect(increase))},
+            {"button",widgetJson(button)},{"hit",widgetJson(QApplication::widgetAt(point))},
+            {"point",QJsonArray{point.x(),point.y()}}});
+    }
+    auto* area=editor.findChild<QScrollArea*>("propertiesScroll");
+    const auto prefix=directory+"/numeric-"+box->objectName()+"-"+phase;
+    editor.grab().save(prefix+"-window.png");
+    if(auto* screen=box->screen())screen->grabWindow(0).save(prefix+"-screen.png");
+    QFile file(prefix+".json");if(file.open(QIODevice::WriteOnly))file.write(QJsonDocument(QJsonObject{
+        {"control",widgetJson(box)},{"value",box->value()},{"minimum",box->minimum()},{"maximum",box->maximum()},{"activeWindow",widgetJson(QApplication::activeWindow())},{"window",widgetJson(&editor)},{"frameGeometry",rectJson(editor.frameGeometry())},
+        {"buttons",buttons},{"screens",screens},{"windowScreen",editor.screen()->name()},
+        {"dpr",editor.devicePixelRatioF()},{"scaleFactor",qEnvironmentVariable("QT_SCALE_FACTOR")},
+        {"style",QApplication::style()->objectName()},{"user",qEnvironmentVariable("USERNAME")},
+        {"verticalScroll",area?area->verticalScrollBar()->value():-1},{"horizontalScroll",area?area->horizontalScrollBar()->value():-1},
+        {"propertiesViewport",widgetJson(area?area->viewport():nullptr)}}).toJson());
+}
+struct NumericFailure {
+    Editor& editor;
+    QPointer<NumberBox> box;
+    ~NumericFailure(){
+        if(QTest::currentTestFailed()&&box)recordNumericHit(editor,box,"failure");
+    }
+};
 }
 class AppearanceTests final:public QObject {
     Q_OBJECT
 private slots:
     void checkboxPixels(){
-        Editor editor;editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
+        Editor editor;QVERIFY(showOnScreen(editor));
         for(auto* combo:editor.findChildren<QComboBox*>())if(combo->itemText(0)=="V1 视频")combo->setCurrentIndex(1);
         editor.findChild<QDialog*>("exportDialog")->show();const auto boxes=editor.findChildren<QCheckBox*>();QCOMPARE(boxes.size(),1);
         const auto directory=qEnvironmentVariable("LOCALCUT_APPEARANCE_DIR",QDir::current().filePath(".deps/prototype/appearance"));QVERIFY(QDir().mkpath(directory));
@@ -66,39 +152,83 @@ private slots:
         QFile file(directory+"/report.json");QVERIFY(file.open(QIODevice::WriteOnly));file.write(QJsonDocument(QJsonObject{{"style",QApplication::style()->objectName()},{"availableStyles",QJsonArray::fromStringList(QStyleFactory::keys())},{"dpr",editor.devicePixelRatioF()},{"states",records}}).toJson());
         if(!qEnvironmentVariableIsSet("LOCALCUT_APPEARANCE_BASELINE")){QVERIFY2(allVisible,"复选框的高对比可见像素不足；请检查状态截图。");QVERIFY2(allDistinct,"勾选与未勾选的实际图像相同。");}
     }
+    void numericMouseKeyboardAndBounds_data(){
+        QTest::addColumn<QSize>("windowSize");
+        QTest::newRow("normal")<<QSize(1440,900);
+        QTest::newRow("resized-scrolled")<<QSize(900,600);
+    }
     void numericMouseKeyboardAndBounds(){
-        Editor editor;editor.openProject(".deps/prototype/test-project.json");editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));auto* timeline=editor.findChild<Timeline*>();emit timeline->rangePicked(30,90);
+        QFETCH(QSize,windowSize);
+        Editor editor;editor.openProject(".deps/prototype/test-project.json");QVERIFY(showOnScreen(editor));QVERIFY(showOnScreen(editor,windowSize));auto* timeline=editor.findChild<Timeline*>();emit timeline->rangePicked(30,90);
+        NumericFailure diagnostics{editor};
         const auto boxes=editor.findChildren<QDoubleSpinBox*>();QVERIFY(boxes.size()>=9);const auto directory=qEnvironmentVariable("LOCALCUT_APPEARANCE_DIR",QDir::current().filePath(".deps/prototype/appearance"));QDir().mkpath(directory);
         std::vector<std::unique_ptr<QSignalBlocker>> blockers;std::vector<double> initial;
         for(auto* box:boxes){initial.push_back(box->value());blockers.push_back(std::make_unique<QSignalBlocker>(box));}
         for(auto* base:boxes){
-            auto* box=static_cast<NumberBox*>(base);const auto name=box->objectName();const int page=name.startsWith("crop")?1:name.startsWith("volume")||name=="trackGain"||name=="clipGain"?2:0;
+            auto* box=static_cast<NumberBox*>(base);diagnostics.box=box;const auto name=box->objectName();const int page=name.startsWith("crop")?1:name.startsWith("volume")||name=="trackGain"||name=="clipGain"?2:0;
             editor.findChild<QComboBox*>("effectChoice")->setCurrentIndex(page);
             for(auto* tool:editor.findChildren<QToolButton*>())if(tool->text()=="随时间变化"||tool->text()=="淡入 / 淡出")tool->setChecked(true);
-            box->setEnabled(true);box->setValue((box->minimum()+box->maximum())/2);QTest::qWait(30);
+            box->setEnabled(true);box->setValue((box->minimum()+box->maximum())/2);
             // Check the actual child under the painted button at global screen coordinates.
             auto* up=box->childAt(box->stepRect(true).center());auto* down=box->childAt(box->stepRect(false).center());QVERIFY(up&&down);QVERIFY(box->isVisible());
-            if(auto* area=editor.findChild<QScrollArea*>("propertiesScroll"))area->ensureWidgetVisible(box);QTest::qWait(30);
-            qInfo()<<name<<up->mapToGlobal(up->rect().center())<<editor.geometry();QCOMPARE(QApplication::widgetAt(up->mapToGlobal(up->rect().center())),up);QCOMPARE(QApplication::widgetAt(down->mapToGlobal(down->rect().center())),down);
-            auto value=box->value();QTest::mouseClick(up,Qt::LeftButton);QVERIFY(box->value()>value);value=box->value();QTest::mouseClick(down,Qt::LeftButton);QVERIFY(box->value()<value);
-            value=box->value();QTest::mousePress(up,Qt::LeftButton);QTest::qWait(600);QTest::mouseRelease(up,Qt::LeftButton);QVERIFY(box->value()>value+box->singleStep());
-            box->setValue(box->maximum());box->repaint();QVERIFY(!up->isEnabled());QVERIFY(down->isEnabled());QTest::mouseClick(down,Qt::LeftButton);QVERIFY(up->isEnabled());
-            box->setValue(box->minimum());box->repaint();QVERIFY(!down->isEnabled());QVERIFY(up->isEnabled());box->setFocus();QTest::keyClick(box,Qt::Key_Up);QVERIFY(box->value()>box->minimum());
+            const bool ready=readyForMouse(up)&&readyForMouse(down);
+            recordNumericHit(editor,box,QString::fromLatin1(QTest::currentDataTag()));QVERIFY2(ready,"Numeric buttons must be fully visible and globally hit-testable; see numeric diagnostics.");qInfo()<<name<<up->mapToGlobal(up->rect().center())<<editor.geometry();QCOMPARE(QApplication::widgetAt(up->mapToGlobal(up->rect().center())),up);QCOMPARE(QApplication::widgetAt(down->mapToGlobal(down->rect().center())),down);
+            auto value=box->value();mouseOnWindow(up);QVERIFY(box->value()>value);value=box->value();mouseOnWindow(down);QVERIFY(box->value()<value);
+            value=box->value();mouseOnWindow(up,QTest::MousePress);const bool repeated=QTest::qWaitFor([&]{return box->value()>value+box->singleStep();},1500);mouseOnWindow(up,QTest::MouseRelease);QVERIFY(repeated);QVERIFY(box->value()>value+box->singleStep());
+            box->setValue(box->maximum());box->repaint();QVERIFY(!up->isEnabled());QVERIFY(down->isEnabled());mouseOnWindow(up);QCOMPARE(box->value(),box->maximum());mouseOnWindow(down);QVERIFY(up->isEnabled());
+            box->setValue(box->minimum());box->repaint();QVERIFY(!down->isEnabled());QVERIFY(up->isEnabled());mouseOnWindow(down);QCOMPARE(box->value(),box->minimum());box->setFocus();QTest::keyClick(box,Qt::Key_Up);QVERIFY(box->value()>box->minimum());
+            value=box->value();box->setEnabled(false);mouseOnWindow(up);mouseOnWindow(down);QTest::keyClick(box,Qt::Key_Up);QCOMPARE(box->value(),value);box->setEnabled(true);
             if(box->decimals()==3){box->setValue(1.234);QCOMPARE(box->value(),1.234);}
             QVERIFY(box->grab().save(directory+"/numeric-"+name+".png"));
         }
         for(qsizetype i=0;i<boxes.size();++i)boxes[i]->setValue(initial[size_t(i)]);blockers.clear();
-        // Track-header volume uses the same hit-tested control.
-        editor.findChild<QScrollArea*>("workspaceScroll")->ensureWidgetVisible(editor.findChild<QToolButton*>("trackGainButton1"));editor.findChild<QToolButton*>("trackGainButton1")->click();auto* popup=editor.findChild<QDoubleSpinBox*>("trackGainPopup");QVERIFY(popup&&popup->isVisible());auto* numeric=static_cast<NumberBox*>(popup);auto* up=popup->childAt(numeric->stepRect(true).center());QTest::mouseClick(up,Qt::LeftButton);QVERIFY(editor.project().tracks[1].gain>1);QTest::keyClick(popup,Qt::Key_Escape);
+    }
+    void connectedNumericEdits(){
+        Editor editor;editor.openProject(".deps/prototype/test-project.json");QVERIFY(showOnScreen(editor,QSize(900,600)));
+        NumericFailure diagnostics{editor};
+        auto* timeline=editor.findChild<Timeline*>();
+        const auto audio=std::find_if(editor.project().clips.begin(),editor.project().clips.end(),[](const auto& c){return c.track==Track::Original;});
+        QVERIFY(audio!=editor.project().clips.end());const auto clipId=audio->id;
+        timeline->setSelected(clipId);emit timeline->selectedClip(clipId,int(Track::Original));emit timeline->rangePicked(30,90);
+        auto get=[&](const char* name){return static_cast<NumberBox*>(editor.findChild<QDoubleSpinBox*>(name));};
+        auto up=[](NumberBox* box){return box->childAt(box->stepRect(true).center());};
+        auto down=[](NumberBox* box){return box->childAt(box->stepRect(false).center());};
+        auto* track=get("trackGain");auto* clip=get("clipGain");auto* volume=get("volumeFirst");
+        for(auto* box:{track,clip}){
+            diagnostics.box=box;QVERIFY(box->isEnabled());QVERIFY(readyForMouse(up(box)));const auto value=box->value();mouseOnWindow(up(box));QCOMPARE(box->value(),value+box->singleStep());
+            const double gain=box==track?editor.project().tracks[1].gain:editor.project().clip(clipId).gain;
+            QVERIFY(std::abs(gain-amplitude(box->value()))<1e-9);
+        }
+        const auto before=editor.project().clip(clipId).effects;
+        diagnostics.box=volume;QVERIFY(readyForMouse(down(volume)));const auto oldVolume=volume->value();mouseOnWindow(down(volume));QCOMPARE(volume->value(),oldVolume-volume->singleStep());
+        QCOMPARE(editor.project().clip(clipId).effects,before);
+        QPushButton* apply=nullptr;for(auto* button:editor.findChildren<QPushButton*>())if(button->text()=="应用范围音量 / 淡入淡出")apply=button;
+        QVERIFY(apply);QVERIFY(readyForMouse(apply));mouseOnWindow(apply);
+        const auto& effects=editor.project().clip(clipId).effects;QCOMPARE(effects.size(),before.size()+1);
+        QCOMPARE(effects.back().kind,EffectKind::Volume);QVERIFY(std::abs(effects.back().first-amplitude(volume->value()))<1e-9);
+        // A real mouse click opens the track menu; edits stay connected to the model.
+        auto* gainButton=editor.findChild<QToolButton*>("trackGainButton1");QVERIFY(readyForMouse(gainButton));mouseOnWindow(gainButton);
+        auto* popup=get("trackGainPopup");QVERIFY(popup);diagnostics.box=popup;QVERIFY(readyForMouse(up(popup)));QVERIFY(readyForMouse(down(popup)));recordNumericHit(editor,popup,"connected");
+        auto value=popup->value();mouseOnWindow(up(popup));QCOMPARE(popup->value(),value+1);QVERIFY(std::abs(editor.project().tracks[1].gain-amplitude(popup->value()))<1e-9);
+        mouseOnWindow(down(popup));QCOMPARE(popup->value(),value);
+        mouseOnWindow(up(popup),QTest::MousePress);const bool repeated=QTest::qWaitFor([&]{return popup->value()>value+1;},1500);mouseOnWindow(up(popup),QTest::MouseRelease);QVERIFY(repeated);
+        QVERIFY(std::abs(editor.project().tracks[1].gain-amplitude(popup->value()))<1e-9);
+        popup->setValue(popup->maximum());popup->repaint();QVERIFY(!up(popup)->isEnabled());mouseOnWindow(up(popup));QCOMPARE(popup->value(),popup->maximum());
+        popup->setValue(popup->minimum());popup->repaint();QVERIFY(!down(popup)->isEnabled());mouseOnWindow(down(popup));QCOMPARE(popup->value(),popup->minimum());
+        popup->setFocus();QTest::keyClick(popup,Qt::Key_Up);QTest::keyClick(popup,Qt::Key_Return);QCOMPARE(popup->value(),popup->minimum()+1);
+        QVERIFY(std::abs(editor.project().tracks[1].gain-amplitude(popup->value()))<1e-9);
+        value=popup->value();popup->setEnabled(false);const auto gain=editor.project().tracks[1].gain;mouseOnWindow(up(popup));mouseOnWindow(down(popup));QTest::keyClick(popup,Qt::Key_Up);QCOMPARE(popup->value(),value);QCOMPARE(editor.project().tracks[1].gain,gain);popup->setEnabled(true);
+        QTest::keyClick(popup,Qt::Key_Escape);QTRY_VERIFY(!QApplication::activePopupWidget());
     }
     void dropdownsAndTools(){
-        Editor editor;editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
+        Editor editor;QVERIFY(showOnScreen(editor));
         const auto directory=qEnvironmentVariable("LOCALCUT_APPEARANCE_DIR",QDir::current().filePath(".deps/prototype/appearance"));QVERIFY(QDir().mkpath(directory));
         const auto combos=editor.findChildren<QComboBox*>();QCOMPARE(combos.size(),8);
         QImage sheet(1500,int(combos.size())*90+130,QImage::Format_RGB32);sheet.fill(QColor("#1b212b"));QPainter painter(&sheet);QFont font("Microsoft YaHei UI");font.setPixelSize(12);painter.setFont(font);painter.setPen(Qt::white);
         const QStringList states{"closed","hover","focus","open","disabled"};for(int s=0;s<states.size();++s)painter.drawText(230+s*245,25,states[s]);QJsonArray samples;int row=0;
         for(auto* box:combos){
-            auto* dialog=editor.findChild<QDialog*>("exportDialog");if(box->window()==dialog){dialog->show();dialog->activateWindow();QVERIFY(QTest::qWaitForWindowActive(dialog));}else{dialog->hide();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));}
+            auto* dialog=editor.findChild<QDialog*>("exportDialog");if(box->window()==dialog){QVERIFY(showOnScreen(*dialog,QSize(540,340)));}else{dialog->hide();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));}
+            reveal(box);QVERIFY(QTest::qWaitFor([&]{reveal(box);return fullyVisible(box);},2000));
             if(box->count()<2)box->addItems({"音频流 1","音频流 2"});QVERIFY(box->count()>1);
             painter.drawText(8,65+row*90,box->objectName().isEmpty()?box->currentText():box->objectName());
             auto* styled=static_cast<ComboBox*>(box);const QRect glyph(styled->arrowRect().center()-QPoint(6,5),QSize(12,10));
@@ -118,10 +248,10 @@ private slots:
             box->setEnabled(true);box->setCurrentIndex(0);box->setFocus();QTest::keyClick(box,Qt::Key_Down);QCOMPARE(box->currentIndex(),1);box->setCurrentIndex(0);++row;
         }
         editor.findChild<QDialog*>("exportDialog")->hide();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
-        auto* select=editor.findChild<QToolButton*>("selectTool");auto* razor=editor.findChild<QToolButton*>("razorTool");const auto off=razor->grab().toImage();QTest::mouseClick(razor,Qt::LeftButton);QVERIFY(razor->isChecked());QVERIFY(!select->isChecked());QVERIFY(!razor->icon().isNull());QVERIFY(!razor->toolTip().isEmpty());
+        auto* select=editor.findChild<QToolButton*>("selectTool");auto* razor=editor.findChild<QToolButton*>("razorTool");QVERIFY(readyForMouse(razor));const auto off=razor->grab().toImage();QTest::mouseClick(razor,Qt::LeftButton);QVERIFY(razor->isChecked());QVERIFY(!select->isChecked());QVERIFY(!razor->icon().isNull());QVERIFY(!razor->toolTip().isEmpty());
         const auto on=razor->grab().toImage();QVERIFY(off!=on);painter.drawImage(QRect(12,60+row*90,100,32),off);painter.drawImage(QRect(130,60+row*90,100,32),on);editor.findChild<Timeline*>()->setFocus();QTest::qWait(100);QTest::keyClick(editor.findChild<Timeline*>(),Qt::Key_Escape);QTRY_VERIFY(select->isChecked());
-        auto* tabs=editor.findChild<QTabWidget*>("assetTabs");auto* bar=tabs->findChild<QTabBar*>();const auto tabOff=bar->grab(bar->tabRect(1)).toImage();QTest::mouseClick(bar,Qt::LeftButton,Qt::NoModifier,bar->tabRect(1).center());QCOMPARE(tabs->currentIndex(),1);const auto tabOn=bar->grab(bar->tabRect(1)).toImage();QVERIFY(tabOff!=tabOn);painter.drawImage(QRect(260,60+row*90,95,32),tabOff);painter.drawImage(QRect(370,60+row*90,95,32),tabOn);
-        auto* scroll=editor.findChild<Timeline*>()->horizontalScrollBar();scroll->setRange(0,1000);scroll->setPageStep(100);scroll->setValue(0);const auto scrollBefore=scroll->grab().toImage();
+        auto* tabs=editor.findChild<QTabWidget*>("assetTabs");auto* bar=tabs->findChild<QTabBar*>();reveal(bar);QVERIFY(QTest::qWaitFor([&]{reveal(bar);return fullyVisible(bar);},2000));const auto tabOff=bar->grab(bar->tabRect(1)).toImage();QTest::mouseClick(bar,Qt::LeftButton,Qt::NoModifier,bar->tabRect(1).center());QCOMPARE(tabs->currentIndex(),1);const auto tabOn=bar->grab(bar->tabRect(1)).toImage();QVERIFY(tabOff!=tabOn);painter.drawImage(QRect(260,60+row*90,95,32),tabOff);painter.drawImage(QRect(370,60+row*90,95,32),tabOn);
+        auto* scroll=editor.findChild<Timeline*>()->horizontalScrollBar();scroll->setRange(0,1000);scroll->setPageStep(100);scroll->setValue(0);reveal(scroll);QVERIFY(QTest::qWaitFor([&]{reveal(scroll);return fullyVisible(scroll);},2000));const auto scrollBefore=scroll->grab().toImage();
         QTest::mousePress(scroll,Qt::LeftButton,Qt::NoModifier,{20,scroll->height()/2});QTest::mouseMove(scroll,{150,scroll->height()/2});QTest::mouseRelease(scroll,Qt::LeftButton,Qt::NoModifier,{150,scroll->height()/2});QVERIFY(scroll->value()>0);QVERIFY(scrollBefore!=scroll->grab().toImage());painter.drawImage(QRect(510,60+row*90,400,20),scrollBefore);painter.drawPixmap(QRect(950,60+row*90,400,20),scroll->grab());
         painter.end();QVERIFY(sheet.save(directory+"/controls.png"));QVERIFY(editor.grab().save(directory+"/controls-window.png"));
         QFile report(directory+"/controls.json");QVERIFY(report.open(QIODevice::WriteOnly));report.write(QJsonDocument(QJsonObject{{"style",QApplication::style()->objectName()},{"dpr",editor.devicePixelRatioF()},{"arrows",samples}}).toJson());

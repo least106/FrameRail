@@ -8,6 +8,7 @@
 #include <cstring>
 #include <QProcess>
 #include <QScrollArea>
+#include <QProgressBar>
 #include <cmath>
 using namespace cut;
 namespace {
@@ -115,7 +116,13 @@ private slots:
         targets[1]->trigger(); // V1 + A2; A1 must still be protected through its link.
         for(int locked:{1,2}){editor.findChild<QToolButton*>(QString("track%1锁").arg(locked))->click();const auto before=editor.project();split();QCOMPARE(editor.project(),before);editor.findChild<QToolButton*>(QString("track%1锁").arg(locked))->click();}
     }
+    void directRangesAndExport_data(){
+        QTest::addColumn<QString>("codec");
+        QTest::newRow("software-default")<<QString("libx264");
+        QTest::newRow("nvidia-h264")<<QString("h264_nvenc");
+    }
     void directRangesAndExport(){
+        QFETCH(QString,codec);
         auto p=Project::load(".deps/prototype/test-project.json");p.markers.clear();for(int f:{30,60,90,120,150})p.markers.push_back({QUuid::createUuid(),{f},{}});p.range.reset();p.savedRanges.clear();
         QTemporaryDir dir(QDir::current().filePath(".deps/prototype/direct-ui-XXXXXX"));QVERIFY(dir.isValid());const auto file=dir.filePath("project.json");p.save(file);
         Editor editor;editor.openProject(file);editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));auto* timeline=editor.findChild<Timeline*>();auto* surface=editor.findChild<VideoSurface*>();QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);
@@ -134,7 +141,48 @@ private slots:
         QTest::mouseClick(timeline->viewport(),Qt::RightButton,Qt::NoModifier,first);auto* menu=qobject_cast<QMenu*>(QApplication::activePopupWidget());QVERIFY(menu);QCOMPARE(*editor.project().range,(Range{{30},{90}}));
         QAction* exportAction=nullptr;for(auto* a:menu->actions())if(a->text()=="导出此段")exportAction=a;QVERIFY(exportAction);menu->hide();exportAction->trigger();
         auto* dialog=editor.findChild<QDialog*>("exportDialog");QVERIFY(dialog->isVisible());QVERIFY(editor.findChild<QLabel*>("exportSummary")->text().contains("[30, 90)"));QCOMPARE(*editor.project().range,(Range{{30},{90}}));
-        const auto output=dir.filePath("range.mkv");editor.findChild<QLineEdit*>("exportPath")->setText(output);auto* exporter=editor.findChild<Export*>();QVERIFY(exporter);QSignalSpy done(exporter,&Export::done);editor.findChild<QPushButton*>("startExport")->click();QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,90000);QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));QVERIFY(QFileInfo::exists(output));
+        auto* codecBox=editor.findChild<QComboBox*>("exportCodec");QVERIFY(codecBox);
+        QCOMPARE(codecBox->count(),3);QCOMPARE(codecBox->currentData().toString(),QString("libx264"));
+        QVERIFY(codecBox->findData("av1_nvenc")>=0);const int codecIndex=codecBox->findData(codec);QVERIFY(codecIndex>=0);
+        if(codec!="libx264")activate(codecBox,codecIndex);
+        const auto output=dir.filePath("range.mkv");editor.findChild<QLineEdit*>("exportPath")->setText(output);auto* exporter=editor.findChild<Export*>();QVERIFY(exporter);QSignalSpy done(exporter,&Export::done),stages(exporter,&Export::stageChanged);
+        bool invalidCompletion=false;
+        connect(exporter,&Export::stageChanged,&editor,[&](const QString& text){
+            if(text=="正在编码"||text=="正在校验") {
+                if(editor.findChild<QProgressBar*>("exportProgress")->value()==100||editor.findChild<QLabel*>("exportNotice")->text()!=text)invalidCompletion=true;
+            }
+        });
+        editor.findChild<QPushButton*>("startExport")->click();QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,90000);QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));QVERIFY(QFileInfo::exists(output));
+        QVERIFY(!invalidCompletion);QCOMPARE(editor.findChild<QProgressBar*>("exportProgress")->value(),100);
+        QVERIFY(editor.findChild<QLabel*>("exportNotice")->text().startsWith("导出完成"));
+        QStringList stageTexts;for(const auto& stage:stages)stageTexts<<stage[0].toString();
+        QVERIFY(stageTexts.contains("正在编码"));QVERIFY(stageTexts.contains("正在校验"));QVERIFY(QFileInfo::exists(exporter->diagnosticPath()));
+        // Exercise the ordinary export button without a benchmark override.
+        QFile diagnostic(exporter->diagnosticPath());QVERIFY(diagnostic.open(QIODevice::ReadOnly));
+        const auto trace=QJsonDocument::fromJson(diagnostic.readAll()).object();
+        QCOMPARE(trace["status"].toString(),QString("success"));
+        const auto settings=trace["settings"].toObject(),worker=trace["workerConfiguration"].toObject();
+        QCOMPARE(settings["vcodec"].toString(),codec);QCOMPARE(worker["vcodec"].toString(),codec);
+        QVERIFY(settings["requestedH264Threads"].isNull());
+        for(const auto& configured:{settings,worker}) {
+            QCOMPARE(configured["consumerThreads"].toInt(),2);QCOMPARE(configured["decoderThreads"].toInt(),2);QCOMPARE(configured["real_time"].toInt(),-2);
+            QCOMPARE(configured["videoEncoderThreads"].toInt(),codec=="libx264"?8:2);
+            QCOMPARE(configured["videoThreadProperty"].toString(),codec=="libx264"?QString("vthreads"):QString("threads"));
+            QCOMPARE(configured["qualityMode"].toString(),codec=="libx264"?QString("crf"):QString("cq"));
+            QCOMPARE(configured["quality"].toInt(),codec=="libx264"?18:20);
+            QCOMPARE(configured["preset"].toString(),codec=="libx264"?QString("fast"):QString("p5"));
+        }
+        const auto evidence=trace["encoderEvidence"].toObject();QVERIFY(evidence["available"].toBool());
+        if(codec=="libx264") {QCOMPARE(evidence["threads"].toInt(),8);QCOMPARE(evidence,exportH264Evidence(output));}
+        else {
+            QVERIFY(settings["requestedNvencSettings"].isNull());QCOMPARE(evidence["codec"].toString(),codec);
+            QVERIFY(evidence["codecOpenAtClose"].toBool());QVERIFY(evidence["acceptedSendCallsAtClose"].toInteger()>=60);
+            const auto actual=evidence["encoderOptionsAtClose"].toObject();
+            QCOMPARE(actual["cq"].toDouble(),20.0);QCOMPARE(actual["presetName"].toString(),QString("p5"));
+            QCOMPARE(actual["rcName"].toString(),QString("vbr"));QCOMPARE(actual["tuneName"].toString(),QString("hq"));
+            QCOMPARE(actual["multipassName"].toString(),QString("disabled"));
+            QVERIFY(!exportH264Evidence(output)["available"].toBool());
+        }
         QProcess probe;probe.start("ffprobe",{"-v","error","-select_streams","v:0","-count_frames","-show_entries","stream=nb_read_frames","-of","csv=p=0",output});QVERIFY(probe.waitForFinished(15000));QCOMPARE(probe.readAllStandardOutput().trimmed(),QByteArray("60"));
         QProcess compare;compare.start(QCoreApplication::applicationDirPath()+"/verify-export.exe",{file,output,"30","90",dir.filePath("comparison.json")});QVERIFY(compare.waitForFinished(30000));QVERIFY2(compare.exitCode()==0,compare.readAllStandardError().constData());
         dialog->reject();editor.activateWindow();timeline->setFocus();QTest::qWait(100);QVERIFY(QTest::qWaitForWindowActive(&editor));

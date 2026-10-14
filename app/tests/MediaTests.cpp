@@ -42,7 +42,7 @@ void pass(const char* text){std::printf("PASS: %s\n",text);std::fflush(stdout);}
 Project sequence(const QDir& dir,const QStringList& names)
 {
     Project p;int at=0;
-    for(const auto& name:names){auto a=probe(dir.filePath(name));p.assets.push_back(a);if(a.videoIndex()>=0){p.insert(a.id,{at},Track::Video,a.audioIndex());at=p.length().value;}else p.insert(a.id,{60},Track::External,a.audioIndex());}
+    for(const auto& name:names){auto a=probe(dir.filePath(name));p.assets.push_back(a);if(a.videoIndex()>=0){p.insert(a.id,{at},Track::Video,a.audioIndex());at=p.length().value;}else p.insert(a.id,{60},std::nullopt,a.audioIndex());}
     p.validate();return p;
 }
 PreviewFrame awaitFrame(Preview& preview,int position,int timeout=15000)
@@ -71,7 +71,7 @@ int main(int argc,char** argv)
             auto selectedGraph=projectGraph(selected);auto signal=audio(*selectedGraph,15);
             int crossings=0;for(size_t i=2;i<signal.size();i+=2)if(signal[i-2]<=0&&signal[i]>0)++crossings;
             require(crossings>=32&&crossings<=34,"选择第二音频流/44.1k 重采样错误，应为 990 Hz。");
-            Project audioOnly;audioOnly.assets.push_back(multi);audioOnly.insert(multi.id,{30},Track::External,2);auto audioOnlyGraph=projectGraph(audioOnly);
+            Project audioOnly;audioOnly.assets.push_back(multi);audioOnly.insert(multi.id,{30},std::nullopt,2);auto audioOnlyGraph=projectGraph(audioOnly);
             require(audioOnly.clips.size()==1&&rms(audio(*audioOnlyGraph,29))<1e-8,"仅音频插入改变了目标起点外的内容。");
             auto isolated=audio(*audioOnlyGraph,45);int isolatedCrossings=0;for(size_t i=2;i<isolated.size();i+=2)if(isolated[i-2]<=0&&isolated[i]>0)++isolatedCrossings;
             require(isolatedCrossings>=32&&isolatedCrossings<=34,"仅音频放置没有使用第二音频流。");
@@ -95,13 +95,27 @@ int main(int argc,char** argv)
             layers.selectRange({{30},{40}},{RangeScope::Track,layers.clip(upper).track,{},{}});layers.effect({RangeScope::Track,layers.clip(upper).track,{},{}},EffectKind::Crop,.1,.1);auto effect=projectGraph(layers);require(frame(*effect,30).pixelColor(30,30).blue()<8&&frame(*effect,40)==frame(*sourceB,10),"新增视频轨效果类型或边界错误。");layers.range.reset();
             layers.save(dir.filePath("layered-project.json"));pass("automatic tracks: upper video, lower recovery, linked audio sum and persisted export fixture");
         }
+        {
+            auto withoutExternal=sequence(dir,{"s1.mkv","s2.mkv"});
+            require(withoutExternal.trackOrder.size()==2&&!withoutExternal.hasTrack(Track::External),"视频放置不应预建外加音轨。");
+            auto legacy=withoutExternal;legacy.trackOrder.push_back(Track::External);
+            auto sparse=projectGraph(withoutExternal),withEmpty=projectGraph(legacy);
+            for(int at:{0,60,119,120,180,239}){
+                require(frame(*sparse,at)==frame(*withEmpty,at),"移除默认空音轨改变了画面。");
+                const auto a=audio(*sparse,at),b=audio(*withEmpty,at);double error=0;
+                for(size_t i=0;i<a.size();++i)error=std::max(error,std::abs(double(a[i]-b[i])));
+                require(error<.0001&&rms(a)>.001,"无 A2 工程的原音频缺失或变化。");
+            }
+            withoutExternal.save(dir.filePath("without-a2-project.json"));
+            pass("two-track project matches existing empty-A2 picture and PCM; no automatic track creation");
+        }
         for(bool reverse:{false,true}){
             Project returned;returned.assets={p.assets[0]};returned.insert(returned.assets[0].id,{0},Track::Video,1);
             const auto original=returned.clips.back().id;returned.insert(returned.assets[0].id,{0},Track::Video,1);
-            const auto added=returned.clips.back().id,moving=reverse?original:added;returned.remove(reverse?added:original);
+            const auto added=returned.clips.back().id,moving=reverse?original:added;const auto addedVideo=returned.clip(added).track;const auto addedAudio=Track(returned.tracks[int(addedVideo)].pairedAudio);returned.remove(reverse?added:original);
             returned.range=Range{{30},{60}};returned.effect(returned.clip(moving).track,moving,EffectKind::Crop,.1,.1);returned.range.reset();
             for(auto& c:returned.clips)if(!returned.isVideo(c.track))c.gain=.5;
-            auto before=projectGraph(returned);returned.move(moving,{0},reverse?Track(4):Track::Video);require(!returned.hasTrack(reverse?Track(0):Track(4))&&!returned.hasTrack(reverse?Track(1):Track(3)),"拖回未自动清理空轨。");
+            auto before=projectGraph(returned);returned.move(moving,{0},reverse?addedVideo:Track::Video);require(!returned.hasTrack(reverse?Track::Video:addedVideo)&&!returned.hasTrack(reverse?Track::Original:addedAudio),"拖回未自动清理空轨。");
             auto after=projectGraph(returned);
             for(int at:{0,29,30,59,60,119}){
                 require(frame(*before,at)==frame(*after,at),QString("跨轨拖回改变源帧或效果边界：%1").arg(at));

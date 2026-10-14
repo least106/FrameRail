@@ -65,3 +65,6 @@ Desktop.ini
 
 # Local development notes and review records
 /.chat/
+
+# Per-export diagnostics contain private project snapshots and source paths
+.localcut-exports/

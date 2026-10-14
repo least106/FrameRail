@@ -61,7 +61,8 @@ void Timeline::scrollBy(int pixels){autoScroll_=true;horizontalScrollBar()->setV
 void Timeline::resumeFollow(){follow_=true;scrollBy(int(xAt(targetPosition_)-(header+48)));emit followChanged(true);}
 void Timeline::setSelected(ClipId id){selected_=id;if(project_&&!id.isNull())setCurrentTrack(int(project_->clip(id).track));viewport()->update();}
 void Timeline::zoom(double factor){scale_=std::clamp(scale_*factor,.05,24.0);scrollRange();viewport()->update();}
-void Timeline::scrollRange(){int length=project_?project_->length().value:0;if(project_)for(const auto& m:project_->markers)length=std::max(length,m.position.value);autoScroll_=true;horizontalScrollBar()->setRange(0,std::max(0,int(std::max(240,length+60)*scale_)-viewport()->width()+header));horizontalScrollBar()->setPageStep(viewport()->width()-header);autoScroll_=false;verticalScrollBar()->setRange(0,std::max(0,ruler+(project_?int(project_->trackOrder.size()):3)*lane+int(rangeStripRect().height())-viewport()->height()));verticalScrollBar()->setPageStep(viewport()->height()-ruler);}
+// Leave room below the last track for a new-audio drop, even in a tall timeline.
+void Timeline::scrollRange(){int length=project_?project_->length().value:0;if(project_)for(const auto& m:project_->markers)length=std::max(length,m.position.value);autoScroll_=true;horizontalScrollBar()->setRange(0,std::max(0,int(std::max(240,length+60)*scale_)-viewport()->width()+header));horizontalScrollBar()->setPageStep(viewport()->width()-header);autoScroll_=false;verticalScrollBar()->setRange(0,std::max(0,ruler+(project_?int(project_->trackOrder.size()):2)*lane+int(rangeStripRect().height())+42-viewport()->height()));verticalScrollBar()->setPageStep(viewport()->height()-ruler);}
 
 void Timeline::resizeEvent(QResizeEvent* event){QAbstractScrollArea::resizeEvent(event);scrollRange();layoutTrackControls();}
 int Timeline::frameAt(double x)const{return std::max(0,int(std::round((x-header+horizontalScrollBar()->value())/scale_)));}
@@ -248,13 +249,36 @@ void Timeline::wheelEvent(QWheelEvent* e){
     else {const auto d=e->pixelDelta().isNull()?e->angleDelta()/2:e->pixelDelta();horizontalScrollBar()->setValue(horizontalScrollBar()->value()-(d.x()?d.x():d.y()));}e->accept();
 }
 void Timeline::dragEnterEvent(QDragEnterEvent* e){if(e->mimeData()->hasFormat("application/x-localcut-asset"))e->acceptProposedAction();}
+int Timeline::assetDropTrack(const QPointF& point)const {
+    if(!project_||point.x()<header||point.y()<ruler||!viewport()->rect().contains(point.toPoint()))return -2;
+    const int track=trackAt(point);if(track>=0)return track;
+    double bottom=ruler;
+    for(auto id:project_->trackOrder)bottom=std::max(bottom,trackRect(int(id)).bottom());
+    if(currentTrack_>=0)bottom=std::max(bottom,rangeStripRect().bottom());
+    return point.y()>=bottom?-1:-2;
+}
 void Timeline::dragMoveEvent(QDragMoveEvent* e){
     if(!project_||!e->mimeData()->hasFormat("application/x-localcut-asset"))return;
-    placement_.reset();const int t=trackAt(e->position());if(t<0){e->ignore();return;}
-    try{const auto id=QUuid(QString::fromUtf8(e->mimeData()->data("application/x-localcut-asset")));placement_=project_->planInsert(id,{snap(frameAt(e->position().x()),t)},Track(t),audioChoices_.value(id,project_->asset(id).audioIndex()));e->acceptProposedAction();}catch(const std::exception&){e->ignore();}viewport()->update();
+    placement_.reset();const int t=assetDropTrack(e->position());
+    e->ignore();
+    if(t>=-1)try{
+        const auto id=QUuid(QString::fromUtf8(e->mimeData()->data("application/x-localcut-asset")));
+        placement_=project_->planInsert(id,{snap(frameAt(e->position().x()),t)},t<0?std::nullopt:std::optional<Track>{Track(t)},audioChoices_.value(id,project_->asset(id).audioIndex()));
+        e->acceptProposedAction();
+    }catch(const std::exception&){}
+    viewport()->update();
 }
 void Timeline::dragLeaveEvent(QDragLeaveEvent* e){placement_.reset();viewport()->update();e->accept();}
-void Timeline::dropEvent(QDropEvent* e){placement_.reset();if(e->mimeData()->hasFormat("application/x-localcut-asset")){const int t=trackAt(e->position());if(t>=0){emit assetDropped(QUuid(QString::fromUtf8(e->mimeData()->data("application/x-localcut-asset"))),snap(frameAt(e->position().x()),t),t);e->acceptProposedAction();}}viewport()->update();}
+void Timeline::dropEvent(QDropEvent* e){
+    placement_.reset();e->ignore();const int t=assetDropTrack(e->position());
+    if(project_&&t>=-1&&e->mimeData()->hasFormat("application/x-localcut-asset"))try{
+        const auto id=QUuid(QString::fromUtf8(e->mimeData()->data("application/x-localcut-asset")));
+        const int at=snap(frameAt(e->position().x()),t);
+        project_->planInsert(id,{at},t<0?std::nullopt:std::optional<Track>{Track(t)},audioChoices_.value(id,project_->asset(id).audioIndex()));
+        emit assetDropped(id,at,t);e->acceptProposedAction();
+    }catch(const std::exception& error){emit interactionRejected(QString::fromUtf8(error.what()));}
+    viewport()->update();
+}
 void Timeline::updatePlacement(){
     placement_.reset();placementIssue_.clear();if(!project_||!dragging_)return;
     try{

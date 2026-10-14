@@ -53,7 +53,7 @@ void checkTarget(const RangeTarget& target, const Project& project) {
 }
 Track reserveTrack(Placement& plan,const TrackState& state){
     int slot=int(plan.tracks.size());
-    for(int i=3;i<int(plan.tracks.size());++i)if(std::find(plan.order.begin(),plan.order.end(),Track(i))==plan.order.end()){
+    for(int i=state.video?3:2;i<int(plan.tracks.size());++i)if(std::find(plan.order.begin(),plan.order.end(),Track(i))==plan.order.end()){
         if(slot==int(plan.tracks.size()))slot=i;
         if(plan.tracks[i].video==state.video){slot=i;break;}
     }
@@ -368,12 +368,14 @@ Placement Project::place(Placement plan) const {
     }
     return plan;
 }
-Placement Project::planInsert(const AssetId& id,Frame at,Track target,int audioStream)const {
-    const auto& a=asset(id);const bool video=isVideo(target);require(!tracks[index(target)].locked,"轨道已锁定。");
-    Placement plan{tracks,{},trackOrder};Clip c;c.asset=id;c.track=target;c.start=at;c.duration=floorFrame(a.duration);c.stream=video?a.videoIndex():audioStream;
+Placement Project::planInsert(const AssetId& id,Frame at,std::optional<Track> target,int audioStream)const {
+    const auto& a=asset(id);const bool video=target&&isVideo(*target);
+    if(target)require(!tracks[index(*target)].locked,"轨道已锁定。");
+    Placement plan{tracks,{},trackOrder};Clip c;c.asset=id;c.start=at;c.duration=floorFrame(a.duration);c.stream=video?a.videoIndex():audioStream;
     require(c.stream>=0&&a.stream(c.stream).video==video,"素材不含选定类型的流。");
+    c.track=target?*target:reserveTrack(plan,{});
     if(video&&audioStream>=0){
-        require(!a.stream(audioStream).video,"选定流不是音频。");const int audio=index(reserveAudio(plan,target));
+        require(!a.stream(audioStream).video,"选定流不是音频。");const int audio=index(reserveAudio(plan,*target));
         require(!plan.tracks[audio].locked,"轨道已锁定。");c.link=QUuid::createUuid();auto sound=c;sound.id=QUuid::createUuid();sound.track=Track(audio);sound.stream=audioStream;plan.clips.push_back(sound);
     }
     plan.clips.push_back(c);return place(std::move(plan));
@@ -423,8 +425,10 @@ Placement Project::planMove(const ClipId& id,Frame at,std::optional<Track> targe
     }
     return plan;
 }
-void Project::insert(const AssetId& id,Frame at,Track target,int audioStream) {
-    auto plan=planInsert(id,at,target,audioStream);auto next=*this;next.tracks=std::move(plan.tracks);next.trackOrder=std::move(plan.order);next.clips.insert(next.clips.end(),plan.clips.begin(),plan.clips.end());next.validate();tracks=std::move(next.tracks);trackOrder=std::move(next.trackOrder);clips=std::move(next.clips);
+ClipId Project::insert(const AssetId& id,Frame at,std::optional<Track> target,int audioStream) {
+    auto plan=planInsert(id,at,target,audioStream);const auto inserted=plan.clips.back().id;
+    auto next=*this;next.tracks=std::move(plan.tracks);next.trackOrder=std::move(plan.order);next.clips.insert(next.clips.end(),plan.clips.begin(),plan.clips.end());next.validate();tracks=std::move(next.tracks);trackOrder=std::move(next.trackOrder);clips=std::move(next.clips);
+    return inserted;
 }
 void Project::move(const ClipId& id,Frame at,std::optional<Track> target) {
     auto plan=planMove(id,at,target);auto next=*this;next.tracks=std::move(plan.tracks);next.trackOrder=std::move(plan.order);for(auto& c:plan.clips){

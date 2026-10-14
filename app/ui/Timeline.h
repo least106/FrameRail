@@ -98,6 +98,7 @@ private:
     void layoutTrackControls();
     void rebuildRangeLayout();
     int trackAt(const QPointF& point)const;
+    int assetDropTrack(const QPointF& point)const; // -1: new audio; -2: invalid area.
     int lineAt(const QPointF& point)const;
     double lineY(int row)const;
     void updatePlacement();

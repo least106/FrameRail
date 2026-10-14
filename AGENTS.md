@@ -54,3 +54,25 @@
 - docs 只维护 README.md（能力、问题、最新验证、下一项任务）、操作说明.md、开发环境.md。就地更新，不为每轮新增规划、整改记录、验证流水账或历史副本。已提交旧文档从 Git 查阅。临时方案、审查详情与排查过程按需存入被 Git 忽略的 .chat/，采用 YYYY-MM-DD-主题.md，同一主题尽量就地更新，不要求每轮新增。有效结论、未解决问题与长期约定必须同步到正式文档或本文，不能只留在 .chat；原始测试输出和生成物放 .deps/。
 - 状态明确区分已实现、已验证、未解决和待做。只规划下一项可交付任务，未决需求简要保留，不展开多阶段远期计划。代码与文档一起提交，审查发现必须进入项目现状，修复后同步关闭。
 - 开发方负责相关回归与缺陷审查，不要求用户频繁源码审查。只能请用户判断具体、无法通过现有检查回答的体验问题；未试用不等于通过。源码可读性重构暂缓到所需功能实现后再考虑。
+
+## 独立 RDP 测试执行
+
+- 用户工作桌面不得运行会抢鼠标、主动激活窗口或实际播放音频的测试。真实桌面交互测试统一在独立 RDP 会话中运行，不限定 FrameRaiTest 账号，允许同一账号的另一个会话。用 Windows WTS 的 Active 状态（State=0）、RDP 协议（Protocol=2）和有效用户 SID 判断，不依赖用户名或 RDP-* 会话名称；始终排除调度来源会话、当前控制台和 Session 0。会话不可用时报告受阻，不退回主桌面执行。不依赖交互桌面且确认静音的构建、静态分析和模型检查可在当前会话执行。
+- 本机入口仍为 E:\FrameRaiTest\Invoke-Tests.ps1，复用已注册、最低权限的交互式计划任务 FrameRai-IsolatedTests，不自动修改任务注册或账号。唯一合格会话自动选择；多个候选时通过 -SessionId 或 -User（账号或 SID）明确筛选，指定参数也不能绕过隔离条件。-ListSessions 只读列出会话，不启动任务。任务使用已登录账号的交互令牌，不传入或记录密码，不为运行测试提权。安装位置和部署说明见 [开发环境](docs/开发环境.md)。
+- 从主桌面终端调用以下入口；Probe 检查任务身份、会话、Default 输入桌面和返回通道，不保证截图非黑或 GUI 测试通过。Smoke 运行媒体、模型和范围显示三组，Full 运行当前部署的十组。按改动选择验证范围，Full 不包含完整样式/DPI矩阵或长片性能验收。本机另有 Appearance（外观 + 编辑器）、AppearanceMatrix（四种样式 × 三档进程缩放）和 AppearanceDiagnostic（数值控件诊断）入口，见开发环境。
+
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File E:\FrameRaiTest\Invoke-Tests.ps1 -ListSessions
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File E:\FrameRaiTest\Invoke-Tests.ps1 -Mode Probe
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File E:\FrameRaiTest\Invoke-Tests.ps1 -Mode Smoke
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File E:\FrameRaiTest\Invoke-Tests.ps1 -Mode Full
+~~~
+
+- 调度逻辑维护于仓库 scripts/Invoke-IsolatedTests.ps1、Run-IsolatedTestJob.ps1、Run-IsolatedTestSuite.ps1 与 Test-Session.ps1，本机入口调用部署的副本。执行端必须收到调度器绑定的任务 ID、来源/目标会话及用户 SID，执行端启动时及每个子测试启动前重新核对实际身份和 WTS 状态；直接运行 Appearance、Export 或 Suite 而缺少该上下文会拒绝，不默认使用当前会话。
+- 当前入口运行复制的程序快照，不会自动构建或同步源码。测试前确认二进制对应本次改动；需要更新时先完成构建，确认测试停止，再同步所需 EXE、DLL、脚本与配套资源，记录提交号及未提交改动/产物校验信息。不要复制带开发目录绝对路径的 CTest 配置；不要把旧快照的通过结果归给新代码。
+- 测试素材及输出使用独立目录；复用的运行库不在测试期间构建或升级。测试脚本使用进程级 SDL_AUDIODRIVER=dummy，保留 PCM 与音画对照检查；不通过静音工程音轨来避免噪声。物理声音设备与本地显示器性能另行验收。
+- 调用完成后检查进程退出码及 `E:\FrameRaiTest\.jobs\<任务ID>\result.json`，并核对执行账号、会话和本次任务 ID。0 表示成功，非零表示失败；output.txt 为汇总输出，测试明细在独立目录 .deps/logs。计划任务成功启动不等于测试通过，已知失败不得忽略或改报通过。
+- 并发请求会被拒绝。入口默认等待 1800 秒，可用 -TimeoutSeconds 调整；等待超时不会取消远程测试，应检查任务及进程状态，不能立即重复启动。Smoke / Full 尚无逐测试进程超时保障；新增的外观入口每个进程默认限时 120 秒，超时记录 124 并终止本次测试进程，保留日志。不得把该保障归给其他入口。
+- 测试不得自行安装软件、修改系统设置或弹出提权对话框；保留最低权限交互令牌。运行前确认依赖可用、输出目录可写；权限不足时返回具体路径或操作的失败原因。环境安装、任务注册和必要权限准备单独处理，不为通过测试自动提升账号为管理员或关闭 UAC。
+- 更换测试账号或连接后，重新记录实际用户/SID、会话、桌面与 CPU Sets 等条件。既往 FrameRaiTest 的验证只代表当时环境，不能直接归给新账号或将其性能数字混为同一基线。
+- 不把密码写入 AGENTS.md、脚本、日志或过程记录。过程排查按需存 .chat，实际验证结论与未解决问题同步到 docs/README.md。本机部署文件不随 Git 克隆，换环境须先检查入口是否存在，再按开发文档准备。

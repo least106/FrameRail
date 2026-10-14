@@ -68,6 +68,7 @@ private:
     void showTrackMenu(int track,QPoint at);
     void splitAtMarker(QUuid id);
     void insertAsset(bool audioOnly);
+    void placeAsset(AssetId id, Frame at, std::optional<Track> target);
     void refresh(bool rebuild=true);
     void rebuild();
     void stopPreview(const QString& message);
