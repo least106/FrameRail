@@ -195,10 +195,11 @@ static int renderImpl(const QStringList& args)
     std::unique_ptr<NvencEvidence> nvencEvidence; // Declared before the consumer: survives its teardown.
     Mlt::Consumer consumer(graph->profile,"avformat",output.toUtf8().constData());
     require(consumer.is_valid(),"MLT avformat 导出插件不可用。");
-    consumer.set("vcodec",codec.toUtf8().constData());consumer.set("acodec","aac");
-    consumer.set("ab","192k");consumer.set("pix_fmt","yuv420p");consumer.set("f",settings.muxer.toUtf8().constData());
+    consumer.set("vcodec",codec.toUtf8().constData());consumer.set("acodec",settings.audioCodec.toUtf8().constData());
+    consumer.set("ab",settings.audioBitrate);consumer.set("pix_fmt","yuv420p");consumer.set("f",settings.muxer.toUtf8().constData());
     if(!settings.muxFlags.isEmpty())consumer.set("movflags",settings.muxFlags.toUtf8().constData());
-    consumer.set("ar",48000);consumer.set("ac",2);consumer.set("channels",2);consumer.set("frequency",48000);
+    consumer.set("ar",settings.sampleRate);consumer.set("ac",settings.channels);
+    consumer.set("channels",settings.channels);consumer.set("frequency",settings.sampleRate);
     consumer.set("color_primaries",1);consumer.set("color_trc",1);consumer.set("colorspace",709);
     consumer.set("color_range","tv");
     consumer.set("real_time",-2);consumer.set("threads",2);consumer.set("terminate_on_pause",1);
@@ -214,6 +215,8 @@ static int renderImpl(const QStringList& args)
     }
     auto workerConfiguration=settings.json();
     const QJsonObject actualConfiguration{{"vcodec",codec},
+        {"acodec",QString::fromUtf8(consumer.get("acodec"))},{"audioBitrate",consumer.get_int("ab")},
+        {"sampleRate",consumer.get_int("frequency")},{"channels",consumer.get_int("channels")},
         {"muxer",QString::fromUtf8(consumer.get("f"))},
         {"muxFlags",settings.container==ExportContainer::Mp4?QJsonValue(QString::fromUtf8(consumer.get("movflags"))):QJsonValue(QJsonValue::Null)},
         {"consumerThreads",consumer.get_int("threads")},
@@ -228,7 +231,8 @@ static int renderImpl(const QStringList& args)
         {"nvencMultipass",codec=="h264_nvenc"?QJsonValue(QString::fromUtf8(consumer.get("multipass"))):QJsonValue(QJsonValue::Null)}};
     for(auto it=actualConfiguration.begin();it!=actualConfiguration.end();++it)workerConfiguration[it.key()]=it.value();
     exportDetail("workerConfiguration",workerConfiguration);
-    require(workerConfiguration==settings.json(),"导出 consumer 实际配置与任务快照不符。");
+    require(workerConfiguration==settings.json()&&consumer.get_int("ar")==settings.sampleRate&&
+        consumer.get_int("ac")==settings.channels,"导出 consumer 实际配置与任务快照不符。");
     ProgressContext progress{start,end-start,-1};
     std::unique_ptr<Mlt::Event> listener(consumer.listen("consumer-frame-show",&progress,&rendered));
     require(listener&&listener->is_valid(),"导出进度回调不可用。");

@@ -55,6 +55,11 @@ class ExportTests final : public QObject {
         QFile file(path);if(!file.open(QIODevice::ReadOnly))return {};
         return QJsonDocument::fromJson(file.readAll()).object();
     }
+    void assertAudioConfiguration(const QJsonObject& value) {
+        QCOMPARE(value["acodec"].toString(),QString("aac"));
+        QCOMPARE(value["audioBitrate"].toInt(),320000);
+        QCOMPARE(value["sampleRate"].toInt(),48000);QCOMPARE(value["channels"].toInt(),2);
+    }
     void traceValid(const QJsonObject& result,const QString& status) {
         QCOMPARE(result["status"].toString(),status);QVERIFY(!result["taskId"].toString().isEmpty());
         QVERIFY(result["activePhase"].toString().isEmpty());QVERIFY(!result["project"].toObject().isEmpty());
@@ -87,13 +92,14 @@ private slots:
         if(requested)QCOMPARE(settings["requestedH264Threads"].toInt(),requested);
         else QVERIFY(settings["requestedH264Threads"].isNull());
         for(const auto& configuration:{settings,actual}) {
+            assertAudioConfiguration(configuration);
             QCOMPARE(configuration["consumerThreads"].toInt(),2);
             QCOMPARE(configuration["decoderThreads"].toInt(),2);
             QCOMPARE(configuration["real_time"].toInt(),-2);
             QCOMPARE(configuration["videoEncoderThreads"].toInt(),expected);
             QCOMPARE(configuration["videoThreadProperty"].toString(),QString("vthreads"));
         }
-        QCOMPARE(settings["quality"].toInt(),18);QCOMPARE(settings["audioBitrate"].toInt(),192000);
+        QCOMPARE(settings["quality"].toInt(),18);
         QCOMPARE(settings["preset"].toString(),QString("fast"));
         const auto evidence=result["encoderEvidence"].toObject();
         QVERIFY2(evidence["available"].toBool(),qPrintable(evidence["reason"].toString()));
@@ -123,6 +129,7 @@ private slots:
         QCOMPARE(settings["requestedNvencSettings"].isObject(),explicitOptions);
         QVERIFY(settings["requestedH264Threads"].isNull());
         for(const auto& configuration:{settings,worker}) {
+            assertAudioConfiguration(configuration);
             QCOMPARE(configuration["vcodec"].toString(),QString("h264_nvenc"));
             QCOMPARE(configuration["consumerThreads"].toInt(),2);QCOMPARE(configuration["decoderThreads"].toInt(),2);
             QCOMPARE(configuration["real_time"].toInt(),-2);QCOMPARE(configuration["videoThreadProperty"].toString(),QString("threads"));
@@ -165,6 +172,7 @@ private slots:
         QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));
         const auto result=report(task.diagnosticPath());traceValid(result,"success");
         auto settings=result["settings"].toObject();QCOMPARE(settings,initial);
+        assertAudioConfiguration(settings);assertAudioConfiguration(result["workerConfiguration"].toObject());
         QCOMPARE(settings["requestedQuality"].toString(),chosen);QCOMPARE(settings["qualityLevel"].toString(),chosen);
         QCOMPARE(settings["configurationSource"].toString(),QString("product-quality"));
         QVERIFY(settings["requestedH264Threads"].isNull());QVERIFY(settings["requestedNvencSettings"].isNull());
@@ -206,6 +214,7 @@ private slots:
         QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));
         const auto result=report(task.diagnosticPath());traceValid(result,"success");
         auto settings=result["settings"].toObject();
+        assertAudioConfiguration(settings);assertAudioConfiguration(result["workerConfiguration"].toObject());
         QCOMPARE(settings["vcodec"].toString(),QString("av1_nvenc"));
         QCOMPARE(settings["qualityMode"].toString(),QString("cq"));QCOMPARE(settings["quality"].toInt(),20);
         QCOMPARE(settings["preset"].toString(),QString("p4"));QCOMPARE(settings["videoEncoderThreads"].toInt(),2);
@@ -240,6 +249,27 @@ private slots:
         for(const int value:{22,24})
             QVERIFY_EXCEPTION_THROWN(task.start(project(),file,{{0},{3}},"h264_nvenc",std::nullopt,NvencSettings{value,"p5"}),std::runtime_error);
         QVERIFY(!task.running());QVERIFY(task.diagnosticPath().isEmpty());clean(dir);
+    }
+    void resolvedAudioConfiguration_data() {
+        QTest::addColumn<QString>("codec");QTest::addColumn<int>("qualityValue");QTest::addColumn<int>("containerValue");
+        for(const auto& codec:{QString("libx264"),QString("h264_nvenc"),QString("av1_nvenc")})
+            for(const auto container:{ExportContainer::Mkv,ExportContainer::Mp4})
+                for(const int qualityValue:{-1,0,1,2}) {
+                    if(codec=="av1_nvenc"&&(container!=ExportContainer::Mkv||qualityValue!=-1))continue;
+                    const auto label=qualityValue<0?QString("default"):h264QualityName(static_cast<H264Quality>(qualityValue));
+                    const auto name=codec+"-"+exportContainerName(container)+"-"+label;
+                    QTest::newRow(qPrintable(name)) << codec << qualityValue << int(container);
+                }
+    }
+    void resolvedAudioConfiguration() {
+        QFETCH(QString,codec);QFETCH(int,qualityValue);QFETCH(int,containerValue);
+        std::optional<H264Quality> quality;
+        if(qualityValue>=0)quality=static_cast<H264Quality>(qualityValue);
+        const auto settings=resolveExportSettings(codec,std::nullopt,std::nullopt,quality,static_cast<ExportContainer>(containerValue));
+        QCOMPARE(settings.audioCodec,QString("aac"));QCOMPARE(settings.audioBitrate,320000);
+        QCOMPARE(settings.sampleRate,48000);QCOMPARE(settings.channels,2);
+        const auto snapshot=settings.json();assertAudioConfiguration(snapshot);
+        QCOMPARE(exportSettingsFromJson(snapshot).json(),snapshot);
     }
     void resolvedConfigurationValidation() {
         const auto normal=resolveExportSettings("libx264").json();
@@ -370,6 +400,21 @@ private slots:
         QTest::newRow("resolved-missing-faststart") << QString("libx264") << QStringList{"--resolved-config",QString::fromUtf8(QJsonDocument(mp4Config).toJson(QJsonDocument::Compact))};
         auto changed=resolveExportSettings("libx264").json();changed["quality"]=22;
         QTest::newRow("resolved-tampered-quality") << QString("libx264") << QStringList{"--resolved-config",QString::fromUtf8(QJsonDocument(changed).toJson(QJsonDocument::Compact))};
+        const auto normal=resolveExportSettings("libx264").json();
+        const QJsonObject alteredAudio{{"acodec","pcm_s16le"},{"audioBitrate",192000},{"sampleRate",44100},{"channels",1}};
+        for(auto it=alteredAudio.begin();it!=alteredAudio.end();++it) {
+            auto invalid=normal;invalid[it.key()]=it.value();
+            QTest::newRow(qPrintable("resolved-tampered-"+it.key())) << QString("libx264") <<
+                QStringList{"--resolved-config",QString::fromUtf8(QJsonDocument(invalid).toJson(QJsonDocument::Compact))};
+            invalid=normal;invalid.remove(it.key());
+            QTest::newRow(qPrintable("resolved-missing-"+it.key())) << QString("libx264") <<
+                QStringList{"--resolved-config",QString::fromUtf8(QJsonDocument(invalid).toJson(QJsonDocument::Compact))};
+            if(it.value().isDouble()) {
+                invalid=normal;invalid[it.key()]=normal[it.key()].toDouble()+0.5;
+                QTest::newRow(qPrintable("resolved-fractional-"+it.key())) << QString("libx264") <<
+                    QStringList{"--resolved-config",QString::fromUtf8(QJsonDocument(invalid).toJson(QJsonDocument::Compact))};
+            }
+        }
     }
     void invalidWorkerThreadArguments() {
         QFETCH(QString,codec);QFETCH(QStringList,tail);QTemporaryDir dir(scratch());
@@ -680,15 +725,19 @@ private slots:
         QTest::newRow("mkv") << false << QString("libx264");
         QTest::newRow("mp4-software") << true << QString("libx264");
         QTest::newRow("mp4-nvenc") << true << QString("h264_nvenc");
+        QTest::newRow("mkv-av1") << false << QString("av1_nvenc");
     }
     void rangeWithBlackGapAndExternalAudio() {
         QFETCH(bool,mp4);QFETCH(QString,codec);const auto container=mp4?ExportContainer::Mp4:ExportContainer::Mkv;
         QTemporaryDir dir(scratch());QVERIFY(dir.isValid());
         auto p=project();for(auto& c:p.clips)if(c.start.value==120)c.start={150};
         Export task;QSignalSpy done(&task,&Export::done);const auto output=dir.filePath("gap"+exportContainerExtension(container));
-        task.start(p,output,{{90},{180}},codec,std::nullopt,std::nullopt,H264Quality::Current,container);
+        std::optional<H264Quality> quality;if(codec!="av1_nvenc")quality=H264Quality::Current;
+        task.start(p,output,{{90},{180}},codec,std::nullopt,std::nullopt,quality,container);
         QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,30000);QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));
         QVERIFY(QFileInfo(output).size()>0);QVERIFY(!task.running());clean(dir,1);
+        const auto result=report(task.diagnosticPath());
+        assertAudioConfiguration(result["settings"].toObject());assertAudioConfiguration(result["workerConfiguration"].toObject());
         // Compare complete-program audio (including A2 through the V1 gap)
         // and all boundary frames, after the worker's full-decode validation.
         const auto projectFile=dir.filePath("project.json");p.save(projectFile);

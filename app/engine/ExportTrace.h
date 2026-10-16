@@ -32,6 +32,8 @@ struct ResolvedExportSettings {
     QString codec, configurationSource, qualityMode, preset, muxer, muxFlags;
     ExportContainer container = ExportContainer::Mkv;
     int videoEncoderThreads = 0, quality = 0;
+    QString audioCodec = "aac";
+    int audioBitrate = 320000, sampleRate = 48000, channels = 2;
     std::optional<int> experimentalH264Threads;
     std::optional<NvencSettings> h264NvencSettings;
     std::optional<H264Quality> requestedQuality, qualityLevel;

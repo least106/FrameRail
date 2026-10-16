@@ -132,9 +132,9 @@ ResolvedExportSettings resolveExportSettings(const QString& codec,std::optional<
     return result;
 }
 QJsonObject ResolvedExportSettings::json() const {
-    return {{"configurationVersion",2},{"vcodec",codec},{"acodec","aac"},{"audioBitrate",192000},
+    return {{"configurationVersion",2},{"vcodec",codec},{"acodec",audioCodec},{"audioBitrate",audioBitrate},
         {"width",1920},{"height",1080},{"fps","30/1"},{"pix_fmt","yuv420p"},
-        {"color","SDR BT.709 limited"},{"sampleRate",48000},{"channels",2},
+        {"color","SDR BT.709 limited"},{"sampleRate",sampleRate},{"channels",channels},
         {"container",exportContainerName(container)},{"muxer",muxer},
         {"muxFlags",muxFlags.isEmpty()?QJsonValue(QJsonValue::Null):QJsonValue(muxFlags)},{"decoderThreads",2},{"consumerThreads",2},{"real_time",-2},
         {"requestedH264Threads",experimentalH264Threads?QJsonValue(*experimentalH264Threads):QJsonValue(QJsonValue::Null)},
