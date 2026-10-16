@@ -20,6 +20,7 @@
 #include <QPushButton>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QStandardItemModel>
 #include <QSplitter>
 #include <QStatusBar>
 #include <QToolBar>
@@ -183,13 +184,67 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
     connect(trackGain_,&QDoubleSpinBox::editingFinished,this,[this]{const int t=target_->currentData().toInt();command([&](auto& p){require(!p.isVideo(Track(t)),"请选择音轨。");if(gainChanged(trackGain_,p.tracks[t].gain))p.tracks[t].gain=amplitude(trackGain_->value());});});
     connect(clipGain_,&QDoubleSpinBox::editingFinished,this,[this]{command([&](auto& p){auto& c=p.clip(timeline_->selected());require(!p.isVideo(c.track),"请选择音频片段。");require(!p.tracks[int(c.track)].locked,"轨道已锁定。");if(gainChanged(clipGain_,c.gain))c.gain=amplitude(clipGain_->value());});});
     auto* scroll=new QScrollArea;scroll->setObjectName("propertiesScroll");scroll->setWidgetResizable(true);scroll->setWidget(panel);effectDock->setWidget(scroll);addDockWidget(Qt::RightDockWidgetArea,effectDock);effectDock->setMinimumWidth(260);
-    exportDialog_=new QDialog(this);exportDialog_->setObjectName("exportDialog");exportDialog_->setWindowTitle("导出节目");exportDialog_->setWindowModality(Qt::WindowModal);exportDialog_->resize(540,340);connect(exportDialog_,&QDialog::finished,this,[this]{timeline_->setFocus();});auto* exportForm=new QFormLayout(exportDialog_);
+    exportDialog_=new QDialog(this);exportDialog_->setObjectName("exportDialog");exportDialog_->setWindowTitle("导出节目");exportDialog_->setWindowModality(Qt::WindowModal);exportDialog_->resize(540,380);connect(exportDialog_,&QDialog::finished,this,[this]{timeline_->setFocus();});auto* exportForm=new QFormLayout(exportDialog_);
     exportSummary_=new QLabel;exportSummary_->setObjectName("exportSummary");exportForm->addRow(exportSummary_);
     rangeExport_=new CheckBox("此段（全部活动轨道）");rangeExport_->setObjectName("exportRange");exportForm->addRow(rangeExport_);connect(rangeExport_,&QCheckBox::toggled,this,[this](bool selected){exportSummary_->setText(selected&&exportRange_?QString("节目范围 [%1, %2) 帧").arg(exportRange_->start.value).arg(exportRange_->end.value):"全序列 · 全部活动轨道");});
+    format_=new ComboBox;format_->setObjectName("exportFormat");format_->addItem("MKV","mkv");format_->addItem("MP4","mp4");exportForm->addRow("格式",format_);
     codec_=new ComboBox;codec_->setObjectName("exportCodec");codec_->addItem("H.264 · 软件编码","libx264");codec_->addItem("H.264 · NVIDIA 硬件编码","h264_nvenc");codec_->addItem("AV1 · NVIDIA 硬件编码","av1_nvenc");exportForm->addRow("编码",codec_);
-    exportPath_=new QLineEdit;exportPath_->setObjectName("exportPath");exportForm->addRow("输出文件",exportPath_);auto* browse=new QPushButton("选择保存位置…");exportForm->addRow(browse);connect(browse,&QPushButton::clicked,this,[this]{const auto path=QFileDialog::getSaveFileName(exportDialog_,"导出新文件",exportPath_->text(),"Matroska (*.mkv)",nullptr,QFileDialog::DontConfirmOverwrite);if(!path.isEmpty())exportPath_->setText(path);});
-    auto* output=new QPushButton("开始导出 MKV");output->setObjectName("startExport");exportForm->addRow(output);exportNotice_=new QLabel;exportNotice_->setObjectName("exportNotice");exportNotice_->setWordWrap(true);exportNotice_->setMaximumHeight(120);exportForm->addRow(exportNotice_);
-    connect(output,&QPushButton::clicked,this,[this]{try{const auto snapshot=history_.project;const auto span=rangeExport_->isChecked()?exportRange_.value():Range{{0},snapshot.length()};const auto path=exportPath_->text().trimmed();require(!path.isEmpty(),"请选择输出文件。");export_.start(snapshot,path.endsWith(".mkv",Qt::CaseInsensitive)?path:path+".mkv",span,codec_->currentData().toString());}catch(const std::exception& e){exportNotice_->setText(QString::fromUtf8(e.what()));}});
+    quality_=new ComboBox;quality_->setObjectName("exportQuality");
+    quality_->addItem("高画质（当前）",int(H264Quality::Current));
+    quality_->addItem("均衡",int(H264Quality::Balanced));
+    quality_->addItem("较小体积",int(H264Quality::Smaller));
+    quality_->setToolTip("体积随画面内容变化，不保证小于源文件；同名档位不代表两种编码器画质相同。");
+    exportForm->addRow("质量",quality_);exportForm->labelForField(quality_)->setObjectName("exportQualityLabel");
+    connect(quality_,&QComboBox::currentIndexChanged,this,[this](int row){
+        const auto codec=codec_->currentData().toString();
+        if(row>=0&&(codec=="libx264"||codec=="h264_nvenc"))
+            exportQualities_.insert(codec,H264Quality(quality_->currentData().toInt()));
+    });
+    connect(codec_,&QComboBox::currentIndexChanged,this,[this,exportForm]{
+        const auto codec=codec_->currentData().toString();const bool h264=codec=="libx264"||codec=="h264_nvenc";
+        const QSignalBlocker block(quality_);
+        quality_->setCurrentIndex(quality_->findData(int(exportQualities_.value(codec,H264Quality::Current))));
+        quality_->setEnabled(h264);exportForm->setRowVisible(quality_,h264);
+        auto* model=qobject_cast<QStandardItemModel*>(format_->model());
+        model->item(format_->findData("mp4"))->setEnabled(h264);
+        model->item(format_->findData("mp4"))->setToolTip(h264?QString():QString("MP4 暂仅支持 H.264"));
+        format_->setToolTip(h264?QString():QString("MP4 暂仅支持 H.264"));
+    });
+    exportPath_=new QLineEdit;exportPath_->setObjectName("exportPath");exportForm->addRow("输出文件",exportPath_);
+    auto* browse=new QPushButton("选择保存位置…");browse->setObjectName("exportBrowse");exportForm->addRow(browse);
+    auto* output=new QPushButton("开始导出");output->setObjectName("startExport");exportForm->addRow(output);
+    exportNotice_=new QLabel;exportNotice_->setObjectName("exportNotice");exportNotice_->setWordWrap(true);exportNotice_->setMaximumHeight(120);exportForm->addRow(exportNotice_);
+    const auto normalizePath=[this]{
+        try {
+            const auto path=normalizeExportPath(exportPath_->text().trimmed(),exportContainerFromName(format_->currentData().toString()));
+            exportPath_->setText(path);exportPath_->setToolTip({});return true;
+        }catch(const std::exception& e){
+            const auto error=QString::fromUtf8(e.what());exportPath_->setToolTip(error);
+            if(!export_.running())exportNotice_->setText(error);return false;
+        }
+    };
+    connect(format_,&QComboBox::currentIndexChanged,this,[this,normalizePath]{
+        const bool mkv=format_->currentData().toString()=="mkv";
+        auto* model=qobject_cast<QStandardItemModel*>(codec_->model());
+        model->item(codec_->findData("av1_nvenc"))->setEnabled(mkv);
+        model->item(codec_->findData("av1_nvenc"))->setToolTip(mkv?QString():QString("MP4 暂仅支持 H.264"));
+        codec_->setToolTip(mkv?QString():QString("MP4 暂仅支持 H.264"));normalizePath();
+    });
+    connect(exportPath_,&QLineEdit::editingFinished,this,[normalizePath]{normalizePath();});
+    connect(browse,&QPushButton::clicked,this,[this,normalizePath]{
+        const auto filter=format_->currentData().toString()=="mp4"?QString("MP4 (*.mp4)"):QString("Matroska (*.mkv)");
+        const auto path=QFileDialog::getSaveFileName(exportDialog_,"导出新文件",exportPath_->text(),filter,nullptr,QFileDialog::DontConfirmOverwrite);
+        if(!path.isEmpty()){exportPath_->setText(path);normalizePath();}
+    });
+    connect(output,&QPushButton::clicked,this,[this,normalizePath]{try{
+        require(!exportPath_->text().trimmed().isEmpty(),"请选择输出文件。");if(!normalizePath())return;
+        const auto snapshot=history_.project;const auto span=rangeExport_->isChecked()?exportRange_.value():Range{{0},snapshot.length()};
+        const auto path=exportPath_->text();const auto codec=codec_->currentData().toString();
+        const auto container=exportContainerFromName(format_->currentData().toString());
+        std::optional<H264Quality> quality;
+        if(codec=="libx264"||codec=="h264_nvenc"){require(quality_->currentIndex()>=0,"请选择导出质量。");quality=H264Quality(quality_->currentData().toInt());}
+        export_.start(snapshot,path,span,codec,std::nullopt,std::nullopt,quality,container);
+    }catch(const std::exception& e){exportNotice_->setText(QString::fromUtf8(e.what()));}});
     progress_=new QProgressBar;progress_->setObjectName("exportProgress");connect(&export_,&Export::stageChanged,exportNotice_,&QLabel::setText);exportForm->addRow(progress_);auto* cancel=new QPushButton("取消导出");exportForm->addRow(cancel);connect(cancel,&QPushButton::clicked,&export_,&Export::cancel);connect(&export_,&Export::progress,progress_,&QProgressBar::setValue);connect(&export_,&Export::done,this,[this](const QString& path,const QString& error){const auto message=error.isEmpty()?"导出完成："+path:error;exportNotice_->setText(message+(export_.diagnosticWarning().isEmpty()?QString():"\n诊断写入失败："+export_.diagnosticWarning()));exportNotice_->setToolTip("诊断记录："+export_.diagnosticPath());});
     button("导出…",[this]{showExport();})->setObjectName("openExport");action(file,"导出节目…",QKeySequence("Ctrl+M"),[this]{showExport();});
     notice_=new QLabel;notice_->setObjectName("operationNotice");notice_->setWordWrap(true);statusBar()->addWidget(notice_,1);

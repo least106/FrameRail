@@ -8,6 +8,10 @@
 #include <QMenu>
 #include <QMimeData>
 #include <QScrollArea>
+#include <QFileDialog>
+#include <QAbstractItemView>
+#include <QLineEdit>
+#include <QStandardItemModel>
 
 using namespace cut;
 
@@ -350,6 +354,87 @@ private slots:
         QCOMPARE(editor.project().json(QDir::currentPath()), expected);QVERIFY(!editor.project().range);
         // Destruction tears down the preview directly without a save-dialog interaction.
     }
+    void exportQualityChoices(){
+        const auto path=QDir::current().filePath(".deps/prototype/test-project.json");
+        Editor editor;auto* surface=editor.findChild<VideoSurface*>();QSignalSpy painted(surface,&VideoSurface::presented);
+        editor.openProject(path);editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
+        QTRY_VERIFY_WITH_TIMEOUT(!painted.empty()&&painted.last()[1].toBool(),15000);
+        const auto original=editor.project();editor.findChild<QToolButton*>("track0锁")->click();
+        const auto edited=editor.project();QVERIFY(edited!=original);const auto title=editor.windowTitle();
+        editor.findChild<QPushButton*>("openExport")->click();
+        auto* dialog=editor.findChild<QDialog*>("exportDialog");auto* codec=editor.findChild<QComboBox*>("exportCodec");
+        auto* quality=editor.findChild<QComboBox*>("exportQuality");auto* label=editor.findChild<QWidget*>("exportQualityLabel");
+        QVERIFY(dialog&&codec&&quality&&label);QVERIFY(dialog->isVisible());
+        QCOMPARE(codec->currentData().toString(),QString("libx264"));QCOMPARE(quality->currentIndex(),0);
+        QVERIFY(quality->isVisible()&&label->isVisible());QVERIFY(quality->toolTip().contains("体积随画面内容变化"));
+        const auto builds=editor.graphBuildCount();painted.clear();
+        quality->setCurrentIndex(1);codec->setCurrentIndex(codec->findData("h264_nvenc"));QCOMPARE(quality->currentIndex(),0);
+        quality->setCurrentIndex(2);codec->setCurrentIndex(codec->findData("av1_nvenc"));
+        QVERIFY(!quality->isVisible()&&!label->isVisible());QVERIFY(!quality->isEnabled());
+        codec->setCurrentIndex(codec->findData("libx264"));QCOMPARE(quality->currentIndex(),1);QVERIFY(quality->isVisible()&&label->isVisible());
+        codec->setCurrentIndex(codec->findData("h264_nvenc"));QCOMPARE(quality->currentIndex(),2);
+        QTest::qWait(100);QCOMPARE(editor.project(),edited);QCOMPARE(editor.windowTitle(),title);QCOMPARE(editor.graphBuildCount(),builds);
+        for(const auto& row:painted)QVERIFY(row[1].toBool());
+        QDir().mkpath(".deps/prototype/quality-ui");QVERIFY(dialog->grab().save(".deps/prototype/quality-ui/dialog.png"));
+        dialog->reject();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
+        QTest::keyClick(&editor,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(editor.project(),original);
+        QTest::keyClick(&editor,Qt::Key_Y,Qt::ControlModifier);QCOMPARE(editor.project(),edited);
+        editor.openProject(path);editor.findChild<QPushButton*>("openExport")->click();
+        QCOMPARE(codec->currentData().toString(),QString("h264_nvenc"));QCOMPARE(quality->currentIndex(),2);
+        codec->setCurrentIndex(codec->findData("libx264"));QCOMPARE(quality->currentIndex(),1);dialog->reject();
+        Editor fresh;auto* freshCodec=fresh.findChild<QComboBox*>("exportCodec");auto* freshQuality=fresh.findChild<QComboBox*>("exportQuality");
+        QCOMPARE(freshCodec->currentData().toString(),QString("libx264"));QCOMPARE(freshQuality->currentIndex(),0);
+        freshCodec->setCurrentIndex(freshCodec->findData("h264_nvenc"));QCOMPARE(freshQuality->currentIndex(),0);
+    }
+    void exportFormatChoices(){
+        Editor editor;editor.setWindowFlag(Qt::WindowStaysOnTopHint);editor.openProject(".deps/prototype/test-project.json");editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
+        QTRY_VERIFY_WITH_TIMEOUT(!editor.findChild<VideoSurface*>()->updating(),15000);
+        editor.findChild<QPushButton*>("openExport")->click();
+        auto* dialog=editor.findChild<QDialog*>("exportDialog");auto* format=editor.findChild<QComboBox*>("exportFormat");
+        auto* codec=editor.findChild<QComboBox*>("exportCodec");auto* quality=editor.findChild<QComboBox*>("exportQuality");
+        auto* path=editor.findChild<QLineEdit*>("exportPath");auto* start=editor.findChild<QPushButton*>("startExport");
+        QVERIFY(dialog&&format&&codec&&quality&&path&&start);dialog->raise();dialog->activateWindow();QVERIFY(QTest::qWaitForWindowActive(dialog));
+        QCOMPARE(format->currentData().toString(),QString("mkv"));QCOMPARE(codec->currentData().toString(),QString("libx264"));QCOMPARE(quality->currentIndex(),0);
+        QCOMPARE(start->text(),QString("开始导出"));const auto project=editor.project();const auto title=editor.windowTitle();const auto builds=editor.graphBuildCount();
+        auto choose=[&](bool mp4){
+            const auto center=format->rect().center();auto* hit=QApplication::widgetAt(format->mapToGlobal(center));
+            QVERIFY2(hit&&(hit==format||format->isAncestorOf(hit)),"Export format must be reachable on the real desktop");
+            QTest::mouseClick(dialog->windowHandle(),Qt::LeftButton,Qt::NoModifier,format->mapTo(dialog,center));
+            auto* view=format->view();QTRY_VERIFY(view->isVisible());
+            const auto row=format->model()->index(format->findData(mp4?"mp4":"mkv"),0);const auto item=view->visualRect(row).center();
+            const auto global=view->viewport()->mapToGlobal(item);auto* popup=view->window();QVERIFY(popup->windowHandle());
+            auto* itemHit=QApplication::widgetAt(global);QVERIFY(itemHit&&(itemHit==view->viewport()||view->isAncestorOf(itemHit)));
+            // Qt suppresses releases immediately after opening a combo popup.
+            QTest::qWait(QApplication::doubleClickInterval()+1);
+            QTest::mouseMove(popup->windowHandle(),popup->mapFromGlobal(global));
+            QTest::mouseClick(popup->windowHandle(),Qt::LeftButton,Qt::NoModifier,popup->mapFromGlobal(global));QTRY_VERIFY(!view->isVisible());
+            QCOMPARE(format->currentData().toString(),mp4?QString("mp4"):QString("mkv"));
+        };
+        qInfo("format-path-checks");QTemporaryDir dir;QVERIFY(dir.isValid());const auto base=dir.filePath("movie");path->setText(base);quality->setCurrentIndex(1);choose(true);
+        QCOMPARE(path->text(),base+".mp4");QCOMPARE(quality->currentIndex(),1);QCOMPARE(codec->currentData().toString(),QString("libx264"));
+        auto* codecModel=qobject_cast<QStandardItemModel*>(codec->model());auto* formatModel=qobject_cast<QStandardItemModel*>(format->model());QVERIFY(codecModel&&formatModel);
+        QVERIFY(!codecModel->item(codec->findData("av1_nvenc"))->isEnabled());QVERIFY(codec->toolTip().contains("MP4 暂仅支持 H.264"));
+        codec->setCurrentIndex(codec->findData("h264_nvenc"));quality->setCurrentIndex(2);choose(false);QCOMPARE(path->text(),base+".mkv");QCOMPARE(quality->currentIndex(),2);
+        codec->setCurrentIndex(codec->findData("libx264"));QCOMPARE(quality->currentIndex(),1);path->setText(base+".MKV");choose(true);QCOMPARE(path->text(),base+".mp4");
+        path->setText(base+".avi");QMetaObject::invokeMethod(path,"editingFinished");start->click();QVERIFY(!editor.findChild<Export*>()->running());QCOMPARE(path->text(),base+".avi");QVERIFY(!path->toolTip().isEmpty());QVERIFY(!QFileInfo::exists(base+".avi"));
+        path->setText(base+".mp4");
+        qInfo("format-save-dialog-checks");
+        // Exercise the application's save-dialog filter through its actual browse button.
+        const bool nativeWasDisabled=QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);QApplication::setAttribute(Qt::AA_DontUseNativeDialogs,true);
+        auto restoreNative=qScopeGuard([&]{QApplication::setAttribute(Qt::AA_DontUseNativeDialogs,nativeWasDisabled);});
+        for(bool mp4:{true,false}){
+            if(!mp4)choose(false);QStringList filters;bool observed=false;QTimer poll;poll.setInterval(30);
+            connect(&poll,&QTimer::timeout,dialog,[&]{if(auto* save=qobject_cast<QFileDialog*>(QApplication::activeModalWidget())){filters=save->nameFilters();observed=true;save->reject();}});
+            QTimer timeout;timeout.setSingleShot(true);connect(&timeout,&QTimer::timeout,dialog,[&]{if(auto* modal=qobject_cast<QDialog*>(QApplication::activeModalWidget()))modal->reject();});
+            poll.start();timeout.start(5000);editor.findChild<QPushButton*>("exportBrowse")->click();poll.stop();timeout.stop();QVERIFY(observed);QCOMPARE(filters,QStringList{mp4?QString("MP4 (*.mp4)"):QString("Matroska (*.mkv)")});
+        }
+        codec->setCurrentIndex(codec->findData("av1_nvenc"));QVERIFY(!formatModel->item(format->findData("mp4"))->isEnabled());QVERIFY(format->toolTip().contains("MP4 暂仅支持 H.264"));QCOMPARE(format->currentData().toString(),QString("mkv"));
+        codec->setCurrentIndex(codec->findData("libx264"));QVERIFY(formatModel->item(format->findData("mp4"))->isEnabled());choose(true);QCOMPARE(quality->currentIndex(),1);
+        qInfo("format-screenshot-and-state-checks");QDir().mkpath(".deps/prototype/mp4-ui");QVERIFY(dialog->grab().save(".deps/prototype/mp4-ui/dialog.png"));
+        QCOMPARE(editor.project(),project);QCOMPARE(editor.windowTitle(),title);QCOMPARE(editor.graphBuildCount(),builds);
+        Editor fresh;QCOMPARE(fresh.findChild<QComboBox*>("exportFormat")->currentData().toString(),QString("mkv"));
+        dialog->reject();
+    }
     void controlsKeepPicture_data(){QTest::addColumn<QString>("file");QTest::newRow("synthetic")<<"test-project.json";QTest::newRow("real")<<"real-project.json";}
     void controlsKeepPicture(){QFETCH(QString,file);const auto path=QDir::current().filePath(".deps/prototype/"+file);if(!QFileInfo::exists(path))QSKIP("没有真实样本。");
         const auto fixture=Project::load(path);
@@ -370,10 +455,13 @@ private slots:
             timeline->clearSelection();
             auto* tabs=editor.findChild<QTabWidget*>("assetTabs");tabs->setCurrentIndex(1);tabs->setCurrentIndex(0);
             for(auto* spin:editor.findChildren<QDoubleSpinBox*>())if(spin->isEnabled())QMetaObject::invokeMethod(spin,"editingFinished",Qt::DirectConnection);
-            auto* codec=editor.findChild<QComboBox*>("exportCodec");QVERIFY(codec);
+            auto* codec=editor.findChild<QComboBox*>("exportCodec");auto* quality=editor.findChild<QComboBox*>("exportQuality");QVERIFY(codec&&quality);
+            const auto beforeQuality=editor.project();const auto beforeTitle=editor.windowTitle();
             for(const auto& name:{QString("h264_nvenc"),QString("av1_nvenc"),QString("libx264")}) {
                 const int row=codec->findData(name);QVERIFY(row>=0);codec->setCurrentIndex(row);
+                if(name!="av1_nvenc"){for(int choice:{1,2,0})quality->setCurrentIndex(choice);auto* format=editor.findChild<QComboBox*>("exportFormat");format->setCurrentIndex(1);format->setCurrentIndex(0);}
             }
+            QCOMPARE(editor.project(),beforeQuality);QCOMPARE(editor.windowTitle(),beforeTitle);
             QTest::qWait(800);QCOMPARE(editor.graphBuildCount(),builds);for(const auto& row:painted)QVERIFY(row[1].toBool());
             if(playing)play->click();
         }

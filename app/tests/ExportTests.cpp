@@ -5,6 +5,7 @@
 #include "engine/Graph.h"
 #include "engine/Validation.h"
 #include <QtTest>
+#include <cmath>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/log.h>
@@ -28,7 +29,10 @@ int validationWorker(const QStringList& args, bool timeOut) {
     if(qgetenv("LOCALCUT_TEST_WORKER")=="fail-encode"){exportWorkerEnd("failed");return 1;}
     QFile staged(args[3]); require(staged.open(QIODevice::WriteOnly), "无法写入测试输出。");
     staged.write("encoded-but-not-validated"); staged.close();
-    exportStage("frame_count");
+    if(qgetenv("LOCALCUT_TEST_WORKER")=="fail-mux") {
+        std::fprintf(stderr,"模拟 MP4 封装收尾写入失败。\n");exportWorkerEnd("failed");return 1;
+    }
+    if(qgetenv("LOCALCUT_TEST_WORKER")!="hold-mux")exportStage("frame_count");
     const auto marker = QFileInfo(args[3]).absoluteDir().filePath("validator.pid");
     try {
         runValidationProcess(QCoreApplication::applicationFilePath(), {"--validation-helper","10000",marker}, timeOut ? 300 : 30000);
@@ -93,7 +97,7 @@ private slots:
         QCOMPARE(settings["preset"].toString(),QString("fast"));
         const auto evidence=result["encoderEvidence"].toObject();
         QVERIFY2(evidence["available"].toBool(),qPrintable(evidence["reason"].toString()));
-        QCOMPARE(evidence["threads"].toInt(),expected);
+        QCOMPARE(evidence["threads"].toInt(),expected);QCOMPARE(evidence["crf"].toDouble(),18.0);
         QCOMPARE(evidence["sliced_threads"].toInt(),0);
         QVERIFY(evidence["lookahead_threads"].toInt()>0);
         QVERIFY(evidence["parameters"].toString().contains("crf=18.0"));
@@ -135,6 +139,145 @@ private slots:
         QVERIFY(actual["preset"].isDouble());QVERIFY(actual["rc"].isDouble());
         QVERIFY(!result["outputProbe"].toObject().isEmpty());clean(dir,1);
     }
+    void qualityLevels_data() {
+        QTest::addColumn<QString>("codec");QTest::addColumn<int>("level");QTest::addColumn<int>("expected");
+        QTest::addColumn<int>("containerValue");
+        for(const auto container:{ExportContainer::Mkv,ExportContainer::Mp4})
+            for(const auto& codec:{QString("libx264"),QString("h264_nvenc")})
+                for(const auto level:{H264Quality::Current,H264Quality::Balanced,H264Quality::Smaller}) {
+                    const auto name=exportContainerName(container)+"-"+codec+"-"+h264QualityName(level);
+                    QTest::newRow(qPrintable(name)) << codec << int(level) << (codec=="libx264"?18:20)+2*int(level) << int(container);
+                }
+    }
+    void qualityLevels() {
+        QFETCH(QString,codec);QFETCH(int,level);QFETCH(int,expected);QFETCH(int,containerValue);
+        auto container=static_cast<ExportContainer>(containerValue);const auto extension=exportContainerExtension(container);
+        QTemporaryDir dir(scratch());Export task;QSignalSpy done(&task,&Export::done);
+        std::optional<H264Quality> choice=static_cast<H264Quality>(level);
+        const auto chosen=h264QualityName(*choice);
+        task.start(project(),dir.filePath("quality"+extension),{{119},{122}},codec,std::nullopt,std::nullopt,choice,container);
+        const auto initial=report(task.diagnosticPath())["settings"].toObject();
+        // Later caller choices and rejected concurrent starts cannot replace the task snapshot.
+        choice=H264Quality::Smaller;
+        QVERIFY_EXCEPTION_THROWN(task.start(project(),dir.filePath("other.mkv"),{{0},{3}},codec,std::nullopt,std::nullopt,choice),std::runtime_error);
+        choice.reset();container=container==ExportContainer::Mkv?ExportContainer::Mp4:ExportContainer::Mkv;
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,30000);
+        QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));
+        const auto result=report(task.diagnosticPath());traceValid(result,"success");
+        auto settings=result["settings"].toObject();QCOMPARE(settings,initial);
+        QCOMPARE(settings["requestedQuality"].toString(),chosen);QCOMPARE(settings["qualityLevel"].toString(),chosen);
+        QCOMPARE(settings["configurationSource"].toString(),QString("product-quality"));
+        QVERIFY(settings["requestedH264Threads"].isNull());QVERIFY(settings["requestedNvencSettings"].isNull());
+        QCOMPARE(settings["quality"].toInt(),expected);
+        QCOMPARE(settings["preset"].toString(),codec=="libx264"?QString("fast"):QString("p5"));
+        QCOMPARE(settings["videoEncoderThreads"].toInt(),codec=="libx264"?8:2);
+        QCOMPARE(settings["consumerThreads"].toInt(),2);QCOMPARE(settings["decoderThreads"].toInt(),2);QCOMPARE(settings["real_time"].toInt(),-2);
+        const auto expectedContainer=static_cast<ExportContainer>(containerValue);
+        QCOMPARE(settings["container"].toString(),exportContainerName(expectedContainer));
+        QCOMPARE(settings["muxer"].toString(),exportMuxerName(expectedContainer));
+        QCOMPARE(QFileInfo(result["staged"].toString()).suffix(),extension.mid(1));
+        QCOMPARE(result["range"].toArray(),QJsonArray({119,122}));
+        const auto containerEvidence=result["containerEvidence"].toObject();QVERIFY(containerEvidence["available"].toBool());
+        QCOMPARE(containerEvidence["container"].toString(),exportContainerName(expectedContainer));
+        if(expectedContainer==ExportContainer::Mp4) {
+            QCOMPARE(settings["muxFlags"].toString(),QString("+faststart"));
+            QVERIFY(containerEvidence["faststart"].toBool());QVERIFY(!containerEvidence["fragmented"].toBool());
+            QVERIFY(containerEvidence["moovOffset"].toInteger()<containerEvidence["mdatOffset"].toInteger());
+            const auto timing=result["outputTimingEvidence"].toObject();QVERIFY2(timing["available"].toBool(),qPrintable(timing["reason"].toString()));
+            QVERIFY(std::abs(timing["videoStartSeconds"].toDouble())<0.001);
+            QVERIFY(std::abs(timing["videoDurationSeconds"].toDouble()-0.1)<0.001);
+            QVERIFY(!timing["audioFirstPacket"].toObject().isEmpty());QVERIFY(!timing["audioLastPacket"].toObject().isEmpty());
+        }else{QVERIFY(settings["muxFlags"].isNull());QVERIFY(!result.contains("outputTimingEvidence"));}
+        settings.remove("validationTimeoutPerProcessMs");QCOMPARE(result["workerConfiguration"].toObject(),settings);
+        const auto evidence=result["encoderEvidence"].toObject();QVERIFY(evidence["available"].toBool());
+        if(codec=="libx264") {
+            QCOMPARE(evidence["crf"].toDouble(),double(expected));QCOMPARE(evidence["threads"].toInt(),8);
+        } else {
+            QCOMPARE(evidence["codec"].toString(),codec);QVERIFY(evidence["codecOpenAtClose"].toBool());
+            const auto actual=evidence["encoderOptionsAtClose"].toObject();
+            QCOMPARE(actual["cq"].toDouble(),double(expected));QCOMPARE(actual["presetName"].toString(),QString("p5"));
+        }
+        clean(dir,1);
+    }
+    void av1DefaultResolvedExport() {
+        QTemporaryDir dir(scratch());Export task;QSignalSpy done(&task,&Export::done);
+        task.start(project(),dir.filePath("av1.mkv"),{{0},{3}},"av1_nvenc");
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,30000);
+        QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));
+        const auto result=report(task.diagnosticPath());traceValid(result,"success");
+        auto settings=result["settings"].toObject();
+        QCOMPARE(settings["vcodec"].toString(),QString("av1_nvenc"));
+        QCOMPARE(settings["qualityMode"].toString(),QString("cq"));QCOMPARE(settings["quality"].toInt(),20);
+        QCOMPARE(settings["preset"].toString(),QString("p4"));QCOMPARE(settings["videoEncoderThreads"].toInt(),2);
+        QCOMPARE(settings["configurationSource"].toString(),QString("codec-default"));
+        QVERIFY(settings["qualityLevel"].isNull());QVERIFY(settings["requestedQuality"].isNull());
+        QVERIFY(settings["requestedH264Threads"].isNull());QVERIFY(settings["requestedNvencSettings"].isNull());
+        settings.remove("validationTimeoutPerProcessMs");QCOMPARE(result["workerConfiguration"].toObject(),settings);
+        QVERIFY(!result.contains("encoderEvidence"));
+        bool video=false;
+        for(const auto& value:result["outputProbe"].toObject()["streams"].toArray()) {
+            const auto stream=value.toObject();if(stream["codec_type"]!="video")continue;
+            video=true;QCOMPARE(stream["codec_name"].toString(),QString("av1"));
+            QCOMPARE(stream["nb_read_frames"].toString().toInt(),3);
+        }
+        QVERIFY(video);clean(dir,1);
+    }
+    void invalidQualityConfigurations() {
+        QTemporaryDir dir(scratch());Export task;const auto file=dir.filePath("invalid.mkv");
+        for(const int value:{-1,3,99}) {
+            QVERIFY_EXCEPTION_THROWN(task.start(project(),file,{{0},{3}},"libx264",std::nullopt,std::nullopt,static_cast<H264Quality>(value)),std::runtime_error);
+            QVERIFY_EXCEPTION_THROWN(task.start(project(),file,{{0},{3}},"h264_nvenc",std::nullopt,std::nullopt,static_cast<H264Quality>(value)),std::runtime_error);
+        }
+        for(const auto quality:{H264Quality::Current,H264Quality::Balanced,H264Quality::Smaller}) {
+            QVERIFY_EXCEPTION_THROWN(task.start(project(),file,{{0},{3}},"av1_nvenc",std::nullopt,std::nullopt,quality),std::runtime_error);
+            QVERIFY_EXCEPTION_THROWN(task.start(project(),file,{{0},{3}},"libx264",8,std::nullopt,quality),std::runtime_error);
+            QVERIFY_EXCEPTION_THROWN(task.start(project(),file,{{0},{3}},"h264_nvenc",std::nullopt,NvencSettings{},quality),std::runtime_error);
+            QCOMPARE(h264QualityFromName(h264QualityName(quality)),quality);
+        }
+        for(const auto name:{QString(),QString("20"),QString("Balanced"),QString("unknown")})
+            QVERIFY_EXCEPTION_THROWN(h264QualityFromName(name),std::runtime_error);
+        // Product CQ22/24 never expands the old experiment's allowed candidate set.
+        for(const int value:{22,24})
+            QVERIFY_EXCEPTION_THROWN(task.start(project(),file,{{0},{3}},"h264_nvenc",std::nullopt,NvencSettings{value,"p5"}),std::runtime_error);
+        QVERIFY(!task.running());QVERIFY(task.diagnosticPath().isEmpty());clean(dir);
+    }
+    void resolvedConfigurationValidation() {
+        const auto normal=resolveExportSettings("libx264").json();
+        QCOMPARE(normal["qualityLevel"].toString(),QString("current"));QVERIFY(normal["requestedQuality"].isNull());
+        QCOMPARE(normal["configurationSource"].toString(),QString("product-default"));
+        QCOMPARE(normal["container"].toString(),QString("mkv"));QCOMPARE(normal["muxer"].toString(),QString("matroska"));QVERIFY(normal["muxFlags"].isNull());
+        const auto mp4=resolveExportSettings("libx264",std::nullopt,std::nullopt,H264Quality::Balanced,ExportContainer::Mp4).json();
+        QCOMPARE(mp4["container"].toString(),QString("mp4"));QCOMPARE(mp4["muxer"].toString(),QString("mp4"));QCOMPARE(mp4["muxFlags"].toString(),QString("+faststart"));
+        QCOMPARE(exportSettingsFromJson(mp4).json(),mp4);
+        for(const auto& key:{QString("container"),QString("muxer"),QString("muxFlags")}) {
+            auto invalid=mp4;invalid.remove(key);QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(invalid),std::runtime_error);
+        }
+        auto invalid=mp4;invalid["muxFlags"]="+frag_keyframe";QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(invalid),std::runtime_error);
+        invalid=mp4;invalid["muxer"]="matroska";QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(invalid),std::runtime_error);
+        invalid=normal;invalid["container"]="mp4";QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(invalid),std::runtime_error);
+        const auto av1=resolveExportSettings("av1_nvenc").json();
+        QCOMPARE(av1["quality"].toInt(),20);QCOMPARE(av1["preset"].toString(),QString("p4"));
+        QVERIFY(av1["qualityLevel"].isNull());QVERIFY(av1["requestedQuality"].isNull());
+        const auto threads=resolveExportSettings("libx264",4).json();
+        QCOMPARE(threads["configurationSource"].toString(),QString("thread-experiment"));QVERIFY(threads["qualityLevel"].isNull());
+        const auto nvenc=resolveExportSettings("h264_nvenc",std::nullopt,NvencSettings{18,"p6"}).json();
+        QCOMPARE(nvenc["configurationSource"].toString(),QString("nvenc-experiment"));QVERIFY(nvenc["qualityLevel"].isNull());
+        for(const auto& value:{normal,av1,threads,nvenc})QCOMPARE(exportSettingsFromJson(value).json(),value);
+        auto changed=normal;changed["quality"]=22;
+        QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(changed),std::runtime_error);
+        changed=normal;changed["preset"]="p5";
+        QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(changed),std::runtime_error);
+        changed=normal;changed["requestedQuality"]="smaller";
+        QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(changed),std::runtime_error);
+        changed=normal;changed["requestedH264Threads"]=2.5;
+        QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(changed),std::runtime_error);
+        changed=normal;changed.remove("requestedQuality");
+        QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(changed),std::runtime_error);
+        changed=normal;changed["extra"]=true;
+        QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(changed),std::runtime_error);
+        changed=av1;changed["requestedQuality"]="current";
+        QVERIFY_EXCEPTION_THROWN(exportSettingsFromJson(changed),std::runtime_error);
+    }
     void invalidNvencConfiguration() {
         QTemporaryDir dir(scratch());Export task;
         for(const auto& options:{NvencSettings{16,"p5"},NvencSettings{18,"p4"},NvencSettings{20,"p6"},NvencSettings{18,"unknown"}})
@@ -172,7 +315,7 @@ private slots:
     }
     void cancelNvencDuringEncoding() {
         QTemporaryDir dir(scratch());Export task;QSignalSpy done(&task,&Export::done),progress(&task,&Export::progress);
-        task.start(project(),dir.filePath("cancel-nvenc.mkv"),{{0},{240}},"h264_nvenc");
+        task.start(project(),dir.filePath("cancel-nvenc.mkv"),{{0},{240}},"h264_nvenc",std::nullopt,std::nullopt,H264Quality::Balanced);
         QTRY_VERIFY_WITH_TIMEOUT(progress.size()>1,15000);QVERIFY(task.running());task.cancel();
         QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,15000);
         QVERIFY(!task.running());QVERIFY(done[0][1].toString().contains("取消"));
@@ -209,6 +352,24 @@ private slots:
         QTest::newRow("nvenc-invalid-candidate") << QString("h264_nvenc") << QStringList{"--nvenc-cq","20","--nvenc-preset","p6"};
         QTest::newRow("nvenc-config-on-software") << QString("libx264") << QStringList{"--nvenc-cq","18","--nvenc-preset","p5"};
         QTest::newRow("nvenc-duplicate-option") << QString("h264_nvenc") << QStringList{"--nvenc-cq","18","--nvenc-cq","20"};
+        QTest::newRow("quality-on-av1") << QString("av1_nvenc") << QStringList{"--quality","current"};
+        QTest::newRow("quality-unknown") << QString("libx264") << QStringList{"--quality","invalid"};
+        QTest::newRow("quality-duplicate") << QString("libx264") << QStringList{"--quality","current","--quality","smaller"};
+        QTest::newRow("quality-and-threads") << QString("libx264") << QStringList{"--quality","current","--encoder-threads","8"};
+        QTest::newRow("quality-and-nvenc-experiment") << QString("h264_nvenc") << QStringList{"--quality","balanced","--nvenc-cq","20","--nvenc-preset","p5"};
+        QTest::newRow("resolved-invalid-json") << QString("libx264") << QStringList{"--resolved-config","{"};
+        const auto config=QString::fromUtf8(QJsonDocument(resolveExportSettings("libx264").json()).toJson(QJsonDocument::Compact));
+        QTest::newRow("resolved-cross-codec") << QString("h264_nvenc") << QStringList{"--resolved-config",config};
+        QTest::newRow("resolved-plus-quality") << QString("libx264") << QStringList{"--resolved-config",config,"--quality","current"};
+        QTest::newRow("resolved-plus-container") << QString("libx264") << QStringList{"--resolved-config",config,"--container","mkv"};
+        QTest::newRow("mp4-on-av1") << QString("av1_nvenc") << QStringList{"--container","mp4"};
+        QTest::newRow("container-unknown") << QString("libx264") << QStringList{"--container","mov"};
+        QTest::newRow("container-duplicate") << QString("libx264") << QStringList{"--container","mp4","--container","mp4"};
+        QTest::newRow("container-suffix-conflict") << QString("libx264") << QStringList{"--container","mp4"};
+        auto mp4Config=resolveExportSettings("libx264",std::nullopt,std::nullopt,std::nullopt,ExportContainer::Mp4).json();mp4Config["muxFlags"]=QJsonValue(QJsonValue::Null);
+        QTest::newRow("resolved-missing-faststart") << QString("libx264") << QStringList{"--resolved-config",QString::fromUtf8(QJsonDocument(mp4Config).toJson(QJsonDocument::Compact))};
+        auto changed=resolveExportSettings("libx264").json();changed["quality"]=22;
+        QTest::newRow("resolved-tampered-quality") << QString("libx264") << QStringList{"--resolved-config",QString::fromUtf8(QJsonDocument(changed).toJson(QJsonDocument::Compact))};
     }
     void invalidWorkerThreadArguments() {
         QFETCH(QString,codec);QFETCH(QStringList,tail);QTemporaryDir dir(scratch());
@@ -220,7 +381,7 @@ private slots:
         if(!finished){child.kill();child.waitForFinished(5000);}
         QVERIFY(finished);QCOMPARE(child.exitStatus(),QProcess::NormalExit);QCOMPARE(child.exitCode(),1);
         const auto error=QString::fromUtf8(child.readAllStandardError());
-        QVERIFY2(error.contains("线程")||error.contains("参数无效")||error.contains("NVENC"),qPrintable(error));
+        QVERIFY2(error.contains("线程")||error.contains("参数无效")||error.contains("NVENC")||error.contains("质量")||error.contains("配置")||error.contains("容器")||error.contains("后缀")||error.contains("MP4"),qPrintable(error));
         QVERIFY(!QFileInfo::exists(output));clean(dir);
     }
     void encoderEvidenceRequiresCompleteEncodedParameters() {
@@ -228,31 +389,41 @@ private slots:
         QVERIFY(!exportH264Evidence(path)["available"].toBool());
         auto write=[&](const QByteArray& bytes){QFile file(path);return file.open(QIODevice::WriteOnly|QIODevice::Truncate)&&file.write(bytes)==bytes.size();};
         const auto uuid=QByteArray::fromHex("dc45e9bde6d948b7962cd820d923eeef");
-        const QByteArray parameters="x264 - core 165 - options: lookahead_threads=1 threads=8 sliced_threads=0";
+        const QByteArray parameters="x264 - core 165 - options: lookahead_threads=1 threads=8 sliced_threads=0 crf=22.0";
         QVERIFY(write(uuid+parameters));QVERIFY(!exportH264Evidence(path)["available"].toBool());
         QVERIFY(write(parameters+'\0'));QVERIFY(!exportH264Evidence(path)["available"].toBool());
         QVERIFY(write(uuid+QByteArray("x264 - core 165 - options: lookahead_threads=8 sliced_threads=0")+'\0'));
         const auto missing=exportH264Evidence(path);QVERIFY(!missing["available"].toBool());QVERIFY(!missing.contains("threads"));
         QVERIFY(write(uuid+parameters+'\0'));const auto complete=exportH264Evidence(path);
         QVERIFY(complete["available"].toBool());QCOMPARE(complete["threads"].toInt(),8);
-        QCOMPARE(complete["lookahead_threads"].toInt(),1);QCOMPARE(complete["sliced_threads"].toInt(),0);
+        QCOMPARE(complete["lookahead_threads"].toInt(),1);QCOMPARE(complete["sliced_threads"].toInt(),0);QCOMPARE(complete["crf"].toDouble(),22.0);
+        for(const auto suffix:{QByteArray(),QByteArray(" crf=nan"),QByteArray(" crf=52.0")}) {
+            QVERIFY(write(uuid+QByteArray("x264 - core 165 - options: threads=8 lookahead_threads=1 sliced_threads=0")+suffix+'\0'));
+            const auto invalid=exportH264Evidence(path);QVERIFY(!invalid["available"].toBool());QVERIFY(!invalid.contains("crf"));
+        }
         QVERIFY(write(QByteArray(1024*1024,'x')+uuid+parameters+'\0'));
         const auto bounded=exportH264Evidence(path);QVERIFY(!bounded["available"].toBool());
         QCOMPARE(bounded["bytesRead"].toInt(),1024*1024);
     }
     void destroyWhileRunning_data() {
-        QTest::addColumn<bool>("waitForEncoding");QTest::addColumn<int>("threads");QTest::addColumn<QString>("codec");
-        QTest::newRow("starting") << false << 0 << QString("libx264");
-        QTest::newRow("encoding") << true << 0 << QString("libx264");
-        QTest::newRow("experimental-encoding") << true << 8 << QString("libx264");
-        QTest::newRow("nvenc-encoding") << true << 0 << QString("h264_nvenc");
+        QTest::addColumn<bool>("waitForEncoding");QTest::addColumn<int>("threads");QTest::addColumn<QString>("codec");QTest::addColumn<int>("quality");QTest::addColumn<bool>("mp4");
+        QTest::newRow("starting") << false << 0 << QString("libx264") << -1 << false;
+        QTest::newRow("encoding") << true << 0 << QString("libx264") << -1 << false;
+        QTest::newRow("experimental-encoding") << true << 8 << QString("libx264") << -1 << false;
+        QTest::newRow("nvenc-encoding") << true << 0 << QString("h264_nvenc") << -1 << false;
+        QTest::newRow("software-smaller") << true << 0 << QString("libx264") << int(H264Quality::Smaller) << false;
+        QTest::newRow("nvenc-smaller") << true << 0 << QString("h264_nvenc") << int(H264Quality::Smaller) << false;
+        QTest::newRow("mp4-software-encoding") << true << 0 << QString("libx264") << int(H264Quality::Current) << true;
+        QTest::newRow("mp4-nvenc-encoding") << true << 0 << QString("h264_nvenc") << int(H264Quality::Balanced) << true;
     }
     void destroyWhileRunning() {
-        QFETCH(bool, waitForEncoding);QFETCH(int,threads);QFETCH(QString,codec);
+        QFETCH(bool, waitForEncoding);QFETCH(int,threads);QFETCH(QString,codec);QFETCH(int,quality);QFETCH(bool,mp4);
+        const auto container=mp4?ExportContainer::Mp4:ExportContainer::Mkv;
         QTemporaryDir dir(scratch()); QVERIFY(dir.isValid());
         auto task = std::make_unique<Export>();
         QSignalSpy done(task.get(), &Export::done), progress(task.get(), &Export::progress), stages(task.get(), &Export::stageChanged);
-        task->start(project(), dir.filePath("cancel.mkv"), {{0},{240}}, codec,threads?std::optional<int>(threads):std::nullopt);
+        task->start(project(), dir.filePath("cancel"+exportContainerExtension(container)), {{0},{240}}, codec,threads?std::optional<int>(threads):std::nullopt,
+            std::nullopt,quality<0?std::nullopt:std::optional<H264Quality>(static_cast<H264Quality>(quality)),container);
         if(waitForEncoding) QTRY_VERIFY_WITH_TIMEOUT(progress.size()>1,15000);
         const auto diagnostic=task->diagnosticPath();
         QVERIFY(task->running());
@@ -261,18 +432,22 @@ private slots:
         QCOMPARE(done.size(),0); clean(dir);traceValid(report(diagnostic),"cancelled");
     }
     void interruptValidation_data() {
-        QTest::addColumn<bool>("destroy");
-        QTest::newRow("destruction") << true;
-        QTest::newRow("cancel") << false;
+        QTest::addColumn<bool>("destroy");QTest::addColumn<QString>("mode");QTest::addColumn<bool>("mp4");
+        QTest::newRow("destruction") << true << QString("hold-validation") << false;
+        QTest::newRow("cancel") << false << QString("hold-validation") << false;
+        QTest::newRow("mp4-validation-cancel") << false << QString("hold-validation") << true;
+        QTest::newRow("mp4-mux-destruction") << true << QString("hold-mux") << true;
+        QTest::newRow("mp4-mux-cancel") << false << QString("hold-mux") << true;
     }
     void interruptValidation() {
-        QFETCH(bool, destroy);
+        QFETCH(bool, destroy);QFETCH(QString,mode);QFETCH(bool,mp4);
         const auto oldMode=qgetenv("LOCALCUT_TEST_WORKER");
         auto restore=qScopeGuard([oldMode]{if(oldMode.isNull())qunsetenv("LOCALCUT_TEST_WORKER");else qputenv("LOCALCUT_TEST_WORKER",oldMode);});
-        qputenv("LOCALCUT_TEST_WORKER","hold-validation");
+        qputenv("LOCALCUT_TEST_WORKER",mode.toUtf8());
         QTemporaryDir dir(scratch()); QVERIFY(dir.isValid());
         auto task=std::make_unique<Export>(); QSignalSpy done(task.get(),&Export::done);
-        task->start(project(),dir.filePath("cancel.mkv"),{{0},{240}},"libx264");
+        const auto container=mp4?ExportContainer::Mp4:ExportContainer::Mkv;
+        task->start(project(),dir.filePath("cancel"+exportContainerExtension(container)),{{0},{240}},"libx264",std::nullopt,std::nullopt,std::nullopt,container);
         QTRY_VERIFY_WITH_TIMEOUT(!validatorMarker(dir).isEmpty(),10000);
         QFile marker(validatorMarker(dir)); QVERIFY(marker.open(QIODevice::ReadOnly));
         const auto pid=marker.readAll().toULong(); marker.close();
@@ -282,7 +457,7 @@ private slots:
         if(destroy){task.reset();QCOMPARE(done.size(),0);}
         else{task->cancel();QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,10000);QVERIFY(done[0][1].toString().contains("取消"));}
         QCOMPARE(WaitForSingleObject(validator.get(),0),DWORD(WAIT_OBJECT_0)); clean(dir);traceValid(report(diagnostic),"cancelled");
-        QCOMPARE(report(diagnostic)["terminatedPhase"].toString(),QString("frame_count"));
+        QCOMPARE(report(diagnostic)["terminatedPhase"].toString(),mode=="hold-mux"?QString("encode"):QString("frame_count"));
     }
     void validationBudgetAndTimeout() {
         QVERIFY_EXCEPTION_THROWN(validationTimeoutMs({0}),std::runtime_error);
@@ -294,19 +469,24 @@ private slots:
         QVERIFY_EXCEPTION_THROWN(runValidationProcess(QCoreApplication::applicationFilePath(),{"--validation-helper","10000"},100),ValidationTimeout);
         QVERIFY_EXCEPTION_THROWN(runValidationProcess(QCoreApplication::applicationFilePath(),{"--validation-failure"},2000),std::runtime_error);
     }
+    void validationTimeoutKeepsStagedOutput_data() {
+        QTest::addColumn<bool>("mp4");QTest::newRow("mkv") << false;QTest::newRow("mp4") << true;
+    }
     void validationTimeoutKeepsStagedOutput() {
+        QFETCH(bool,mp4);const auto container=mp4?ExportContainer::Mp4:ExportContainer::Mkv;
+        const auto extension=exportContainerExtension(container);
         const auto oldMode=qgetenv("LOCALCUT_TEST_WORKER");
         auto restore=qScopeGuard([oldMode]{if(oldMode.isNull())qunsetenv("LOCALCUT_TEST_WORKER");else qputenv("LOCALCUT_TEST_WORKER",oldMode);});
         qputenv("LOCALCUT_TEST_WORKER","timeout-validation");
         QTemporaryDir dir(scratch()); QVERIFY(dir.isValid());
         Export task;QSignalSpy done(&task,&Export::done);
-        const auto target=dir.filePath("unverified.mkv");
-        task.start(project(),target,{{0},{240}},"libx264");
+        const auto target=dir.filePath("unverified"+extension);
+        task.start(project(),target,{{0},{240}},"libx264",std::nullopt,std::nullopt,H264Quality::Smaller,container);
         QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,15000);
         QVERIFY(!task.running());QVERIFY(!QFileInfo::exists(target));QVERIFY(done[0][0].toString().isEmpty());
         auto entries=QDir(dir.path()).entryList({".localcut-*"},QDir::Dirs|QDir::Hidden|QDir::NoDotAndDotDot);entries.removeAll(".localcut-exports");
         QCOMPARE(entries.size(),1);
-        const auto retained=QDir(dir.filePath(entries[0])).filePath("render.mkv");
+        const auto retained=QDir(dir.filePath(entries[0])).filePath("render"+extension);
         QFile file(retained);QVERIFY(file.open(QIODevice::ReadOnly));QCOMPARE(file.readAll(),QByteArray("encoded-but-not-validated"));
         QVERIFY(done[0][1].toString().contains(retained));
         const auto result=report(task.diagnosticPath());traceValid(result,"timeout");
@@ -321,18 +501,23 @@ private slots:
         QVERIFY(!task.running()); QVERIFY(done[0][0].toString().isEmpty());
         QVERIFY(done[0][1].toString().contains("取消")); clean(dir);
     }
+    void cancelDuringEncodingAndRetry_data() {
+        QTest::addColumn<bool>("mp4");QTest::newRow("mkv") << false;QTest::newRow("mp4") << true;
+    }
     void cancelDuringEncodingAndRetry() {
+        QFETCH(bool,mp4);const auto container=mp4?ExportContainer::Mp4:ExportContainer::Mkv;
+        const auto extension=exportContainerExtension(container);
         QTemporaryDir dir(scratch()); QVERIFY(dir.isValid());
         Export task; QSignalSpy done(&task, &Export::done), progress(&task, &Export::progress);
-        task.start(project(), dir.filePath("cancel.mkv"), {{0},{240}}, "libx264");
+        task.start(project(), dir.filePath("cancel"+extension), {{0},{240}}, "libx264",std::nullopt,std::nullopt,std::nullopt,container);
         QTRY_VERIFY_WITH_TIMEOUT(progress.size()>1, 15000);
         task.cancel();
         QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 15000);
         QVERIFY(!task.running()); QVERIFY(done[0][1].toString().contains("取消")); clean(dir);
         const auto first=report(task.diagnosticPath());traceValid(first,"cancelled");
         auto snapshot = project();
-        const auto target = dir.filePath("success.mkv");
-        task.start(snapshot, target, {{119},{122}}, "libx264");
+        const auto target = dir.filePath("success"+extension);
+        task.start(snapshot, target, {{119},{122}}, "libx264",std::nullopt,std::nullopt,std::nullopt,container);
         snapshot.clips.clear(); // Editing after start cannot alter the saved worker snapshot.
         QTRY_COMPARE_WITH_TIMEOUT(done.size(), 2, 30000);
         QVERIFY2(done[1][1].toString().isEmpty(), qPrintable(done[1][1].toString()));
@@ -346,7 +531,7 @@ private slots:
         QCOMPARE(result["project"].toObject()["clips"].toArray().size(),int(project().clips.size()));
         QVERIFY(result["workerFirstFrameContext"].toObject()["affinityAvailable"].toBool());
         QVERIFY(!result["outputProbe"].toObject().isEmpty());
-        QVERIFY_EXCEPTION_THROWN(task.start(project(), target, {{0},{1}}, "libx264"), std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(task.start(project(), target, {{0},{1}}, "libx264",std::nullopt,std::nullopt,std::nullopt,container), std::runtime_error);
         clean(dir, 1);
     }
     void completionCannotBeReplacedByProgressReceiver() {
@@ -383,16 +568,22 @@ private slots:
         auto restore=qScopeGuard([oldMode]{if(oldMode.isNull())qunsetenv("LOCALCUT_TEST_WORKER");else qputenv("LOCALCUT_TEST_WORKER",oldMode);});
         qputenv("LOCALCUT_TEST_WORKER","fail-encode");
         QTemporaryDir dir(scratch());Export task;QSignalSpy done(&task,&Export::done);
-        task.start(project(),dir.filePath("failed.mkv"),{{0},{3}},codec);
+        task.start(project(),dir.filePath("failed.mkv"),{{0},{3}},codec,std::nullopt,std::nullopt,H264Quality::Smaller);
         QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,10000);QVERIFY(!done[0][1].toString().isEmpty());
         clean(dir);const auto result=report(task.diagnosticPath());traceValid(result,"failed");
         QCOMPARE(result["terminatedPhase"].toString(),QString("encode"));
         QCOMPARE(result["settings"].toObject()["vcodec"].toString(),codec);
+        QCOMPARE(result["settings"].toObject()["qualityLevel"].toString(),QString("smaller"));
         QVERIFY(!result["encoderEvidence"].toObject()["available"].toBool());
     }
+    void commitFailurePreservesValidatedMedia_data() {
+        QTest::addColumn<bool>("mp4");QTest::newRow("mkv") << false;QTest::newRow("mp4") << true;
+    }
     void commitFailurePreservesValidatedMedia() {
+        QFETCH(bool,mp4);const auto container=mp4?ExportContainer::Mp4:ExportContainer::Mkv;
         QTemporaryDir dir(scratch());Export task;QSignalSpy done(&task,&Export::done),progress(&task,&Export::progress);
-        const auto target=dir.filePath("occupied.mkv");task.start(project(),target,{{0},{3}},"libx264");
+        const auto target=dir.filePath("occupied"+exportContainerExtension(container));
+        task.start(project(),target,{{0},{3}},"libx264",std::nullopt,std::nullopt,std::nullopt,container);
         QFile existing(target);QVERIFY(existing.open(QIODevice::WriteOnly));existing.write("do not overwrite");existing.close();
         QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,30000);QVERIFY(!done[0][1].toString().isEmpty());
         const auto result=report(task.diagnosticPath());traceValid(result,"failed");
@@ -406,24 +597,121 @@ private slots:
         QVERIFY_EXCEPTION_THROWN(task.start(project(),dir.filePath("output.mkv"),{{0},{3}},"libx264"),std::runtime_error);
         QVERIFY(!task.running());clean(dir);QVERIFY(task.diagnosticPath().isEmpty());
     }
+    void mp4PresentationBoundaries_data() {
+        QTest::addColumn<QString>("change");QTest::addColumn<bool>("accepted");
+        QTest::newRow("negative-dts-and-aac-priming") << QString() << true;
+        QTest::newRow("aac-tail-padding") << QString("tail-padding") << true;
+        for(const auto name:{"audio-start","missing-priming","video-start","video-tail","backwards-dts",
+                             "missing-duration","excessive-padding","missing-stream-index","coarse-timebase"})
+            QTest::newRow(name) << QString(name) << false;
+    }
+    void mp4PresentationBoundaries() {
+        QFETCH(QString,change);QFETCH(bool,accepted);
+        QJsonObject video{{"index",0},{"codec_type","video"},{"time_base","1/15360"},{"start_time","0"},{"duration","1"}};
+        QJsonObject audio{{"index",1},{"codec_type","audio"},{"start_time","0"},{"duration","1"}};
+        auto packet=[](int stream,double pts,double dts,double duration) {
+            return QJsonObject{{"stream_index",stream},{"codec_type",stream?"audio":"video"},
+                {"pts_time",QString::number(pts,'f',9)},{"dts_time",QString::number(dts,'f',9)},
+                {"duration_time",QString::number(duration,'f',9)}};
+        };
+        auto priming=packet(1,-1024.0/48000,-1024.0/48000,1024.0/48000);
+        priming["side_data_list"]=QJsonArray{QJsonObject{{"side_data_type","Skip Samples"},{"skip_samples",1024},{"discard_padding",0}}};
+        QJsonArray head{packet(0,0,-2.0/30,1.0/30),priming,packet(0,2.0/30,-1.0/30,1.0/30),
+            packet(0,1.0/30,0,1.0/30),packet(1,0,0,1024.0/48000)};
+        auto lastAudio=packet(1,47104.0/48000,47104.0/48000,896.0/48000);
+        QJsonArray tail{packet(0,29.0/30,27.0/30,1.0/30),lastAudio};
+        if(change=="audio-start")audio["start_time"]="0.01";
+        if(change=="missing-priming"){priming.remove("side_data_list");head[1]=priming;}
+        if(change=="video-start")head[0]=packet(0,1.0/30,-2.0/30,1.0/30);
+        if(change=="video-tail")tail[0]=packet(0,28.0/30,27.0/30,1.0/30);
+        if(change=="backwards-dts")head[3]=packet(0,1.0/30,-3.0/30,1.0/30);
+        if(change=="missing-duration"){lastAudio.remove("duration_time");tail[1]=lastAudio;}
+        if(change=="missing-stream-index")audio.remove("index");
+        if(change=="coarse-timebase")video["time_base"]="1/2";
+        if(change=="tail-padding"||change=="excessive-padding") {
+            lastAudio["duration_time"]=QString::number(1024.0/48000,'f',9);
+            lastAudio["side_data_list"]=QJsonArray{QJsonObject{{"side_data_type","Skip Samples"},{"skip_samples",0},
+                {"discard_padding",change=="tail-padding"?128:2048}}};tail[1]=lastAudio;
+        }
+        const QJsonObject probe{{"streams",QJsonArray{video,audio}},
+            {"format",QJsonObject{{"start_time","0"},{"duration","1"}}}};
+        const auto evidence=exportMp4TimingEvidence(probe,head,tail,{30});
+        QCOMPARE(evidence["available"].toBool(),accepted);
+        if(accepted) {
+            QVERIFY(evidence["negativeDecodeTimestampsAllowed"].toBool());QVERIFY(!evidence["audioCompared"].toBool());
+            QCOMPARE(evidence["audioFirstSkipSamples"].toInt(),1024);
+            QVERIFY(std::abs(evidence["audioPresentationStartSeconds"].toDouble())<0.000001);
+            QVERIFY(evidence["videoFirstPresentationPacket"].toObject()["dts_time"].toString().toDouble()<0);
+            QCOMPARE(evidence["audioLastDiscardPaddingSamples"].toInt(),change=="tail-padding"?128:0);
+        }else QVERIFY(!evidence["reason"].toString().isEmpty());
+    }
+    void invalidContainerAndSuffix() {
+        QTemporaryDir dir(scratch());Export task;
+        for(const auto container:{ExportContainer::Mkv,ExportContainer::Mp4}) {
+            const auto wrong=container==ExportContainer::Mkv?"wrong.mp4":"wrong.mkv";
+            for(const auto& name:{QString(wrong),QString("wrong.mov"),QString("missing-extension"),QString()})
+                QVERIFY_EXCEPTION_THROWN(task.start(project(),name.isEmpty()?name:dir.filePath(name),{{0},{3}},"libx264",std::nullopt,std::nullopt,std::nullopt,container),std::runtime_error);
+        }
+        QVERIFY_EXCEPTION_THROWN(task.start(project(),dir.filePath("av1.mp4"),{{0},{3}},"av1_nvenc",std::nullopt,std::nullopt,std::nullopt,ExportContainer::Mp4),std::runtime_error);
+        QVERIFY_EXCEPTION_THROWN(resolveExportSettings("libx264",std::nullopt,std::nullopt,std::nullopt,static_cast<ExportContainer>(9)),std::runtime_error);
+        QVERIFY(!task.running());QVERIFY(task.diagnosticPath().isEmpty());clean(dir);
+    }
+    void muxFailureNeverCommits() {
+        const auto oldMode=qgetenv("LOCALCUT_TEST_WORKER");
+        auto restore=qScopeGuard([oldMode]{if(oldMode.isNull())qunsetenv("LOCALCUT_TEST_WORKER");else qputenv("LOCALCUT_TEST_WORKER",oldMode);});
+        qputenv("LOCALCUT_TEST_WORKER","fail-mux");
+        QTemporaryDir dir(scratch());Export task;QSignalSpy done(&task,&Export::done),progress(&task,&Export::progress);
+        const auto target=dir.filePath("failed.mp4");
+        task.start(project(),target,{{0},{3}},"libx264",std::nullopt,std::nullopt,H264Quality::Current,ExportContainer::Mp4);
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,10000);QVERIFY(done[0][1].toString().contains("封装"));
+        QVERIFY(!QFileInfo::exists(target));clean(dir);const auto result=report(task.diagnosticPath());traceValid(result,"failed");
+        QCOMPARE(result["terminatedPhase"].toString(),QString("encode"));QVERIFY(!result["retainedStagedFile"].toBool());
+        QCOMPARE(result["settings"].toObject()["container"].toString(),QString("mp4"));
+        for(const auto& value:progress)QVERIFY(value[0].toInt()<100);
+    }
     void invalidDestination() {
         QTemporaryDir dir(scratch()); QVERIFY(dir.isValid());
         Export task;
         QVERIFY_EXCEPTION_THROWN(task.start(project(), dir.filePath("absent/render.mkv"), {{0},{1}}, "libx264"), std::runtime_error);
         QVERIFY(!task.running()); clean(dir);
     }
+    void rangeWithBlackGapAndExternalAudio_data() {
+        QTest::addColumn<bool>("mp4");QTest::addColumn<QString>("codec");
+        QTest::newRow("mkv") << false << QString("libx264");
+        QTest::newRow("mp4-software") << true << QString("libx264");
+        QTest::newRow("mp4-nvenc") << true << QString("h264_nvenc");
+    }
     void rangeWithBlackGapAndExternalAudio() {
+        QFETCH(bool,mp4);QFETCH(QString,codec);const auto container=mp4?ExportContainer::Mp4:ExportContainer::Mkv;
         QTemporaryDir dir(scratch());QVERIFY(dir.isValid());
         auto p=project();for(auto& c:p.clips)if(c.start.value==120)c.start={150};
-        Export task;QSignalSpy done(&task,&Export::done);const auto output=dir.filePath("gap.mkv");
-        task.start(p,output,{{90},{180}},"libx264");
+        Export task;QSignalSpy done(&task,&Export::done);const auto output=dir.filePath("gap"+exportContainerExtension(container));
+        task.start(p,output,{{90},{180}},codec,std::nullopt,std::nullopt,H264Quality::Current,container);
         QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,30000);QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));
         QVERIFY(QFileInfo(output).size()>0);QVERIFY(!task.running());clean(dir,1);
         // Compare complete-program audio (including A2 through the V1 gap)
         // and all boundary frames, after the worker's full-decode validation.
         const auto projectFile=dir.filePath("project.json");p.save(projectFile);
-        QProcess compare;compare.start(QCoreApplication::applicationDirPath()+"/verify-export.exe",{projectFile,output,"90","180",dir.filePath("comparison.json")});
-        QVERIFY(compare.waitForFinished(30000));QVERIFY2(compare.exitCode()==0,compare.readAllStandardError().constData());
+        // 90 frames leave 640 samples in the last AAC frame. Both channels must
+        // survive that partial frame in both containers; a left-only check missed it.
+        QStringList compareArguments{projectFile,output,"90","180",dir.filePath("comparison.json"),"--strict-audio"};
+        QProcess compare;compare.start(QCoreApplication::applicationDirPath()+"/verify-export.exe",compareArguments);
+        const bool finished=compare.waitForFinished(30000);
+        if(!finished){compare.kill();compare.waitForFinished(5000);}
+        const bool passed=finished&&compare.exitStatus()==QProcess::NormalExit&&compare.exitCode()==0;
+        QString details;
+        if(!passed) {
+            dir.setAutoRemove(false);
+            const auto comparison=report(dir.filePath("comparison.json"));
+            QJsonObject summary;
+            for(const auto& key:{"audioMode","audioComparisonPassed","audioLagIdentifiable","zeroOffsetWorstNormalizedRmse","audioSlices"})
+                if(comparison.contains(key))summary[key]=comparison[key];
+            details=QString("Comparison evidence retained at: %1\nExport diagnostic: %2\nfinished=%3, exitCode=%4\n%5\n%6")
+                .arg(dir.path(),task.diagnosticPath()).arg(finished).arg(compare.exitCode())
+                .arg(QString::fromUtf8(compare.readAllStandardError()),QString::fromUtf8(QJsonDocument(summary).toJson(QJsonDocument::Compact)));
+            qWarning().noquote()<<details;
+        }
+        QVERIFY2(passed,qPrintable(details));
     }
 };
 

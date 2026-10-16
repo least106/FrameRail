@@ -126,6 +126,8 @@ private:
     std::optional<Range> exportRange_;
     QLabel *exportSummary_=nullptr,*exportNotice_=nullptr;
     QLineEdit* exportPath_=nullptr;
+    QComboBox *quality_=nullptr,*format_=nullptr;
+    QHash<QString,H264Quality> exportQualities_;
     quint64 projectEpoch_=0,captureEpoch_=0;
     QString captureDirectory_;
     QPushButton* captureButton_=nullptr;

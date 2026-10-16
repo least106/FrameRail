@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('Regression','Short','FullDirect','FullGap','Analysis','ThreadsPrepare','ThreadsInspect','ThreadsShort','ThreadsFullDirect','ThreadsFullGap')][string]$Mode='Regression',
+    [ValidateSet('Choices','Regression','Short','FullDirect','FullGap','Analysis','ThreadsPrepare','ThreadsInspect','ThreadsShort','ThreadsFullDirect','ThreadsFullGap')][string]$Mode='Regression',
     [string]$BuildDirectory='.deps/build/session',
     [string]$Configuration='.deps/export-baseline-config.json',
     [string]$OutputDirectory=('.deps/logs/export-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))
@@ -299,10 +299,13 @@ function Invoke-ThreadExperiment {
 Push-Location -LiteralPath $ProjectRoot
 try {
     $env:SDL_AUDIODRIVER='dummy';$env:QT_SCALE_FACTOR='1'
-    if($Mode -eq 'Regression') {
+    if($Mode -in @('Regression','Choices')) {
+        if($Mode -eq 'Regression') {
+        Invoke-ExportProcess 'container-tests' "$taskBuildDir\container-tests.exe" @('-o',"$taskLogDir\container-test.txt,txt") 60
         Invoke-ExportProcess 'export-tests' "$taskBuildDir\export-tests.exe" @('-o',"$taskLogDir\export-test.txt,txt") 180
-        Invoke-ExportProcess 'export-ui' "$taskBuildDir\range-editor-tests.exe" @('directRangesAndExport','-o',"$taskLogDir\export-ui.txt,txt") 150
-        Invoke-ExportProcess 'export-choice-ui' "$taskBuildDir\editor-tests.exe" @('controlsKeepPicture:synthetic','-o',"$taskLogDir\export-choice-ui.txt,txt") 90
+        Invoke-ExportProcess 'export-ui' "$taskBuildDir\range-editor-tests.exe" @('directRangesAndExport','-o',"$taskLogDir\export-ui.txt,txt") 300
+        }
+        Invoke-ExportProcess 'export-choice-ui' "$taskBuildDir\editor-tests.exe" @('controlsKeepPicture:synthetic','exportQualityChoices','exportFormatChoices','-o',"$taskLogDir\export-choice-ui.txt,txt") 120
     } else {
         $taskConfig=Get-Content -LiteralPath ([IO.Path]::Combine($ProjectRoot,$Configuration)) -Raw | ConvertFrom-Json
         $taskBaseline=[IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$taskConfig.directory))

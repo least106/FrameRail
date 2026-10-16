@@ -10,7 +10,6 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFile>
-#include <QRegularExpression>
 #include <QJsonDocument>
 #include <QMutex>
 #include <QSaveFile>
@@ -76,27 +75,7 @@ QJsonObject exportProcessContext() {
         {"cpuSetTopology",topology},{"cpu",cpu.value("ProcessorNameString").toString().trimmed()},
         {"os",QSysInfo::prettyProductName()},{"qt",qVersion()}};
 }
-QJsonObject exportH264Evidence(const QString& output) {
-    QJsonObject evidence{{"available",false},{"source","x264 user_data_unregistered SEI"},
-        {"prefixLimitBytes",1024*1024}};
-    QFile file(output);
-    if(!file.open(QIODevice::ReadOnly)){evidence["reason"]=file.errorString();return evidence;}
-    const auto prefix=file.read(1024*1024);evidence["bytesRead"]=prefix.size();
-    const auto uuid=QByteArray::fromHex("dc45e9bde6d948b7962cd820d923eeef");
-    const auto at=prefix.indexOf(uuid+"x264 - core ");
-    if(at<0){evidence["reason"]="x264 parameter SEI not found in bounded prefix";return evidence;}
-    const auto begin=at+uuid.size(),end=prefix.indexOf('\0',begin);
-    if(end<0||end-begin>8192){evidence["reason"]="x264 parameter SEI incomplete";return evidence;}
-    const auto text=QString::fromLatin1(prefix.sliced(begin,end-begin));
-    evidence["parameters"]=text;evidence["offsetBytes"]=at;
-    for(const auto& key:{QString("threads"),QString("lookahead_threads"),QString("sliced_threads")}) {
-        const auto match=QRegularExpression("(?:^| )"+key+"=(\\d+)(?= |$)").match(text);
-        bool ok=false;const auto value=match.captured(1).toInt(&ok);
-        if(!ok){evidence["reason"]="x264 parameter SEI missing "+key;return evidence;}
-        evidence[key]=value;
-    }
-    evidence["available"]=true;return evidence;
-}
+QJsonObject exportH264Evidence(const QString& output) { return boundedH264Evidence(output); }
 int exportVideoThreads(const QString& codec,std::optional<int> experimentalH264Threads) {
     require(codec=="libx264"||codec=="h264_nvenc"||codec=="av1_nvenc","导出编码器不受支持。");
     if(experimentalH264Threads) {
@@ -113,6 +92,83 @@ NvencSettings exportNvencSettings(const QString& codec,std::optional<NvencSettin
             (settings.preset=="p6"&&settings.cq==18),
             "H.264 NVENC 仅支持 p5/CQ18、p5/CQ20 或 p6/CQ18。");
     return settings;
+}
+QString h264QualityName(H264Quality quality) {
+    switch(quality) {
+    case H264Quality::Current:return "current";
+    case H264Quality::Balanced:return "balanced";
+    case H264Quality::Smaller:return "smaller";
+    }
+    require(false,"H.264 质量档位无效。");return {};
+}
+H264Quality h264QualityFromName(const QString& name) {
+    if(name=="current")return H264Quality::Current;
+    if(name=="balanced")return H264Quality::Balanced;
+    if(name=="smaller")return H264Quality::Smaller;
+    require(false,"H.264 质量档位无效："+name);return H264Quality::Current;
+}
+ResolvedExportSettings resolveExportSettings(const QString& codec,std::optional<int> threads,
+    std::optional<NvencSettings> experiment,std::optional<H264Quality> quality,ExportContainer container) {
+    ResolvedExportSettings result;
+    result.codec=codec;result.videoEncoderThreads=exportVideoThreads(codec,threads);
+    result.container=container;result.muxer=exportMuxerName(container); // Also rejects invalid enum values.
+    require(container!=ExportContainer::Mp4||codec=="libx264"||codec=="h264_nvenc","MP4 暂仅支持 H.264。");
+    result.muxFlags=container==ExportContainer::Mp4?QString("+faststart"):QString();
+    const auto nvenc=exportNvencSettings(codec,experiment);
+    if(quality) {
+        h264QualityName(*quality); // Reject out-of-range enum values at the public boundary.
+        require(codec=="libx264"||codec=="h264_nvenc","H.264 质量档位不能用于当前编码器。");
+        require(!threads&&!experiment,"H.264 质量档位不能与线程或 NVENC 实验参数同时使用。");
+    }
+    result.experimentalH264Threads=threads;result.h264NvencSettings=experiment;result.requestedQuality=quality;
+    result.configurationSource=threads?"thread-experiment":experiment?"nvenc-experiment":
+        quality?"product-quality":codec=="av1_nvenc"?"codec-default":"product-default";
+    if(codec!="av1_nvenc"&&!threads&&!experiment)result.qualityLevel=quality.value_or(H264Quality::Current);
+    const auto level=result.qualityLevel.value_or(H264Quality::Current);
+    const int offset=level==H264Quality::Current?0:level==H264Quality::Balanced?2:4;
+    result.qualityMode=codec=="libx264"?"crf":"cq";
+    result.quality=codec=="libx264"?18+offset:codec=="h264_nvenc"?(experiment?nvenc.cq:20+offset):20;
+    result.preset=codec=="libx264"?QString("fast"):codec=="h264_nvenc"?nvenc.preset:QString("p4");
+    return result;
+}
+QJsonObject ResolvedExportSettings::json() const {
+    return {{"configurationVersion",2},{"vcodec",codec},{"acodec","aac"},{"audioBitrate",192000},
+        {"width",1920},{"height",1080},{"fps","30/1"},{"pix_fmt","yuv420p"},
+        {"color","SDR BT.709 limited"},{"sampleRate",48000},{"channels",2},
+        {"container",exportContainerName(container)},{"muxer",muxer},
+        {"muxFlags",muxFlags.isEmpty()?QJsonValue(QJsonValue::Null):QJsonValue(muxFlags)},{"decoderThreads",2},{"consumerThreads",2},{"real_time",-2},
+        {"requestedH264Threads",experimentalH264Threads?QJsonValue(*experimentalH264Threads):QJsonValue(QJsonValue::Null)},
+        {"requestedNvencSettings",h264NvencSettings?QJsonValue(QJsonObject{{"cq",h264NvencSettings->cq},{"preset",h264NvencSettings->preset}}):QJsonValue(QJsonValue::Null)},
+        {"requestedQuality",requestedQuality?QJsonValue(h264QualityName(*requestedQuality)):QJsonValue(QJsonValue::Null)},
+        {"qualityLevel",qualityLevel?QJsonValue(h264QualityName(*qualityLevel)):QJsonValue(QJsonValue::Null)},
+        {"configurationSource",configurationSource},
+        {"videoEncoderThreads",videoEncoderThreads},{"videoThreadProperty",codec=="libx264"?"vthreads":"threads"},
+        {"qualityMode",qualityMode},{"quality",quality},{"preset",preset},
+        {"nvencRateControl",codec=="h264_nvenc"?QJsonValue("vbr"):QJsonValue(QJsonValue::Null)},
+        {"nvencTune",codec=="h264_nvenc"?QJsonValue("hq"):QJsonValue(QJsonValue::Null)},
+        {"nvencMultipass",codec=="h264_nvenc"?QJsonValue("disabled"):QJsonValue(QJsonValue::Null)}};
+}
+ResolvedExportSettings exportSettingsFromJson(const QJsonObject& value) {
+    std::optional<int> threads;std::optional<NvencSettings> nvenc;std::optional<H264Quality> quality;
+    const auto integer=[](const QJsonValue& item) {
+        require(item.isDouble()&&item.toDouble()==item.toInt(),"导出配置整数参数无效。");return item.toInt();
+    };
+    require(value["vcodec"].isString(),"导出配置编码器参数无效。");
+    if(!value["requestedH264Threads"].isNull())threads=integer(value["requestedH264Threads"]);
+    if(!value["requestedNvencSettings"].isNull()) {
+        require(value["requestedNvencSettings"].isObject(),"NVENC 实验配置参数无效。");
+        const auto item=value["requestedNvencSettings"].toObject();
+        require(item.size()==2&&item["preset"].isString(),"NVENC 实验配置参数无效。");
+        nvenc=NvencSettings{integer(item["cq"]),item["preset"].toString()};
+    }
+    if(!value["requestedQuality"].isNull()) {
+        require(value["requestedQuality"].isString(),"H.264 质量参数无效。");
+        quality=h264QualityFromName(value["requestedQuality"].toString());
+    }
+    require(value["container"].isString(),"导出配置容器参数无效。");
+    const auto resolved=resolveExportSettings(value["vcodec"].toString(),threads,nvenc,quality,exportContainerFromName(value["container"].toString()));
+    require(resolved.json()==value,"导出配置参数与受支持的档位或实验不符。");
+    return resolved;
 }
 struct NvencEvidence::State {
     static QMutex mutex;
@@ -185,11 +241,15 @@ QJsonObject NvencEvidence::result() const {
     return result;
 }
 ExportTrace::ExportTrace(const Project& project,const QString& target,const QString& staged,Range range,const QString& codec,
-                         std::optional<int> experimentalH264Threads,std::optional<NvencSettings> h264NvencSettings)
+                         std::optional<int> experimentalH264Threads,std::optional<NvencSettings> h264NvencSettings,
+                         std::optional<H264Quality> quality,ExportContainer container)
+    :ExportTrace(project,target,staged,range,resolveExportSettings(codec,experimentalH264Threads,h264NvencSettings,quality,container)) {}
+ExportTrace::ExportTrace(const Project& project,const QString& target,const QString& staged,Range range,
+                         const ResolvedExportSettings& configuration)
     :start_(exportClockMs())
 {
-    const int videoThreads=exportVideoThreads(codec,experimentalH264Threads);
-    const auto nvenc=exportNvencSettings(codec,h264NvencSettings);
+    auto settings=configuration.json();
+    settings["validationTimeoutPerProcessMs"]=validationTimeoutMs({range.end.value-range.start.value});
     const auto directory=QFileInfo(target).absolutePath()+"/.localcut-exports";
     require(QDir().mkpath(directory),"无法创建导出诊断目录："+directory);
     const auto id=QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -206,20 +266,8 @@ ExportTrace::ExportTrace(const Project& project,const QString& target,const QStr
         {"target",target},{"staged",staged},{"sources",sources},
         {"project",project.json(directory)},{"projectDirectory",directory},
         {"range",QJsonArray{range.start.value,range.end.value}},
-        {"settings",QJsonObject{{"vcodec",codec},{"acodec","aac"},{"audioBitrate",192000},
-            {"width",1920},{"height",1080},{"fps","30/1"},{"pix_fmt","yuv420p"},
-            {"color","SDR BT.709 limited"},{"sampleRate",48000},{"channels",2},
-            {"container","matroska"},{"decoderThreads",2},{"consumerThreads",2},{"real_time",-2},
-            {"requestedH264Threads",experimentalH264Threads?QJsonValue(*experimentalH264Threads):QJsonValue(QJsonValue::Null)},
-            {"videoEncoderThreads",videoThreads},{"videoThreadProperty",codec=="libx264"?"vthreads":"threads"},
-            {"qualityMode",codec=="libx264"?"crf":"cq"},{"quality",codec=="h264_nvenc"?nvenc.cq:codec=="libx264"?18:20},
-            {"preset",codec=="h264_nvenc"?nvenc.preset:codec=="libx264"?QString("fast"):QString("p4")},
-            {"nvencRateControl",codec=="h264_nvenc"?QJsonValue("vbr"):QJsonValue(QJsonValue::Null)},
-            {"nvencTune",codec=="h264_nvenc"?QJsonValue("hq"):QJsonValue(QJsonValue::Null)},
-            {"nvencMultipass",codec=="h264_nvenc"?QJsonValue("disabled"):QJsonValue(QJsonValue::Null)},
-            {"requestedNvencSettings",h264NvencSettings?QJsonValue(QJsonObject{{"cq",h264NvencSettings->cq},{"preset",h264NvencSettings->preset}}):QJsonValue(QJsonValue::Null)},
-            {"validationTimeoutPerProcessMs",validationTimeoutMs({range.end.value-range.start.value})}}},
-        {"timingDefinition","Non-overlapping monotonic milliseconds. prepare includes snapshot, process startup and graph build; encode includes overlapping decode/effects/encode and mux finalization; frame_count includes a bounded encoded-header evidence read, ffprobe and metadata checks; decode_check is full ffmpeg decode; worker_exit includes worker teardown; commit is final rename; cleanup waits for owned children and removes temporary files. Final report serialization is excluded from total. Unmeasured phases are absent, not zero."},
+        {"settings",settings},
+        {"timingDefinition","Non-overlapping monotonic milliseconds. prepare includes snapshot, process startup and graph build; encode includes overlapping decode/effects/encode and mux finalization; frame_count includes bounded container/encoded-video evidence reads, ffprobe, presentation/packet timing and metadata checks; decode_check is full ffmpeg decode; worker_exit includes worker teardown; commit is final rename; cleanup waits for owned children and removes temporary files. Final report serialization is excluded from total. Unmeasured phases are absent, not zero."},
         {"muxMeasuredSeparately",false},{"parentContext",exportProcessContext()}};
     require(save(),"无法写入导出诊断："+path_+"\n"+warning_);
 }

@@ -10,15 +10,20 @@
 #include <optional>
 namespace cut {
 int renderProject(const QStringList& arguments);
+// Validates MP4 presentation boundaries without treating reorder DTS as presentation time.
+QJsonObject exportMp4TimingEvidence(const QJsonObject& probe, const QJsonArray& headPackets,
+                                   const QJsonArray& tailPackets, Frame expectedFrames);
 class Export final:public QObject {
     Q_OBJECT
 public:
     explicit Export(QObject* parent=nullptr);
     ~Export() override;
-    // The optional override is a bounded benchmark experiment, not an editor setting.
+    // Product quality and the bounded benchmark overrides are mutually exclusive.
     void start(const Project& project,const QString& target,Range range,const QString& codec,
                std::optional<int> experimentalH264Threads = std::nullopt,
-               std::optional<NvencSettings> h264NvencSettings = std::nullopt);
+               std::optional<NvencSettings> h264NvencSettings = std::nullopt,
+               std::optional<H264Quality> quality = std::nullopt,
+               ExportContainer container = ExportContainer::Mkv);
     void cancel();
     bool running() const { return busy_; }
     QString diagnosticPath() const { return trace_?trace_->path():QString(); }

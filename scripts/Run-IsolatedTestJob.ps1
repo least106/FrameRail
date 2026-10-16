@@ -54,9 +54,15 @@ public static class FrameRaiProbeDesktop {
     if($taskMode -eq 'AppearanceDiagnostic'){$taskArgs+='-Diagnostic'}
     if($taskMode -eq 'Appearance'){$taskArgs+='-Quick'}
    }
-   {$_ -in @('ExportRegression','ExportShort','ExportFullDirect','ExportFullGap','ExportAnalysis','ExportThreadsPrepare','ExportThreadsInspect','ExportThreadsShort','ExportThreadsFullDirect','ExportThreadsFullGap')} {
+   {$_ -in @('ExportRegression','ExportChoices','ExportShort','ExportFullDirect','ExportFullGap','ExportAnalysis','ExportThreadsPrepare','ExportThreadsInspect','ExportThreadsShort','ExportThreadsFullDirect','ExportThreadsFullGap')} {
     $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-Export.ps1",'-Mode',$taskMode.Substring(6))
     if($taskMode -like 'ExportThreads*'){$taskArgs+=@('-Configuration','.deps/export-threads-config.json')}
+   }
+   {$_ -in @('Mp4Diagnose','Mp4Prepare','Mp4Short','Mp4Full','Mp4FullSupplement','Mp4Playback')} {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-Mp4Export.ps1",'-Mode',$taskMode.Substring(3),'-Configuration','.deps/mp4-export-config.json')
+   }
+   {$_ -in @('QualityPrepare','QualityInspect','QualityShort','QualityFull')} {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-QualityComparison.ps1",'-Mode',$taskMode.Substring(7),'-Configuration','.deps/quality-comparison-config.json')
    }
    {$_ -in @('EncoderPrepare','EncoderInspect','EncoderCalibrate','EncoderShort','EncoderFullDirect','EncoderFullGap')} {
     $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-EncoderComparison.ps1",'-Mode',$taskMode.Substring(7),'-Configuration','.deps/encoder-comparison-config.json')
