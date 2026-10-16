@@ -58,6 +58,12 @@ public static class FrameRaiProbeDesktop {
     $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-Export.ps1",'-Mode',$taskMode.Substring(6))
     if($taskMode -like 'ExportThreads*'){$taskArgs+=@('-Configuration','.deps/export-threads-config.json')}
    }
+   {$_ -in @('AacShort','AacFull')} {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-AacAcceptance.ps1",'-Mode',$taskMode.Substring(3),'-Configuration','.deps/aac-acceptance-config.json')
+   }
+   {$_ -in @('AacDiagnose','AacCandidate')} {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-AacExport.ps1",'-Mode',$taskMode.Substring(3),'-Configuration','.deps/aac-export-config.json')
+   }
    {$_ -in @('Mp4Diagnose','Mp4Prepare','Mp4Short','Mp4Full','Mp4FullSupplement','Mp4Playback')} {
     $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-Mp4Export.ps1",'-Mode',$taskMode.Substring(3),'-Configuration','.deps/mp4-export-config.json')
    }

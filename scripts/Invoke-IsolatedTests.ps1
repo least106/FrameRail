@@ -1,6 +1,6 @@
 ﻿param(
  [Parameter(Mandatory=$true)][string]$TestRoot,
- [ValidateSet('Mp4Diagnose','Mp4Prepare','Mp4Short','Mp4Full','Mp4FullSupplement','Mp4Playback','QualityPrepare','QualityInspect','QualityShort','QualityFull','EncoderPrepare','EncoderInspect','EncoderCalibrate','EncoderShort','EncoderFullDirect','EncoderFullGap','Probe','Smoke','Full','AppearanceDiagnostic','Appearance','AppearanceMatrix','ExportRegression','ExportChoices','ExportShort','ExportFullDirect','ExportFullGap','ExportAnalysis','ExportThreadsPrepare','ExportThreadsInspect','ExportThreadsShort','ExportThreadsFullDirect','ExportThreadsFullGap')][string]$Mode='Smoke',
+ [ValidateSet('AacShort','AacFull','AacCandidate','AacDiagnose','Mp4Diagnose','Mp4Prepare','Mp4Short','Mp4Full','Mp4FullSupplement','Mp4Playback','QualityPrepare','QualityInspect','QualityShort','QualityFull','EncoderPrepare','EncoderInspect','EncoderCalibrate','EncoderShort','EncoderFullDirect','EncoderFullGap','Probe','Smoke','Full','AppearanceDiagnostic','Appearance','AppearanceMatrix','ExportRegression','ExportChoices','ExportShort','ExportFullDirect','ExportFullGap','ExportAnalysis','ExportThreadsPrepare','ExportThreadsInspect','ExportThreadsShort','ExportThreadsFullDirect','ExportThreadsFullGap')][string]$Mode='Smoke',
  [ValidateRange(10,7200)][int]$TimeoutSeconds=1800,
  [int]$SessionId=-1,[string]$User='',[switch]$ListSessions
 )
