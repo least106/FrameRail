@@ -1,0 +1,19 @@
+--- a/src/modules/avformat/consumer_avformat.c
++++ b/src/modules/avformat/consumer_avformat.c
+@@ -1358,6 +1358,16 @@
+         memset(ctx->audio_buf_1, 0, AUDIO_ENCODE_BUFFER_SIZE);
+     }
+ 
++    // AAC always receives a full codec frame below. Pad the interleaved tail
++    // before planar conversion so every channel uses the same full-frame stride.
++    // Otherwise a 640-sample tail is packed at stride 640 but read at stride 1024.
++    if (ctx->audio_codec_id == AV_CODEC_ID_AAC && samples > 0
++        && samples < ctx->audio_input_frame_size) {
++        const int valid_bytes = samples * ctx->sample_bytes * ctx->channels;
++        memset(ctx->audio_buf_1 + valid_bytes, 0, frame_length - valid_bytes);
++        samples = ctx->audio_input_frame_size;
++    }
++
+     // For each output stream
+     for (i = 0; i < MAX_AUDIO_STREAMS && ctx->audio_st[i] && j < ctx->total_channels; i++) {
+         AVStream *stream = ctx->audio_st[i];

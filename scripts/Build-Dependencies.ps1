@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$FfmpegSource,
     [Parameter(Mandatory)][string]$MltSource,
     [switch]$SkipPackages
@@ -49,9 +49,11 @@ if (-not $SkipPackages) {
 $taskMltBuildSource = "$DepsRoot\sources\mlt"
 New-Item -ItemType Directory -Path $taskMltBuildSource -Force | Out-Null
 Copy-Item -Path "$MltSource\*" -Destination $taskMltBuildSource -Recurse -Force
-$taskMltPatch = "$ProjectRoot\dependencies\patches\mlt-7.40-ffmpeg9-msvc.patch"
-Invoke-Checked git @('-C', $taskMltBuildSource, 'apply', '--check', $taskMltPatch)
-Invoke-Checked git @('-C', $taskMltBuildSource, 'apply', $taskMltPatch)
+foreach ($taskMltPatchName in @('mlt-7.40-ffmpeg9-msvc.patch', 'mlt-7.40-aac-planar-tail.patch')) {
+    $taskMltPatch = "$ProjectRoot\dependencies\patches\$taskMltPatchName"
+    Invoke-Checked git @('-C', $taskMltBuildSource, 'apply', '--check', $taskMltPatch)
+    Invoke-Checked git @('-C', $taskMltBuildSource, 'apply', $taskMltPatch)
+}
 $taskModules = @('DECKLINK','FREI0R','GDK','GLAXNIMATE_QT6','JACKRACK','MOVIT','NDI','OLDFILM','OPENCV','OPENFX','PLUSGPL','RTAUDIO','RUBBERBAND','RNNOISE','SDL1','SOX','SPATIALAUDIO','VIDSTAB','VORBIS','XINE')
 $taskMltArgs = @('-S', $taskMltBuildSource, '-B', "$DepsRoot\build\mlt-local", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_INSTALL_PREFIX=$MltPrefix", "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake", '-DVCPKG_MANIFEST_MODE=OFF', "-DVCPKG_INSTALLED_DIR=$DepsRoot\installed", "-DVCPKG_TARGET_TRIPLET=$DepsTriplet", "-DVCPKG_HOST_TRIPLET=$DepsTriplet", "-DVCPKG_OVERLAY_TRIPLETS=$ProjectRoot\dependencies\triplets", '-DWINDOWS_DEPLOY=OFF', '-DBUILD_TESTING=OFF', '-DBUILD_DOCS=OFF', '-DCLANG_FORMAT=OFF', '-DUSE_AVDEVICE=OFF', '-DMOD_AVFORMAT=ON', '-DMOD_QT6=ON', '-DMOD_XML=ON', '-DMOD_SDL2=ON', '-DMOD_RESAMPLE=ON', '-DMOD_PLUS=ON', '-DMOD_NORMALIZE=ON')
 foreach ($taskModule in $taskModules) { $taskMltArgs += "-DMOD_$taskModule=OFF" }
