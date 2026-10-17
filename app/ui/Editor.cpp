@@ -452,7 +452,7 @@ void Editor::tick()
 {
     if(closing_){if(preview_.finished()&&!export_.running()&&!capture_.running()){bool pending=false;for(auto* job:findChildren<Probe*>())pending|=job->running();if(!pending)close();}return;}
     syncCapture();const auto f=preview_.latest();if(!f.error.isEmpty()){stopPreview("预览失败："+f.error);report(f.error);return;}
-    if(f.image.isNull()||f.serial==frameSerial_)return;frameSerial_=f.serial;position_=f.position;monitor_->frame(f.image,f.position,f.version,f.serial);
+    if(f.image.isNull()||f.serial==frameSerial_)return;frameSerial_=f.serial;position_=f.position;lastPreviewTiming_=f.timing;if(lastPreviewTiming_.request)lastPreviewTiming_.uiTaken=previewClockNs();monitor_->frame(f.image,f.position,f.version,f.serial);
     if(!source_){programPosition_=position_;timeline_->setPosition(position_,playing_);}else sourcePositions_[currentAsset_]=position_;
     if(sourceIsImage()){const auto& info=*history_.project.asset(currentAsset_).image;positionLabel_->setText(QString("静态图片 · %1×%2").arg(info.width).arg(info.height));return;}
     positionLabel_->setText(QString("%1:%2:%3  ·  第 %4 / %5 帧").arg(position_/1800,2,10,QChar('0')).arg(position_/30%60,2,10,QChar('0')).arg(position_%30,2,10,QChar('0')).arg(position_).arg(f.length));
@@ -554,7 +554,7 @@ void Editor::nextImport()
         if(arrange_){arrange_=false;command([](auto& p){int at=0;for(const auto& a:p.assets){if(a.hasVideo()){p.insert(a.id,{at},p.firstTrack(true),a.audioIndex());at=p.length().value;}else p.insert(a.id,{60},std::nullopt,a.audioIndex());}});}return;
     }
     const auto path=pendingImports_.takeFirst();auto* job=new Probe(path,this);probe_=job;report("读取素材信息："+QFileInfo(path).fileName(),true);
-    connect(job,&Probe::ready,this,[this,job](Asset a){if(probe_!=job){job->deleteLater();return;}command([&](auto& p){p.assets.push_back(a);});currentAsset_=a.id;selectedAudio_[a.id]=a.audioIndex();refresh(false);assetTabs_->setCurrentIndex(a.isImage()?2:a.videoIndex()>=0?0:1);
+    connect(job,&Probe::ready,this,[this,job](Asset a){if(probe_!=job){job->deleteLater();return;}lastImportTiming_=job->timing();command([&](auto& p){p.assets.push_back(a);});currentAsset_=a.id;selectedAudio_[a.id]=a.audioIndex();refresh(false);assetTabs_->setCurrentIndex(a.isImage()?2:a.videoIndex()>=0?0:1);
         if(!arrange_){source_=true;playing_=false;position_=0;rebuild();}probe_.clear();job->deleteLater();noticeTimer_.stop();notice_->clear();nextImport();});
     connect(job,&Probe::failed,this,[this,job](const QString& error){if(probe_!=job){job->deleteLater();return;}report(error);probe_.clear();job->deleteLater();nextImport();});job->start();
 }

@@ -18,6 +18,7 @@ struct PreviewFrame {
     double requestMs = 0;
     QString error;
     std::vector<float> audio; // Opt-in diagnostic copy of the delivered frame's PCM.
+    PreviewTiming timing;
 };
 // No QObject is captured by media callbacks. Only one pending request and one
 // completed image are retained; all MLT control calls belong to worker_.
@@ -54,6 +55,7 @@ private:
     std::atomic<quint64> wantedVersion_ = 0;
     // Worker changes callback state only after consumer.stop() joins callbacks.
     Request active_;
+    PreviewTiming activeTiming_;
     int length_ = 0;
     int width_ = 1920, height_ = 1080;
     const bool captureAudio_;

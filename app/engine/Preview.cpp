@@ -51,15 +51,19 @@ void Preview::showFrame(mlt_properties, void* object, mlt_event_data data) noexc
     auto& self = *static_cast<Preview*>(object);
     if (self.active_.version != self.wantedVersion_.load()) return;
     try {
+        auto timing=self.activeTiming_;
+        if(timing.request)timing.imageBegin=previewClockNs();
         Mlt::Frame frame(mlt_event_data_to_frame(data));
         auto format = mlt_image_rgb;
         int width = self.width_, height = self.height_;
         const auto* pixels = frame.get_image(format, width, height);
         require(pixels && format == mlt_image_rgb && width > 0 && height > 0,
                 "预览帧解码失败。");
+        if(timing.request)timing.imageEnd=previewClockNs();
         QImage image(pixels, width, height, width * 3, QImage::Format_RGB888);
         // One owned copy before MLT releases the borrowed frame memory.
         auto owned = image.copy();
+        if(timing.request)timing.copyEnd=previewClockNs();
         std::vector<float> pcm;
         if(self.captureAudio_&&self.active_.playing){auto audioFormat=mlt_audio_f32le;int rate=48000,channels=2,samples=1600;
             const auto* audio=static_cast<float*>(frame.get_audio(audioFormat,rate,channels,samples));
@@ -67,10 +71,11 @@ void Preview::showFrame(mlt_properties, void* object, mlt_event_data data) noexc
         }
         std::lock_guard guard(self.mutex_);
         if (self.active_.version != self.wanted_.version) return;
+        if(timing.request)timing.published=previewClockNs();
         self.frame_ = {std::move(owned), frame.get_position(), self.length_,
                        self.active_.version, self.frame_.serial + 1,
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()
-                           - self.active_.time).count(), {},std::move(pcm)};
+                           - self.active_.time).count(), {},std::move(pcm),std::move(timing)};
     } catch (const std::exception& error) {
         std::lock_guard guard(self.mutex_);
         self.frame_.error = QString::fromUtf8(error.what());
@@ -93,6 +98,11 @@ void Preview::work()
             handled = request.version;
         }
         try {
+            PreviewTiming timing;
+            if(previewTimingEnabled()){
+                timing.request=std::chrono::duration_cast<std::chrono::nanoseconds>(request.time.time_since_epoch()).count();
+                timing.worker=previewClockNs();
+            }
             // Consumer::stop joins read-ahead/audio/video threads. No graph or
             // callback data is mutated while a consumer can still access it.
             if (consumer) require(consumer->stop() == 0, "停止预览 consumer 失败。");
@@ -100,13 +110,16 @@ void Preview::work()
             // stop() drains/join readers; SDL clears audio_avail on exit. Purge
             // read-ahead before restarting, retaining the prepared media graph.
             if(consumer)consumer->purge();
+            if(timing.request)timing.stopped=previewClockNs();
             if (!graph || built != request.graphVersion) {
                 listener.reset();
                 consumer.reset();
                 if(graph)graph->flushDecodeDiagnostic();
                 graph.reset();
                 if (!request.factory) continue;
+                if(timing.request)timing.graphBegin=previewClockNs();
                 graph = request.factory();
+                if(timing.request){timing.graphEnd=previewClockNs();timing.producers=graph->constructionTimings;}
                 ++graphBuilds_;
                 length_ = graph->root->get_playtime();
                 width_ = graph->profile.width(); height_ = graph->profile.height();
@@ -126,7 +139,11 @@ void Preview::work()
                 require(listener && listener->is_valid(), "注册预览回调失败。");
                 built = request.graphVersion;
             }
+            if(timing.request)timing.consumerReady=previewClockNs();
+            activeTiming_=std::move(timing);
             active_ = request;
+            if(previewTimingEnabled())for(const auto& producer:graph->diagnosticVideoProducers)
+                producer->set("localcut.preview.version",qint64(request.version));
             if(request.audio)graph->updateAudio(*request.audio);
             graph->root->set("eof", "pause");
             require(graph->root->seek(std::clamp(request.position, 0, std::max(0, length_ - 1))) == 0,
@@ -137,7 +154,9 @@ void Preview::work()
                 require(consumer->start() == 0, "启动声音/预览输出失败。");
                 consumer->set("refresh", 1);
             }else{
+                if(activeTiming_.request)activeTiming_.frameRequest=previewClockNs();
                 auto frame=std::unique_ptr<Mlt::Frame>(graph->root->get_frame());
+                if(activeTiming_.request)activeTiming_.frameReady=previewClockNs();
                 require(frame&&frame->is_valid(),"暂停定位未得到视频帧。");
                 showFrame(nullptr,this,mlt_event_data_from_frame(frame->get_frame()));
             }

@@ -1,0 +1,163 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -169,12 +169,53 @@
+         uint64_t download_count, download_errors, errors;
+         int64_t download_us;
+     } decode_diagnostic;
++    int startup_first_frame;
+ };
+ typedef struct producer_avformat_s *producer_avformat;
+ 
+ // One bounded record per first hardware/software frame, plus a close summary.
+ // No resource names are logged; contextId correlates records within the process.
+ static atomic_uint_fast64_t decode_diagnostic_ids = 0;
++// Startup experiment: bounded QPC intervals, no changes to decode decisions.
++static atomic_int startup_enabled_state = -1;
++static atomic_int startup_records = 0;
++static int64_t startup_begin(void)
++{
++    int enabled = atomic_load(&startup_enabled_state);
++    if (enabled < 0) {
++        const char *value = getenv("LOCALCUT_PREVIEW_TIMING");
++        enabled = value && !strcmp(value, "1");
++        atomic_store(&startup_enabled_state, enabled);
++    }
++    if (!enabled)
++        return 0;
++#if defined(_WIN32)
++    LARGE_INTEGER counter, frequency;
++    QueryPerformanceCounter(&counter);
++    QueryPerformanceFrequency(&frequency);
++    return (counter.QuadPart / frequency.QuadPart) * INT64_C(1000000)
++           + (counter.QuadPart % frequency.QuadPart) * INT64_C(1000000) / frequency.QuadPart;
++#else
++    return av_gettime_relative();
++#endif
++}
++static void startup_emit(producer_avformat self, const char *stage, int64_t begin, int result)
++{
++    if (!begin)
++        return;
++    const int64_t end = startup_begin();
++    const int ordinal = atomic_fetch_add(&startup_records, 1);
++    if (ordinal >= 2048)
++        return;
++    fprintf(stderr,
++            "LOCALCUT_STARTUP {\"schema\":1,\"producer\":\"%" PRIxPTR
++            "\",\"request\":%" PRId64 ",\"stage\":\"%s\",\"beginUs\":%" PRId64
++            ",\"endUs\":%" PRId64 ",\"result\":%d,\"ordinal\":%d}\n",
++            (uintptr_t) self->parent,
++            (int64_t) mlt_properties_get_int64(MLT_PRODUCER_PROPERTIES(self->parent), "localcut.preview.version"),
++            stage, begin, end, result, ordinal);
++}
++
+ static void diagnostic_json_string(char *out, size_t capacity, const char *value)
+ {
+     size_t offset = 0;
+@@ -264,6 +305,10 @@
+ }
+ static void decode_diagnostic_frame(producer_avformat self)
+ {
++    if (!self->startup_first_frame) {
++        self->startup_first_frame = 1;
++        startup_emit(self, "first_decoded_frame", startup_begin(), 0);
++    }
+     if (!self->decode_diagnostic.enabled)
+         return;
+     AVFrame *frame = self->video_frame;
+@@ -275,7 +320,9 @@
+     if (frame->format == AV_PIX_FMT_CUDA && frames && frames->device_ctx
+         && frames->device_ctx->type == AV_HWDEVICE_TYPE_CUDA) {
+         if (++self->decode_diagnostic.hardware_frames == 1) {
++            const int64_t identity_begin = startup_begin();
+             decode_diagnostic_cuda_device(self, frames->device_ctx);
++            startup_emit(self, "diagnostic_identity", identity_begin, self->decode_diagnostic.device_evidence_code);
+             decode_diagnostic_emit(self, "hardwareFrame");
+         }
+     } else {
+@@ -1644,6 +1691,7 @@
+     producer_avformat self, mlt_profile profile, const char *URL, int take_lock, int test_open)
+ {
+     // Return an error code (0 == no error)
++    const int64_t open_begin = startup_begin();
+     int error = 0;
+     mlt_properties properties = MLT_PRODUCER_PROPERTIES(self->parent);
+ 
+@@ -1672,10 +1720,13 @@
+     char *filename = parse_url(profile, URL, &format, &params);
+ 
+     // Now attempt to open the file or device with filename
++    const int64_t format_begin = startup_begin();
+     error = avformat_open_input(&self->video_format, filename, format, &params) < 0;
+     if (error)
+         // If the URL is a network stream URL, then we probably need to open with full URL
+         error = avformat_open_input(&self->video_format, URL, format, &params) < 0;
++
++    startup_emit(self, "format_open", format_begin, error);
+ 
+     // Set MLT properties onto video AVFormatContext
+     if (!error && self->video_format) {
+@@ -1688,7 +1739,9 @@
+     // If successful, then try to get additional info
+     if (!error && self->video_format) {
+         // Get the stream info
++        const int64_t info_begin = startup_begin();
+         error = avformat_find_stream_info(self->video_format, NULL) < 0;
++        startup_emit(self, "stream_info", info_begin, error);
+ 
+         // Continue if no error
+         if (!error && self->video_format) {
+@@ -1789,6 +1842,7 @@
+                 if (self->audio_index != -1 && self->video_index != -1) {
+                     if (self->seekable) {
+                         // And open again for our audio context
++                        const int64_t audio_begin = startup_begin();
+                         avformat_open_input(&self->audio_format, filename, NULL, NULL);
+                         apply_properties(self->audio_format, properties, AV_OPT_FLAG_DECODING_PARAM);
+                         if (self->audio_format->iformat && self->audio_format->iformat->priv_class
+@@ -1797,6 +1851,7 @@
+                                              properties,
+                                              AV_OPT_FLAG_DECODING_PARAM);
+                         avformat_find_stream_info(self->audio_format, NULL);
++                        startup_emit(self, "audio_format_and_info", audio_begin, 0);
+                     } else {
+                         self->audio_format = self->video_format;
+                     }
+@@ -1841,6 +1896,7 @@
+         pthread_mutex_unlock(&self->video_mutex);
+     }
+     mlt_events_unblock(properties, self->parent);
++    startup_emit(self, test_open ? "producer_validate" : "producer_open", open_begin, error);
+ 
+     return error;
+ }
+@@ -3598,11 +3654,13 @@
+ 
+         if (found_hw_pix_fmt) {
+             av_buffer_unref(&self->hwaccel.device_ctx);
++            const int64_t device_begin = startup_begin();
+             int ret = av_hwdevice_ctx_create(&self->hwaccel.device_ctx,
+                                              self->hwaccel.device_type,
+                                              self->hwaccel.device,
+                                              NULL,
+                                              0);
++            startup_emit(self, "hardware_device_init", device_begin, ret);
+             if (self->decode_diagnostic.enabled) {
+                 self->decode_diagnostic.device_init_code = ret;
+                 snprintf(self->decode_diagnostic.device_init, sizeof(self->decode_diagnostic.device_init),
+@@ -3627,6 +3685,7 @@
+         }
+ 
+     skip_hwaccel:
++        const int64_t codec_begin = startup_begin();
+         // If we don't have a codec and we can't initialise it, we can't do much more...
+         pthread_mutex_lock(&self->open_mutex);
+         if (codec && avcodec_open2(codec_context, codec, NULL) >= 0) {
+@@ -3643,6 +3702,7 @@
+             }
+             // Now store the codec with its destructor
+             self->video_codec = codec_context;
++            startup_emit(self, "decoder_open", codec_begin, 0);
+             if (self->decode_diagnostic.enabled) {
+                 snprintf(self->decode_diagnostic.decoder, sizeof(self->decode_diagnostic.decoder),
+                          "%s", codec_context->codec->name);

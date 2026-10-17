@@ -3,6 +3,7 @@
 #include <QString>
 #include <memory>
 #include "model/Project.h"
+#include "PreviewTiming.h"
 
 namespace cut {
 void require(bool ok, const QString& message);
@@ -19,6 +20,7 @@ struct Graph {
     std::unique_ptr<Mlt::Producer> root;
     struct AudioControl { ClipId clip; int track; std::unique_ptr<Mlt::Filter> filter; };
     std::vector<AudioControl> audioControls;
+    QJsonArray constructionTimings; // Opt-in, at most 128 producer records per graph.
     // Populated only for opt-in decoder diagnostics; no still-image producers.
     std::vector<std::unique_ptr<Mlt::Producer>> diagnosticVideoProducers;
     explicit Graph(bool half = false);

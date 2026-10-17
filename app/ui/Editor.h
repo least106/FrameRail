@@ -49,6 +49,8 @@ public:
     const Project& project()const{return history_.project;}
     quint64 graphBuildCount()const{return preview_.graphBuildCount();}
     quint64 previewRequestVersion()const{return preview_.requestVersion();}
+    QJsonObject previewTiming()const{return lastPreviewTiming_.json();}
+    QJsonObject importTiming()const{return lastImportTiming_;}
     void automatedCheck(const QString& directory,bool real=false);
     void captureCurrentFrame(const QString& requestedFile = {});
     bool capturing()const{return capture_.running();}
@@ -112,6 +114,8 @@ private:
     int programPosition_=0;
     QHash<AssetId,int> sourcePositions_;
     quint64 frameSerial_=0;
+    PreviewTiming lastPreviewTiming_;
+    QJsonObject lastImportTiming_;
     AssetId currentAsset_;
     QHash<AssetId,int> selectedAudio_;
     QHash<AssetId,QPointer<Probe>> relocationJobs_;

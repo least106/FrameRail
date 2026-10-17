@@ -202,7 +202,13 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
             const auto& asset=project.asset(c->asset);
             require(QFileInfo::exists(asset.path),"素材丢失，请重定位："+asset.path);
             auto imageProducer=asset.isImage()?stillProducer(g->profile,asset,floorFrame(c->sourceIn).value+c->duration.value):nullptr;
+            const auto producerBegin=previewTimingEnabled()?previewClockNs():0;
             Mlt::Producer producer=imageProducer?Mlt::Producer(*imageProducer):Mlt::Producer(g->profile,"loader",asset.path.toUtf8().constData());
+            const auto producerEnd=producerBegin?previewClockNs():0;
+            if(producerBegin&&g->constructionTimings.size()<128)
+                g->constructionTimings.append(QJsonObject{{"beginNs",producerBegin},{"endNs",producerEnd},
+                    {"producer",QString::number(quintptr(producer.get_producer()),16)},
+                    {"track",t},{"video",video},{"image",asset.isImage()},{"clip",c->id.toString()}});
             require(producer.is_valid(),"MLT 无法读取素材："+asset.path);
             producer.set("audio_index",video?-1:c->stream);
             producer.set("video_index",video?c->stream:-1);

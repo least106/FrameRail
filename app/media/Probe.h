@@ -17,6 +17,7 @@ public:
     ~Probe() override;
     void start();
     void cancel();
+    QJsonObject timing()const{return startedNs_?QJsonObject{{"beginNs",startedNs_},{"endNs",readyNs_}}:QJsonObject{};}
     bool running()const{return imageJob_?imageJob_->running.load():process_.state()!=QProcess::NotRunning;}
 signals:
     void ready(cut::Asset asset);
@@ -28,6 +29,7 @@ private:
     QProcess process_;
     QTimer deadline_;
     bool cancelled_ = false;
+    qint64 startedNs_=0,readyNs_=0;
     QString cancelReason_ = "素材探测已取消。";
 };
 }

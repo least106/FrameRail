@@ -64,7 +64,9 @@ Probe::Probe(QString path,QObject* parent):QObject(parent),path_(std::move(path)
         deadline_.stop(); if(cancelled_){emit failed(cancelReason_);return;}
         try {
             require(code==0 && status==QProcess::NormalExit,"ffprobe 失败："+QString::fromUtf8(process_.readAllStandardError()));
-            emit ready(parseProbe(process_.readAllStandardOutput(),path_));
+            auto asset=parseProbe(process_.readAllStandardOutput(),path_);
+            if(startedNs_)readyNs_=previewClockNs();
+            emit ready(asset);
         } catch(const std::exception& e){emit failed(QString::fromUtf8(e.what()));}
     });
 }
@@ -76,6 +78,7 @@ Probe::~Probe()
 }
 void Probe::start()
 {
+    if(previewTimingEnabled())startedNs_=previewClockNs();
     if(isStillImagePath(path_)) {
         require(!imageJob_,"图片探测不能重复启动。");imageJob_=std::make_shared<ImageJob>();
         const auto job=imageJob_;const auto path=path_;const QPointer<Probe> guard(this);
@@ -86,6 +89,7 @@ void Probe::start()
             if(job->cancelled.load())return;
             QMetaObject::invokeMethod(QCoreApplication::instance(),[guard,job,asset=std::move(asset),error]{
                 if(!guard||job->cancelled.load())return;guard->deadline_.stop();
+                if(guard->startedNs_)guard->readyNs_=previewClockNs();
                 if(error.isEmpty())emit guard->ready(asset);else emit guard->failed(error);
             },Qt::QueuedConnection);
         });deadline_.start();return;
