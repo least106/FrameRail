@@ -31,12 +31,19 @@ Graph::Graph(bool half)
     profile.set_colorspace(709);
     profile.set_explicit(1);
 }
+void Graph::flushDecodeDiagnostic()
+{
+    for(const auto& producer:diagnosticVideoProducers)
+        producer->set("localcut.decode.flush",producer->get_int("localcut.decode.flush")+1);
+}
 std::unique_ptr<Graph> sourceGraph(const QString& path, bool half)
 {
     auto graph = std::make_unique<Graph>(half);
     graph->root = std::make_unique<Mlt::Producer>(graph->profile, "loader", path.toUtf8().constData());
     require(graph->root->is_valid(), "无法打开媒体：" + path);
     graph->root->set("eof", "pause");
+    if(qEnvironmentVariable("LOCALCUT_DECODE_DIAGNOSTIC")=="1")
+        graph->diagnosticVideoProducers.push_back(std::make_unique<Mlt::Producer>(*graph->root));
     return graph;
 }
 namespace {
@@ -205,6 +212,8 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
             producer.set("set.test_image",video?0:1);
             producer.set("threads",2);
             effects(g->profile,producer,*c);
+            if(video&&!asset.isImage()&&qEnvironmentVariable("LOCALCUT_DECODE_DIAGNOSTIC")=="1")
+                g->diagnosticVideoProducers.push_back(std::make_unique<Mlt::Producer>(producer));
             if(!video)g->audioControls.push_back({c->id,t,gain(g->profile,producer,c->gain)});
             const int in=floorFrame(c->sourceIn).value;
             require(playlist.append(producer,in,in+c->duration.value-1)==0,"拼接片段失败。");

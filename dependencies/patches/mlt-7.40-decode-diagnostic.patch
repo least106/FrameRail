@@ -1,0 +1,331 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -50,6 +50,12 @@
+ #include <libavutil/opt.h>
+ #include <libavutil/pixdesc.h>
+ #include <libavutil/samplefmt.h>
++#include <libavutil/time.h>
++#if defined(_WIN32)
++#include <windows.h>
++#include <ffnvcodec/dynlink_cuda.h>
++#include <libavutil/hwcontext_cuda.h>
++#endif
+ #include <libavutil/version.h>
+ #include <libswscale/swscale.h>
+ 
+@@ -150,8 +156,152 @@
+         AVFilterContext *filter_in;
+         AVFilterContext *filter_out;
+     } hwaccel;
++    // Opt-in experiment evidence only; never changes the decoder decision.
++    struct
++    {
++        int enabled;
++        uint64_t context_id;
++        char request[32], device[128], decoder[64];
++        char device_init[32], device_name[256], device_uuid[40];
++        char frame_format[32], software_format[32];
++        int device_init_code, device_evidence_code, threads;
++        uint64_t decoder_opens, hardware_frames, software_frames;
++        uint64_t download_count, download_errors, errors;
++        int64_t download_us;
++    } decode_diagnostic;
+ };
+ typedef struct producer_avformat_s *producer_avformat;
++
++// One bounded record per first hardware/software frame, plus a close summary.
++// No resource names are logged; contextId correlates records within the process.
++static atomic_uint_fast64_t decode_diagnostic_ids = 0;
++static void diagnostic_json_string(char *out, size_t capacity, const char *value)
++{
++    size_t offset = 0;
++    for (const unsigned char *p = (const unsigned char *) value;
++         *p && offset + 7 < capacity; ++p) {
++        if (*p == '"' || *p == '\\') {
++            out[offset++] = '\\';
++            out[offset++] = (char) *p;
++        } else if (*p < 32) {
++            offset += snprintf(out + offset, capacity - offset, "\\u%04x", *p);
++        } else {
++            out[offset++] = (char) *p;
++        }
++    }
++    out[offset] = 0;
++}
++static void decode_diagnostic_emit(producer_avformat self, const char *event)
++{
++    if (!self->decode_diagnostic.enabled)
++        return;
++    char request[200], device[800], decoder[400], name[1600];
++    diagnostic_json_string(request, sizeof(request), self->decode_diagnostic.request);
++    diagnostic_json_string(device, sizeof(device), self->decode_diagnostic.device);
++    diagnostic_json_string(decoder, sizeof(decoder), self->decode_diagnostic.decoder);
++    diagnostic_json_string(name, sizeof(name), self->decode_diagnostic.device_name);
++    fprintf(stderr,
++            "LOCALCUT_DECODE {\"schema\":1,\"type\":\"%s\",\"contextId\":%" PRIu64
++            ",\"decoder\":\"%s\",\"request\":\"%s\",\"requestedDevice\":\"%s\""
++            ",\"deviceInitStatus\":\"%s\",\"deviceInitResult\":%d,\"deviceEvidenceCode\":%d"
++            ",\"deviceName\":\"%s\",\"deviceUuid\":\"%s\",\"threads\":%d"
++            ",\"decoderOpens\":%" PRIu64 ",\"hardwareFrames\":%" PRIu64
++            ",\"softwareFrames\":%" PRIu64 ",\"frameFormat\":\"%s\""
++            ",\"softwareFormat\":\"%s\",\"downloadCount\":%" PRIu64
++            ",\"downloadMs\":%.3f,\"downloadErrors\":%" PRIu64 ",\"errors\":%" PRIu64 "}\n",
++            event, self->decode_diagnostic.context_id, decoder, request, device,
++            self->decode_diagnostic.device_init, self->decode_diagnostic.device_init_code,
++            self->decode_diagnostic.device_evidence_code, name, self->decode_diagnostic.device_uuid,
++            self->decode_diagnostic.threads, self->decode_diagnostic.decoder_opens,
++            self->decode_diagnostic.hardware_frames, self->decode_diagnostic.software_frames,
++            self->decode_diagnostic.frame_format, self->decode_diagnostic.software_format,
++            self->decode_diagnostic.download_count, self->decode_diagnostic.download_us / 1000.0,
++            self->decode_diagnostic.download_errors, self->decode_diagnostic.errors);
++}
++static void decode_diagnostic_cuda_device(producer_avformat self, AVHWDeviceContext *device)
++{
++    self->decode_diagnostic.device_evidence_code = -1;
++#if defined(_WIN32)
++    if (!device || device->type != AV_HWDEVICE_TYPE_CUDA || !device->hwctx)
++        return;
++    HMODULE library = LoadLibraryExW(L"nvcuda.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
++    if (!library)
++        return;
++    tcuCtxPushCurrent_v2 *push = (tcuCtxPushCurrent_v2 *) GetProcAddress(library, "cuCtxPushCurrent_v2");
++    tcuCtxPopCurrent_v2 *pop = (tcuCtxPopCurrent_v2 *) GetProcAddress(library, "cuCtxPopCurrent_v2");
++    tcuCtxGetDevice *get_device = (tcuCtxGetDevice *) GetProcAddress(library, "cuCtxGetDevice");
++    tcuDeviceGetName *get_name = (tcuDeviceGetName *) GetProcAddress(library, "cuDeviceGetName");
++    tcuDeviceGetUuid *get_uuid = (tcuDeviceGetUuid *) GetProcAddress(library, "cuDeviceGetUuid");
++    if (push && pop && get_device && get_name && get_uuid) {
++        AVCUDADeviceContext *cuda = device->hwctx;
++        int result = push(cuda->cuda_ctx);
++        if (result == CUDA_SUCCESS) {
++            CUdevice actual_device;
++            CUuuid uuid;
++            CUcontext previous;
++            result = get_device(&actual_device);
++            if (result == CUDA_SUCCESS)
++                result = get_name(self->decode_diagnostic.device_name,
++                                  sizeof(self->decode_diagnostic.device_name), actual_device);
++            if (result == CUDA_SUCCESS)
++                result = get_uuid(&uuid, actual_device);
++            if (result == CUDA_SUCCESS) {
++                char *target = self->decode_diagnostic.device_uuid;
++                for (int i = 0; i < 16; ++i) {
++                    if (i == 4 || i == 6 || i == 8 || i == 10)
++                        *target++ = '-';
++                    target += snprintf(target, 3, "%02x", (unsigned char) uuid.bytes[i]);
++                }
++            }
++            int pop_result = pop(&previous);
++            if (result == CUDA_SUCCESS)
++                result = pop_result;
++        }
++        self->decode_diagnostic.device_evidence_code = result;
++    }
++    FreeLibrary(library);
++#endif
++}
++static void decode_diagnostic_frame(producer_avformat self)
++{
++    if (!self->decode_diagnostic.enabled)
++        return;
++    AVFrame *frame = self->video_frame;
++    AVHWFramesContext *frames = frame->hw_frames_ctx
++                                   ? (AVHWFramesContext *) frame->hw_frames_ctx->data : NULL;
++    const char *format = av_get_pix_fmt_name(frame->format);
++    snprintf(self->decode_diagnostic.frame_format, sizeof(self->decode_diagnostic.frame_format),
++             "%s", format ? format : "unknown");
++    if (frame->format == AV_PIX_FMT_CUDA && frames && frames->device_ctx
++        && frames->device_ctx->type == AV_HWDEVICE_TYPE_CUDA) {
++        if (++self->decode_diagnostic.hardware_frames == 1) {
++            decode_diagnostic_cuda_device(self, frames->device_ctx);
++            decode_diagnostic_emit(self, "hardwareFrame");
++        }
++    } else {
++        snprintf(self->decode_diagnostic.software_format, sizeof(self->decode_diagnostic.software_format),
++                 "%s", format ? format : "unknown");
++        if (++self->decode_diagnostic.software_frames == 1)
++            decode_diagnostic_emit(self, "softwareFrame");
++    }
++}
++
++// The listener belongs to the producer, not its evictable cached decoder.
++// The application requests one final snapshot after stopping/joining consumers.
++static void decode_diagnostic_changed(mlt_service owner, mlt_producer producer, char *name)
++{
++    (void) owner;
++    if (!name || strcmp(name, "localcut.decode.flush"))
++        return;
++    mlt_cache_item item = mlt_service_cache_get(MLT_PRODUCER_SERVICE(producer), "producer_avformat");
++    producer_avformat self = mlt_cache_item_data(item, NULL);
++    if (self && self->is_mutex_init) {
++        pthread_mutex_lock(&self->video_mutex);
++        decode_diagnostic_emit(self, "snapshot");
++        pthread_mutex_unlock(&self->video_mutex);
++    }
++    mlt_cache_item_close(item);
++}
+ 
+ // Forward references.
+ static int list_components(char *file);
+@@ -280,6 +430,12 @@
+                                   self,
+                                   "property-changed",
+                                   (mlt_listener) property_changed);
++                const char *diagnostic = getenv("LOCALCUT_DECODE_DIAGNOSTIC");
++                if (diagnostic && !strcmp(diagnostic, "1"))
++                    mlt_events_listen(properties,
++                                      producer,
++                                      "property-changed",
++                                      (mlt_listener) decode_diagnostic_changed);
+             }
+         }
+     }
+@@ -1622,7 +1778,7 @@
+                 if (device) {
+                     if (hwaccel_device && hwaccel_device->value)
+                         device = hwaccel_device->value;
+-                    memcpy(self->hwaccel.device, device, strlen(device));
++                    snprintf(self->hwaccel.device, sizeof(self->hwaccel.device), "%s", device);
+                 }
+             }
+ 
+@@ -3014,12 +3170,17 @@
+                                   self->video_send_result);
+                     // Note: decode may fail at the beginning of MPEGfile (B-frames referencing before first I-frame), so allow a few errors.
+                     if (!ignore_send_packet_result(self->video_send_result)) {
++                        if (self->decode_diagnostic.enabled)
++                            ++self->decode_diagnostic.errors;
+                         mlt_log_warning(MLT_PRODUCER_SERVICE(producer),
+                                         "video avcodec_send_packet failed with %d\n",
+                                         self->video_send_result);
+                     } else {
+                         int error = avcodec_receive_frame(self->video_codec, self->video_frame);
+                         if (error < 0) {
++                            if (self->decode_diagnostic.enabled && error != AVERROR(EAGAIN)
++                                && error != AVERROR_EOF)
++                                ++self->decode_diagnostic.errors;
+                             if (error != AVERROR(EAGAIN) && ++decode_errors > 10) {
+                                 mlt_log_warning(MLT_PRODUCER_SERVICE(producer),
+                                                 "video decoding error %d\n",
+@@ -3027,6 +3188,7 @@
+                                 self->last_good_position = POSITION_INVALID;
+                             }
+                         } else {
++                            decode_diagnostic_frame(self);
+                             if (self->hwaccel.device_ctx
+                                 && self->video_frame->format == self->hwaccel.pix_fmt) {
+                                 // Check if we need to set up hardware scaling filter (only once)
+@@ -3064,8 +3226,23 @@
+ 
+                                 // Transfer from hardware to software frame
+                                 AVFrame *sw_video_frame = av_frame_alloc();
++                                const int64_t download_start = self->decode_diagnostic.enabled
++                                                                   ? av_gettime_relative() : 0;
+                                 int transfer_data_result
+                                     = av_hwframe_transfer_data(sw_video_frame, self->video_frame, 0);
++                                if (self->decode_diagnostic.enabled) {
++                                    ++self->decode_diagnostic.download_count;
++                                    self->decode_diagnostic.download_us += av_gettime_relative() - download_start;
++                                    if (transfer_data_result < 0) {
++                                        ++self->decode_diagnostic.download_errors;
++                                        ++self->decode_diagnostic.errors;
++                                    } else {
++                                        const char *format = av_get_pix_fmt_name(sw_video_frame->format);
++                                        snprintf(self->decode_diagnostic.software_format,
++                                                 sizeof(self->decode_diagnostic.software_format),
++                                                 "%s", format ? format : "unknown");
++                                    }
++                                }
+                                 if (transfer_data_result < 0) {
+                                     mlt_log_error(MLT_PRODUCER_SERVICE(producer),
+                                                   "av_hwframe_transfer_data() failed %d\n",
+@@ -3316,6 +3493,28 @@
+ {
+     // Initialise the codec if necessary
+     if (!self->video_codec) {
++        // A reopened codec is a new evidence context: do not attribute old
++        // hardware frames/device identity to a changed stream or fallback.
++        if (self->decode_diagnostic.enabled) {
++            decode_diagnostic_emit(self, "summary");
++            memset(&self->decode_diagnostic, 0, sizeof(self->decode_diagnostic));
++        }
++        const char *diagnostic = getenv("LOCALCUT_DECODE_DIAGNOSTIC");
++        self->decode_diagnostic.enabled = diagnostic && !strcmp(diagnostic, "1");
++        if (self->decode_diagnostic.enabled) {
++            if (!self->decode_diagnostic.context_id)
++                self->decode_diagnostic.context_id = atomic_fetch_add(&decode_diagnostic_ids, 1) + 1;
++            const char *request = getenv("MLT_AVFORMAT_HWACCEL");
++            snprintf(self->decode_diagnostic.request, sizeof(self->decode_diagnostic.request),
++                     "%s", request && *request ? request : "software");
++            snprintf(self->decode_diagnostic.device, sizeof(self->decode_diagnostic.device),
++                     "%s", self->hwaccel.device);
++            snprintf(self->decode_diagnostic.device_init, sizeof(self->decode_diagnostic.device_init),
++                     "%s", "not-requested");
++            self->decode_diagnostic.device_init_code = 0;
++            self->decode_diagnostic.device_evidence_code = -1;
++            ++self->decode_diagnostic.decoder_opens;
++        }
+         // Get the video stream
+         AVStream *stream = self->video_format->streams[index];
+ 
+@@ -3335,9 +3534,14 @@
+                 codec = avcodec_find_decoder(codec_params->codec_id);
+         }
+ 
++        if (self->decode_diagnostic.enabled)
++            snprintf(self->decode_diagnostic.decoder, sizeof(self->decode_diagnostic.decoder),
++                     "%s", codec ? codec->name : "unavailable");
+         // Setup the codec context
+         AVCodecContext *codec_context = avcodec_alloc_context3(codec);
+         if (!codec_context) {
++            if (self->decode_diagnostic.enabled)
++                ++self->decode_diagnostic.errors;
+             mlt_log_error(MLT_PRODUCER_SERVICE(self->parent),
+                           "Failed to allocate the decoder context for video stream #%d\n",
+                           index);
+@@ -3399,6 +3603,11 @@
+                                              self->hwaccel.device,
+                                              NULL,
+                                              0);
++            if (self->decode_diagnostic.enabled) {
++                self->decode_diagnostic.device_init_code = ret;
++                snprintf(self->decode_diagnostic.device_init, sizeof(self->decode_diagnostic.device_init),
++                         "%s", ret >= 0 ? "ok" : "failed");
++            }
+             if (ret >= 0) {
+                 codec_context->hw_device_ctx = av_buffer_ref(self->hwaccel.device_ctx);
+                 mlt_log_info(MLT_PRODUCER_SERVICE(self->parent),
+@@ -3411,6 +3620,9 @@
+                                 ret);
+             }
+         } else {
++            if (self->decode_diagnostic.enabled)
++                snprintf(self->decode_diagnostic.device_init, sizeof(self->decode_diagnostic.device_init),
++                         "%s", "unsupported-codec");
+             mlt_log_warning(MLT_PRODUCER_SERVICE(self->parent), "failed to find hw_pix_fmt\n");
+         }
+ 
+@@ -3431,8 +3643,15 @@
+             }
+             // Now store the codec with its destructor
+             self->video_codec = codec_context;
++            if (self->decode_diagnostic.enabled) {
++                snprintf(self->decode_diagnostic.decoder, sizeof(self->decode_diagnostic.decoder),
++                         "%s", codec_context->codec->name);
++                self->decode_diagnostic.threads = codec_context->thread_count;
++            }
+         } else {
+             // Remember that we can't use this later
++            if (self->decode_diagnostic.enabled)
++                ++self->decode_diagnostic.errors;
+             self->video_index = -1;
+             pthread_mutex_unlock(&self->open_mutex);
+             return 0;
+@@ -4575,6 +4794,8 @@
+         mlt_events_disconnect(MLT_PRODUCER_PROPERTIES(self->parent), self);
+     pthread_mutex_unlock(&self->close_mutex);
+ 
++    decode_diagnostic_emit(self, "summary");
++
+     // Cleanup av contexts
+     av_packet_unref(&self->pkt);
+     av_frame_free(&self->video_frame);

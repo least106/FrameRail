@@ -32,6 +32,7 @@ public:
     void shutdown();
     bool finished() const { return finished_.load(); }
     quint64 graphBuildCount() const { return graphBuilds_.load(); }
+    quint64 requestVersion() const { return wantedVersion_.load(); }
 private:
     struct Request {
         GraphFactory factory;

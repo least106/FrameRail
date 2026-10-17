@@ -239,6 +239,10 @@ static int renderImpl(const QStringList& args)
     require(consumer.connect(*cut)==0,"连接导出图失败。");
     exportStage("encode");
     const int consumerResult=consumer.run();
+    if(qEnvironmentVariable("LOCALCUT_DECODE_DIAGNOSTIC")=="1") {
+        require(consumer.stop()==0,"停止实验导出 consumer 失败。");
+        graph->flushDecodeDiagnostic();
+    }
     if(nvencEvidence) {
         const auto evidence=nvencEvidence->result();exportDetail("encoderEvidence",evidence);
         const auto actual=evidence["encoderOptionsAtClose"].toObject();
@@ -314,7 +318,7 @@ Export::Export(QObject* parent):QObject(parent)
         catch(const std::exception& e){errors_+=e.what();process_.kill();}
     });
     connect(&process_,&QProcess::readyReadStandardOutput,this,[this]{readOutput();});
-    connect(&process_,&QProcess::readyReadStandardError,this,[this]{errors_+=process_.readAllStandardError();if(errors_.size()>65536)errors_=errors_.right(65536);});
+    connect(&process_,&QProcess::readyReadStandardError,this,[this]{readErrors();});
     connect(&process_,&QProcess::errorOccurred,this,[this](QProcess::ProcessError error){
         if(error==QProcess::FailedToStart){
             finalError_="导出程序无法启动："+process_.errorString();finalStatus_=cancelled_?"cancelled":"failed";
@@ -322,7 +326,7 @@ Export::Export(QObject* parent):QObject(parent)
         }
     });
     connect(&process_,&QProcess::finished,this,[this](int code,QProcess::ExitStatus status){
-        readOutput();errors_+=process_.readAllStandardError();
+        readOutput();readErrors();
         finalStatus_=cancelled_?"cancelled":"failed";
         if(cancelled_)finalError_="导出已取消。";
         else if(code==validationTimeoutExitCode&&status==QProcess::NormalExit){
@@ -338,6 +342,17 @@ Export::Export(QObject* parent):QObject(parent)
         trace_->detail("workerExit",QJsonObject{{"code",code},{"crashed",status==QProcess::CrashExit}});
         beginCleanup(finalStatus_=="success"?"complete":finalStatus_);finish();
     });
+}
+void Export::readErrors()
+{
+    if(!process_.isOpen())return;
+    const auto bytes=process_.readAllStandardError();
+    errors_+=bytes;if(errors_.size()>65536)errors_=errors_.right(65536);
+    // Opt-in experiment: retain the worker's bounded decoder evidence even on success.
+    // Normal exports keep their existing quiet stderr and bounded error tail.
+    if(qEnvironmentVariable("LOCALCUT_DECODE_DIAGNOSTIC")=="1"&&!bytes.isEmpty()) {
+        std::fwrite(bytes.constData(),1,size_t(bytes.size()),stderr);std::fflush(stderr);
+    }
 }
 void Export::readOutput(bool notify)
 {
@@ -392,6 +407,7 @@ Export::~Export()
             qWarning().noquote()<<"导出析构等待进程失败："<<process_.errorString();retained_=true;
         }
     }
+    readErrors(); // Preserve opt-in decoder evidence already written before cancellation.
     if(job_){
         try{job_->waitForFinished();}
         catch(const std::exception& error){qWarning("导出析构无法确认进程树退出：%s",error.what());retained_=true;}

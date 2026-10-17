@@ -19,7 +19,11 @@ struct Graph {
     std::unique_ptr<Mlt::Producer> root;
     struct AudioControl { ClipId clip; int track; std::unique_ptr<Mlt::Filter> filter; };
     std::vector<AudioControl> audioControls;
+    // Populated only for opt-in decoder diagnostics; no still-image producers.
+    std::vector<std::unique_ptr<Mlt::Producer>> diagnosticVideoProducers;
     explicit Graph(bool half = false);
+    // Caller must stop/join all consumers before requesting the bounded snapshot.
+    void flushDecodeDiagnostic();
     // Only call with the consumer stopped and all frame readers joined.
     void updateAudio(const Project& project);
 };

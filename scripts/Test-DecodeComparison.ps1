@@ -1,0 +1,264 @@
+﻿param([ValidateSet('Correctness','Short','Full','Regression','Fallback')][string]$Mode='Correctness')
+$ErrorActionPreference='Stop'
+. "$PSScriptRoot\Test-Session.ps1"
+$taskSession=Assert-IsolatedTestSession
+. "$PSScriptRoot\Enter-Dev.ps1"
+$taskBin=Join-Path $ProjectRoot '.deps\build\session'
+$taskBinding=Get-Content -LiteralPath "$ProjectRoot\.deps\decode-deployment.json" -Raw | ConvertFrom-Json
+$taskConfig=Get-Content -LiteralPath "$ProjectRoot\.deps\decode-config.json" -Raw | ConvertFrom-Json
+$taskDirectory=Join-Path $ProjectRoot ('.deps\decode-comparison\'+$env:FRAMERAI_TEST_JOB_ID)
+if(Test-Path -LiteralPath $taskDirectory){throw 'Decode experiment directory already exists'}
+New-Item -ItemType Directory -Path $taskDirectory | Out-Null
+$taskProcesses=@();$taskTrials=@();$taskFailures=@();$taskFailure=$null
+$taskOldDirectory=Get-Location;$taskSaved=@{}
+foreach($taskKey in @('SDL_AUDIODRIVER','MLT_AVFORMAT_HWACCEL','MLT_AVFORMAT_HWACCEL_DEVICE','LOCALCUT_DECODE_DIAGNOSTIC','MLT_AVFORMAT_HWACCEL_PPS','LOCALCUT_STILL_DIR')){$taskSaved[$taskKey]=[Environment]::GetEnvironmentVariable($taskKey,'Process')}
+function Save-DecodeJson([string]$Path,$Value){$Value | ConvertTo-Json -Depth 60 | Set-Content -LiteralPath $Path -Encoding UTF8}
+function Assert-DecodeSnapshot {
+ if(-not $taskBinding.files -or @($taskBinding.files).Count -eq 0){throw 'Empty experiment binding'}
+ foreach($taskKey in @('source','motion','mixed','images','full')){if($taskConfig.$taskKey -ne $taskBinding.conditions.$taskKey){throw "Experiment project/source selection changed: $taskKey"}}
+ foreach($taskBound in @($taskBinding.files)){
+  if([string]$taskBound.sha256 -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $taskBound.path -Algorithm SHA256).Hash -ne $taskBound.sha256){throw "Changed experiment snapshot: $($taskBound.path)"}
+ }
+}
+function Set-DecodeMode([string]$Decode){
+ $env:LOCALCUT_DECODE_DIAGNOSTIC='1';$env:MLT_AVFORMAT_HWACCEL_PPS=$null
+ if($Decode -eq 'software'){$env:MLT_AVFORMAT_HWACCEL=$null;$env:MLT_AVFORMAT_HWACCEL_DEVICE=$null}
+ elseif($Decode -eq 'cuda'){$env:MLT_AVFORMAT_HWACCEL='cuda';$env:MLT_AVFORMAT_HWACCEL_DEVICE='0'}
+ elseif($Decode -eq 'invalid-device'){$env:MLT_AVFORMAT_HWACCEL='cuda';$env:MLT_AVFORMAT_HWACCEL_DEVICE='99999'}
+ else{throw "Unknown decode mode: $Decode"}
+}
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class DecodeLoad {
+ [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle,out long kernel,out long user);
+ public static long[] Read(){long i,k,u;if(!GetSystemTimes(out i,out k,out u))throw new Exception("GetSystemTimes failed");return new long[]{i,k+u};}
+}
+"@
+function Invoke-DecodeProcess([string]$Name,[string]$Exe,[string[]]$Arguments,[int]$Seconds){
+ $null=Assert-IsolatedTestSession;Assert-DecodeSnapshot
+ $taskLogs=Join-Path $taskDirectory $Name
+ if(Test-Path -LiteralPath $taskLogs){throw "Process log already exists: $Name"}
+ New-Item -ItemType Directory -Path $taskLogs | Out-Null
+ $taskArgs=@($Arguments | ForEach-Object {if($_.Contains('"') -or $_.EndsWith('\')){throw 'Unsupported argument quoting'};'"'+$_+'"'})
+ $taskProcess=$null;$taskCode=1;$taskError=$null;$taskWatch=[Diagnostics.Stopwatch]::StartNew();$taskSamples=@();$taskPrevious=[DecodeLoad]::Read()
+ try{
+  $taskStart=@{FilePath=$Exe;WorkingDirectory=$ProjectRoot;WindowStyle='Hidden';PassThru=$true;RedirectStandardOutput="$taskLogs\stdout.txt";RedirectStandardError="$taskLogs\stderr.txt"}
+  if($Exe.StartsWith($taskBin+'\',[StringComparison]::OrdinalIgnoreCase)){$taskStart.Remove('WindowStyle');$taskStart.NoNewWindow=$true}
+  if($taskArgs.Count){$taskStart.ArgumentList=$taskArgs}
+  $taskProcess=Start-Process @taskStart;[void]$taskProcess.Handle
+  while(-not $taskProcess.WaitForExit(1000)){
+   $taskCurrent=[DecodeLoad]::Read();$taskDelta=$taskCurrent[1]-$taskPrevious[1];$taskCpu=$null
+   if($taskDelta -gt 0){$taskCpu=100*(1-($taskCurrent[0]-$taskPrevious[0])/[double]$taskDelta)}
+   $taskPrevious=$taskCurrent;$taskAffinity=$null;$taskMemory=$null
+   try{$taskProcess.Refresh();$taskAffinity=$taskProcess.ProcessorAffinity.ToInt64().ToString('x');$taskMemory=$taskProcess.WorkingSet64}catch{}
+   $taskSamples += [pscustomobject]@{seconds=$taskWatch.Elapsed.TotalSeconds;systemCpuPercent=$taskCpu;runnerAffinityHex=$taskAffinity;runnerWorkingSetBytes=$taskMemory}
+   if($taskWatch.Elapsed.TotalSeconds -gt $Seconds){$taskCode=124;throw "Process timeout: $Name"}
+  }
+  $taskCode=$taskProcess.ExitCode;if($null -eq $taskCode){throw 'Missing process exit code'}
+ }catch{$taskError=$_.Exception.Message}
+ finally{
+  if($taskProcess){
+   try{if(-not $taskProcess.HasExited){
+    $taskKiller=Start-Process -FilePath "$env:SystemRoot\System32\taskkill.exe" -ArgumentList @('/PID',[string]$taskProcess.Id,'/T','/F') -WindowStyle Hidden -PassThru -RedirectStandardOutput "$taskLogs\cleanup.txt" -RedirectStandardError "$taskLogs\cleanup-error.txt"
+    try{if(-not $taskKiller.WaitForExit(10000)){$taskKiller.Kill();throw 'Owned process cleanup timeout'}}finally{$taskKiller.Dispose()}
+    if(-not $taskProcess.WaitForExit(10000)){throw 'Owned process did not stop'}
+   }}catch{$taskCode=1;$taskError=$_.Exception.Message}finally{$taskProcess.Dispose()}
+  }
+  $taskWatch.Stop()
+  $taskRecord=[pscustomobject]@{name=$Name;exe=$Exe;arguments=$Arguments;exitCode=$taskCode;error=$taskError;seconds=$taskWatch.Elapsed.TotalSeconds;session=$taskSession.Id;account=$taskSession.Account;decode=$env:MLT_AVFORMAT_HWACCEL;device=$env:MLT_AVFORMAT_HWACCEL_DEVICE;logs=$taskLogs;load=$taskSamples}
+  $script:taskProcesses+=$taskRecord;Save-DecodeJson "$taskLogs\result.json" $taskRecord
+ }
+ Write-Host "$Name : exit $taskCode"
+ if($taskError -or $taskCode -ne 0){throw "Failed $Name : $taskError (exit $taskCode); logs: $taskLogs"}
+}
+function Read-DecodeEvidence([string]$Name,[string]$Decode,[switch]$AllowFallback){
+ $taskEvents=@()
+ foreach($taskLine in [IO.File]::ReadLines("$taskDirectory\$Name\stderr.txt")){
+  $taskIndex=$taskLine.IndexOf('LOCALCUT_DECODE ')
+  if($taskIndex -ge 0){$taskEvents+=($taskLine.Substring($taskIndex+16) | ConvertFrom-Json)}
+ }
+ $taskFinalContexts=@{}
+ foreach($taskEvent in $taskEvents){if($taskEvent.type -in @('summary','snapshot')){$taskFinalContexts[[string]$taskEvent.contextId]=$taskEvent}}
+ $taskSummaries=@($taskFinalContexts.Values | Where-Object {($_.hardwareFrames+$_.softwareFrames) -gt 0})
+ if($taskSummaries.Count -eq 0){throw "No actual decoder frame evidence: $Name"}
+ $taskHardware=0;$taskSoftware=0
+ foreach($taskItem in $taskSummaries){
+  foreach($taskField in @('schema','type','decoder','request','requestedDevice','deviceInitStatus','deviceInitResult','deviceEvidenceCode','deviceName','deviceUuid','hardwareFrames','softwareFrames','frameFormat','downloadCount','downloadMs','downloadErrors','errors')){if(-not $taskItem.PSObject.Properties[$taskField]){throw "Missing decoder evidence field $taskField : $Name"}}
+  if($taskItem.schema -ne 1 -or $taskItem.errors -ne 0){throw "Decode errors or unknown diagnostic schema: $Name"}
+  $taskHardware+=$taskItem.hardwareFrames;$taskSoftware+=$taskItem.softwareFrames
+  if($taskItem.hardwareFrames -gt 0 -and ($taskItem.deviceEvidenceCode -ne 0 -or $taskItem.deviceInitStatus -ne 'ok' -or $taskItem.deviceInitResult -lt 0 -or $taskItem.frameFormat -ne 'cuda' -or $taskItem.downloadCount -ne $taskItem.hardwareFrames -or $taskItem.request -ne 'cuda' -or $taskItem.requestedDevice -ne '0')){throw "Incomplete actual CUDA hardware evidence: $Name"}
+  if($Decode -eq 'cuda' -and $taskItem.softwareFrames -gt 0 -and (-not $AllowFallback -or $taskItem.decoder -ne 'ffv1' -or $taskItem.deviceInitStatus -ne 'unsupported-codec' -or $taskItem.hardwareFrames -ne 0)){throw "Unexpected software fallback: $Name"}
+  if($Decode -eq 'software' -and ($taskItem.request -ne 'software' -or $taskItem.deviceInitStatus -ne 'not-requested' -or $taskItem.downloadCount -ne 0)){throw "Software request/evidence mismatch: $Name"}
+  if($Decode -eq 'invalid-device' -and ($taskItem.request -ne 'cuda' -or $taskItem.requestedDevice -ne '99999' -or $taskItem.deviceInitStatus -ne 'failed' -or $taskItem.deviceInitResult -ge 0)){throw "No actual invalid-device initialization failure: $Name"}
+  if($taskItem.downloadErrors -gt 0){throw "Hardware frame download failed: $Name"}
+  if($taskItem.hardwareFrames -gt 0 -and ($taskItem.deviceName -notmatch 'RTX 5070 Ti' -or -not $taskItem.deviceUuid)){throw "Actual CUDA context identity missing/wrong: $Name"}
+ }
+ if($Decode -eq 'software' -and $taskHardware -ne 0){throw "Software baseline used hardware frames: $Name"}
+ if($Decode -eq 'cuda' -and -not $AllowFallback -and ($taskHardware -le 0 -or $taskSoftware -ne 0)){throw "Hardware sample fell back to software: $Name"}
+ if($Decode -eq 'invalid-device' -and ($taskHardware -ne 0 -or $taskSoftware -le 0)){throw "Initialization failure was not a visible software fallback: $Name"}
+ $taskEvidence=[pscustomobject]@{name=$Name;mode=$Decode;hardwareFrames=$taskHardware;softwareFrames=$taskSoftware;fallback=($Decode -ne 'software' -and $taskSoftware -gt 0);summaries=$taskSummaries;events=$taskEvents}
+ Save-DecodeJson "$taskDirectory\$Name\decoder-evidence.json" $taskEvidence
+ return $taskEvidence
+}
+function Invoke-DecodeExport([string]$Name,[string]$Project,[string]$Decode,[switch]$Verify,[switch]$AllowFallback,[int]$Deadline=300){
+ Set-DecodeMode $Decode
+ $taskOutput="$taskDirectory\$Name.mp4";$taskResult="$taskDirectory\$Name-export.json"
+ Invoke-DecodeProcess $Name "$taskBin\export-benchmark.exe" @('run',$Project,$taskOutput,$taskResult,"$Deadline",'--codec','h264_nvenc','--quality','current','--container','mp4') ($Deadline+30)
+ $taskRun=Get-Content -LiteralPath $taskResult -Raw | ConvertFrom-Json
+ $taskDiag=Get-Content -LiteralPath $taskRun.diagnostic -Raw | ConvertFrom-Json
+ if($taskRun.error -or $taskRun.harnessTimeout -or $taskDiag.status -ne 'success' -or $taskDiag.totalMs -ne $taskDiag.phaseSumMs){throw "Export failed: $Name"}
+ if($taskDiag.settings.vcodec -ne 'h264_nvenc' -or $taskDiag.settings.preset -ne 'p5' -or $taskDiag.settings.quality -ne 20 -or $taskDiag.settings.audioBitrate -ne 320000 -or $taskDiag.settings.container -ne 'mp4'){throw "Export settings changed: $Name"}
+ foreach($taskPhase in @('frame_count','decode_check','commit')){if(@($taskDiag.phases | Where-Object {$_.name -eq $taskPhase -and $_.result -eq 'complete'}).Count -ne 1){throw "Missing completed $taskPhase"}}
+ $taskEvidence=Read-DecodeEvidence $Name $Decode -AllowFallback:$AllowFallback
+ $taskVerification=$null
+ if($Verify){
+  # Independent reference must always use software, including for CUDA exports.
+  Set-DecodeMode 'software'
+  $taskBegin=[string]$taskDiag.range[0];$taskEnd=[string]$taskDiag.range[1]
+  $taskOptions=@($Project,$taskOutput,$taskBegin,$taskEnd,"$taskDirectory\$Name-comparison.json",'--strict-audio','--frames-dir',"$taskDirectory\$Name-frames",'--audio-evidence-dir',"$taskDirectory\$Name-pcm")
+  if([int]$taskEnd -gt 1800){$taskOptions+=@('--sparse-pictures','--sample-audio')}
+  Invoke-DecodeProcess ($Name+'-compare') "$taskBin\verify-export.exe" $taskOptions 300
+  $taskVerification=Get-Content -LiteralPath "$taskDirectory\$Name-comparison.json" -Raw | ConvertFrom-Json
+  if(-not $taskVerification.pictureTolerancePassed -or -not $taskVerification.audioComparisonPassed -or $taskVerification.audioComparisonShiftSamples -ne 0){throw "Independent export correctness failed: $Name"}
+ }
+ $taskTrial=[pscustomobject]@{kind='export';name=$Name;decode=$Decode;project=$Project;diagnostic=$taskRun.diagnostic;totalMs=$taskDiag.totalMs;phases=$taskDiag.phases;evidence=$taskEvidence;comparison=$taskVerification}
+ $script:taskTrials+=$taskTrial
+}
+try{
+ Set-Location -LiteralPath $ProjectRoot;$env:SDL_AUDIODRIVER='dummy';$env:LOCALCUT_STILL_DIR=Join-Path $taskDirectory 'fixtures'
+ Assert-DecodeSnapshot
+ Copy-Item -LiteralPath "$ProjectRoot\.deps\decode-deployment.json" -Destination "$taskDirectory\deployment.json"
+ Copy-Item -LiteralPath "$ProjectRoot\.deps\decode-config.json" -Destination "$taskDirectory\config.json"
+ Save-DecodeJson "$taskDirectory\plan.json" ([pscustomobject]@{mode=$Mode;job=$env:FRAMERAI_TEST_JOB_ID;account=$taskSession.Account;sid=$taskSession.UserSid;session=$taskSession.Id;rgbRmseLimit=1;exportRgbLimit=8;audioNormalizedLimit=.12;silenceAbsoluteLimit=.00001;identifiableLag=0;preview='960x540, distinct request version/serial at paint completion';encoding='h264_nvenc p5 CQ20 MP4 AAC320k';improvementThreshold=.10;baselineVariation='range of three software rounds';cache='OS cache not flushed; first process and warmup separate; never called cold';timing='program presentation excludes RDP transport and physical scanout';affinity='unchanged, auxiliary load recorded';order=@('warmup:software,cuda','round1:software,cuda','round2:cuda,software','round3:software,cuda')})
+ Set-DecodeMode 'software'
+ Invoke-DecodeProcess 'ffmpeg-version' (Join-Path $env:LOCALCUT_FFMPEG_BIN 'ffmpeg.exe') @('-version') 15
+ $taskNvidia=(Get-Command nvidia-smi.exe -ErrorAction Stop).Source
+ Invoke-DecodeProcess 'gpu-inventory' $taskNvidia @('--query-gpu=index,name,uuid,driver_version,memory.total','--format=csv') 15
+ if($Mode -eq 'Correctness'){
+  foreach($taskScene in @('motion','mixed','images')){foreach($taskDecode in @('software','cuda')){Invoke-DecodeExport "$taskScene-$taskDecode-export" $taskConfig.$taskScene $taskDecode -Verify -AllowFallback:($taskScene -eq 'images')}}
+  foreach($taskScene in @('motion','mixed','images')){
+   $taskProject=$taskConfig.$taskScene
+   foreach($taskDecode in @('software','cuda')){
+    Set-DecodeMode $taskDecode;$taskName="$taskScene-$taskDecode"
+    Invoke-DecodeProcess $taskName "$taskBin\decode-correctness.exe" @('capture',$taskProject,"$taskDirectory\$taskName-frames",$taskDecode) 300
+    $null=Read-DecodeEvidence $taskName $taskDecode -AllowFallback:($taskScene -eq 'images')
+   }
+   Set-DecodeMode 'software'
+   Invoke-DecodeProcess "$taskScene-compare" "$taskBin\decode-correctness.exe" @('compare',"$taskDirectory\$taskScene-software-frames","$taskDirectory\$taskScene-cuda-frames","$taskDirectory\$taskScene-rgb-pcm.json") 120
+  }
+  foreach($taskDecode in @('software','cuda')){
+   Set-DecodeMode $taskDecode;$taskName="source-$taskDecode"
+   Invoke-DecodeProcess $taskName "$taskBin\decode-correctness.exe" @('capture',$taskConfig.motion,"$taskDirectory\$taskName-frames",$taskDecode,'--source') 300
+   $null=Read-DecodeEvidence $taskName $taskDecode
+  }
+  Set-DecodeMode 'software'
+  Invoke-DecodeProcess 'source-compare' "$taskBin\decode-correctness.exe" @('compare',"$taskDirectory\source-software-frames","$taskDirectory\source-cuda-frames","$taskDirectory\source-rgb.json") 120
+  Set-DecodeMode 'invalid-device'
+  Invoke-DecodeProcess 'invalid-device' "$taskBin\decode-correctness.exe" @('capture',$taskConfig.motion,"$taskDirectory\invalid-device-frames",'cuda') 300
+  $null=Read-DecodeEvidence 'invalid-device' 'invalid-device'
+  Set-DecodeMode 'software'
+  Invoke-DecodeProcess 'invalid-device-compare' "$taskBin\decode-correctness.exe" @('compare',"$taskDirectory\motion-software-frames","$taskDirectory\invalid-device-frames","$taskDirectory\invalid-device-rgb-pcm.json") 120
+  foreach($taskAction in @('cancel','destroy')){
+   Set-DecodeMode 'cuda';$taskName="export-$taskAction"
+   Invoke-DecodeProcess $taskName "$taskBin\decode-correctness.exe" @('lifecycle-export',$taskConfig.motion,"$taskDirectory\$taskName-artifacts",$taskAction) 60
+   $taskFirstHardware=@()
+   foreach($taskLine in [IO.File]::ReadLines("$taskDirectory\$taskName\stderr.txt")){
+    $taskIndex=$taskLine.IndexOf('LOCALCUT_DECODE ');if($taskIndex -lt 0){continue}
+    $taskFrame=$taskLine.Substring($taskIndex+16) | ConvertFrom-Json
+    if($taskFrame.type -eq 'hardwareFrame' -and $taskFrame.hardwareFrames -gt 0 -and $taskFrame.frameFormat -eq 'cuda' -and $taskFrame.request -eq 'cuda' -and $taskFrame.requestedDevice -eq '0' -and $taskFrame.deviceInitStatus -eq 'ok' -and $taskFrame.deviceEvidenceCode -eq 0 -and $taskFrame.deviceName -match 'RTX 5070 Ti' -and $taskFrame.deviceUuid){$taskFirstHardware+=$taskFrame}
+   }
+   Save-DecodeJson "$taskDirectory\$taskName\first-hardware-frame.json" @($taskFirstHardware)
+   if($taskFirstHardware.Count -eq 0){throw "No real CUDA frame before export $taskAction"}
+  }
+ }elseif($Mode -eq 'Short'){
+  $taskGate=Get-Content -LiteralPath $taskConfig.correctnessSummary -Raw | ConvertFrom-Json
+  if(-not $taskGate.success -or $taskGate.mode -ne 'Correctness'){throw 'Correctness gate has not passed'}
+  $taskGateBinding=Get-Content -LiteralPath (Join-Path (Split-Path $taskConfig.correctnessSummary) 'deployment.json') -Raw | ConvertFrom-Json
+  if(($taskGateBinding.files | ConvertTo-Json -Depth 10 -Compress) -ne ($taskBinding.files | ConvertTo-Json -Depth 10 -Compress)){throw 'Correctness used a different snapshot'}
+  foreach($taskRound in 0..3){
+   $taskOrder=@('software','cuda');if($taskRound -eq 2){$taskOrder=@('cuda','software')}
+   foreach($taskScene in @('motion','mixed')){foreach($taskDecode in $taskOrder){
+    Set-DecodeMode $taskDecode;$taskName="preview-$taskScene-r$taskRound-$taskDecode"
+    Invoke-DecodeProcess $taskName "$taskBin\decode-preview-benchmark.exe" @($taskConfig.source,$taskConfig.$taskScene,"$taskDirectory\$taskName.json") 240
+    $taskEvidence=Read-DecodeEvidence $taskName $taskDecode
+    $taskReport=Get-Content -LiteralPath "$taskDirectory\$taskName.json" -Raw | ConvertFrom-Json
+    $taskTrials+=[pscustomobject]@{kind='preview';name=$taskName;round=$taskRound;scene=$taskScene;decode=$taskDecode;report=$taskReport;evidence=$taskEvidence}
+    Invoke-DecodeExport "export-$taskScene-r$taskRound-$taskDecode" $taskConfig.$taskScene $taskDecode
+   }
+    Set-DecodeMode 'software'
+    $taskCompareName="preview-$taskScene-r$taskRound-compare"
+    Invoke-DecodeProcess $taskCompareName "$taskBin\decode-correctness.exe" @('compare-preview',"$taskDirectory\preview-$taskScene-r$taskRound-software.json","$taskDirectory\preview-$taskScene-r$taskRound-cuda.json","$taskDirectory\$taskCompareName.json") 120
+   }
+  }
+ }elseif($Mode -eq 'Fallback'){
+  Set-DecodeMode 'software'
+  $taskFallbackSource=Join-Path $taskDirectory 'unsupported-ffv1.mkv'
+  $taskFallbackFixture=Join-Path $taskDirectory 'ffv1-projects'
+  $taskFfmpeg=Join-Path $env:LOCALCUT_FFMPEG_BIN 'ffmpeg.exe'
+  $taskFfprobe=Join-Path $env:LOCALCUT_FFMPEG_BIN 'ffprobe.exe'
+  # Exactly 900 frames are necessary because the existing prepare command rejects
+  # sources shorter than 30 seconds. Small geometry keeps this supplemental test
+  # short; no playback, export timing, or performance claim is involved.
+  Invoke-DecodeProcess 'ffv1-generate' $taskFfmpeg @('-hide_banner','-v','error','-n','-f','lavfi','-i','testsrc2=size=320x180:rate=30','-frames:v','900','-an','-c:v','ffv1','-level','3','-pix_fmt','yuv420p','-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709','-color_range','tv','-threads','2','-f','matroska',$taskFallbackSource) 60
+  Invoke-DecodeProcess 'ffv1-probe' $taskFfprobe @('-v','error','-select_streams','v:0','-count_frames','-show_entries','stream=codec_name,width,height,pix_fmt,r_frame_rate,nb_read_frames','-of','json',$taskFallbackSource) 30
+  $taskFallbackProbe=Get-Content -LiteralPath "$taskDirectory\ffv1-probe\stdout.txt" -Raw | ConvertFrom-Json
+  $taskFallbackStreams=@($taskFallbackProbe.streams)
+  if($taskFallbackStreams.Count -ne 1){throw 'FFV1 fixture has unexpected stream selection'}
+  $taskFallbackStream=$taskFallbackStreams[0]
+  if($taskFallbackStream.codec_name -ne 'ffv1' -or $taskFallbackStream.width -ne 320 -or $taskFallbackStream.height -ne 180 -or $taskFallbackStream.pix_fmt -ne 'yuv420p' -or $taskFallbackStream.r_frame_rate -ne '30/1' -or [int]$taskFallbackStream.nb_read_frames -ne 900){throw 'Generated fallback fixture is not the fixed 900-frame FFV1 input'}
+  Invoke-DecodeProcess 'ffv1-prepare' "$taskBin\export-benchmark.exe" @('prepare',$taskFallbackSource,$taskFallbackFixture) 30
+  $taskFallbackProject=Join-Path $taskFallbackFixture 'short-direct.json'
+  $taskFallbackModel=Get-Content -LiteralPath $taskFallbackProject -Raw | ConvertFrom-Json
+  if($taskFallbackModel.version -ne 6){throw 'Fallback fixture must use the production v6 writer'}
+  # Generated inputs are frozen independently in this job. They are not added to
+  # the real-source performance conditions or used as timing samples.
+  $taskFallbackBinding=@($taskFallbackSource,$taskFallbackProject,(Join-Path $taskFallbackFixture 'manifest.json')) | ForEach-Object {
+   [pscustomobject]@{path=$_;sha256=(Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash;bytes=(Get-Item -LiteralPath $_).Length}
+  }
+  Save-DecodeJson "$taskDirectory\fallback-fixture-binding.json" @($taskFallbackBinding)
+  foreach($taskDecode in @('software','cuda')){
+   foreach($taskBound in $taskFallbackBinding){if((Get-FileHash -LiteralPath $taskBound.path -Algorithm SHA256).Hash -ne $taskBound.sha256){throw "Fallback fixture changed: $($taskBound.path)"}}
+   Set-DecodeMode $taskDecode
+   $taskName="ffv1-$taskDecode"
+   # Native-size capture exercises 24 fixed non-monotonic requests, source
+   # endpoints, graph teardown and two reopens, without creating 1080p images.
+   Invoke-DecodeProcess $taskName "$taskBin\decode-correctness.exe" @('capture',$taskFallbackProject,"$taskDirectory\$taskName-frames",$taskDecode,'--source') 120
+   $taskEvidence=Read-DecodeEvidence $taskName $taskDecode -AllowFallback:($taskDecode -eq 'cuda')
+   if($taskDecode -eq 'cuda'){
+    if(-not $taskEvidence.fallback -or $taskEvidence.hardwareFrames -ne 0 -or $taskEvidence.softwareFrames -le 0){throw 'Expected unsupported-codec fallback was not actually observed'}
+    foreach($taskContext in $taskEvidence.summaries){
+     if($taskContext.decoder -ne 'ffv1' -or $taskContext.request -ne 'cuda' -or $taskContext.requestedDevice -ne '0' -or $taskContext.deviceInitStatus -ne 'unsupported-codec' -or $taskContext.hardwareFrames -ne 0 -or $taskContext.softwareFrames -le 0 -or $taskContext.downloadCount -ne 0 -or $taskContext.downloadErrors -ne 0 -or $taskContext.errors -ne 0){throw 'Incomplete or unexpected FFV1 fallback evidence'}
+    }
+   }
+   $taskTrials+=[pscustomobject]@{kind='unsupported-codec-fallback';name=$taskName;decode=$taskDecode;project=$taskFallbackProject;evidence=$taskEvidence;performanceSample=$false}
+  }
+  Set-DecodeMode 'software'
+  Invoke-DecodeProcess 'ffv1-compare' "$taskBin\decode-correctness.exe" @('compare',"$taskDirectory\ffv1-software-frames","$taskDirectory\ffv1-cuda-frames","$taskDirectory\ffv1-comparison.json") 30
+  $taskFallbackComparison=Get-Content -LiteralPath "$taskDirectory\ffv1-comparison.json" -Raw | ConvertFrom-Json
+  if(-not $taskFallbackComparison.completed -or -not $taskFallbackComparison.passed -or $taskFallbackComparison.worstRgbRmse -gt 1){throw 'Unsupported-codec fallback changed the native-size RGB output'}
+  foreach($taskBound in $taskFallbackBinding){if((Get-FileHash -LiteralPath $taskBound.path -Algorithm SHA256).Hash -ne $taskBound.sha256){throw "Fallback fixture changed: $($taskBound.path)"}}
+ }elseif($Mode -eq 'Full'){
+  $taskGate=Get-Content -LiteralPath $taskConfig.shortDecision -Raw | ConvertFrom-Json
+  if(-not $taskGate.correctnessPassed -or -not $taskGate.exportBenefitPassed){throw 'Full comparison requires short correctness and export benefit gates'}
+  if(-not $taskGate.PSObject.Properties['bindingFiles'] -or -not $taskGate.bindingFiles -or @($taskGate.bindingFiles).Count -eq 0){throw 'Full decision has no snapshot bindingFiles'}
+  if(($taskGate.bindingFiles | ConvertTo-Json -Depth 10 -Compress) -cne ($taskBinding.files | ConvertTo-Json -Depth 10 -Compress)){throw 'Full decision used a different snapshot'}
+  foreach($taskDecode in @('software','cuda')){Invoke-DecodeExport "full-$taskDecode" $taskConfig.full $taskDecode -Verify -Deadline 1800}
+ }else{
+  Set-DecodeMode 'software';$env:LOCALCUT_DECODE_DIAGNOSTIC=$null
+  foreach($taskSuite in @('editor-tests','capture-tests','export-tests','still-image-tests','still-editor-tests')){
+   try{Invoke-DecodeProcess $taskSuite "$taskBin\$taskSuite.exe" @('-o',"$taskDirectory\$taskSuite.txt,txt") 300
+    if([IO.File]::ReadAllText("$taskDirectory\$taskSuite.txt") -notmatch 'Totals:\s+\d+ passed, 0 failed, 0 skipped'){throw "Qt suite failed: $taskSuite"}
+   }catch{$taskFailures+=$_.Exception.Message}
+  }
+  if($taskFailures.Count){throw ($taskFailures -join [Environment]::NewLine)}
+ }
+ Assert-DecodeSnapshot
+}catch{$taskFailure=$_.Exception.Message;Write-Host $taskFailure}
+finally{
+ Save-DecodeJson "$taskDirectory\summary.json" ([pscustomobject]@{mode=$Mode;job=$env:FRAMERAI_TEST_JOB_ID;account=$taskSession.Account;sid=$taskSession.UserSid;session=$taskSession.Id;success=($null -eq $taskFailure);failure=$taskFailure;processes=$taskProcesses;trials=$taskTrials})
+ foreach($taskKey in $taskSaved.Keys){[Environment]::SetEnvironmentVariable($taskKey,$taskSaved[$taskKey],'Process')}
+ Set-Location -LiteralPath $taskOldDirectory
+}
+Write-Host "Decode comparison evidence: $taskDirectory"
+if($taskFailure){exit 1}

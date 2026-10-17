@@ -44,7 +44,7 @@ void VideoSurface::paintEvent(QPaintEvent*)
     QSize size=image_.size();size.scale(this->size(),Qt::KeepAspectRatio);QRect area(QPoint((width()-size.width())/2,(height()-size.height())/2),size);
     p.setRenderHint(QPainter::SmoothPixmapTransform);p.drawImage(area,image_);
     if(!pending_.isEmpty()){p.fillRect(QRect(0,0,width(),32),QColor(20,27,38,220));p.setPen(QColor("#f1cf74"));p.drawText(QRect(12,0,width()-24,32),Qt::AlignVCenter,pending_);}
-    p.end();presentedPosition_=position_;targetAwaitingPaint_=false;emit presented(position_,true);
+    p.end();presentedPosition_=position_;targetAwaitingPaint_=false;const int paintedPosition=position_;const auto paintedVersion=version_,paintedSerial=serial_;emit presented(paintedPosition,true);emit framePresented(paintedPosition,paintedVersion,paintedSerial);
 }
 Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
 {
@@ -452,7 +452,7 @@ void Editor::tick()
 {
     if(closing_){if(preview_.finished()&&!export_.running()&&!capture_.running()){bool pending=false;for(auto* job:findChildren<Probe*>())pending|=job->running();if(!pending)close();}return;}
     syncCapture();const auto f=preview_.latest();if(!f.error.isEmpty()){stopPreview("预览失败："+f.error);report(f.error);return;}
-    if(f.image.isNull()||f.serial==frameSerial_)return;frameSerial_=f.serial;position_=f.position;monitor_->frame(f.image,f.position);
+    if(f.image.isNull()||f.serial==frameSerial_)return;frameSerial_=f.serial;position_=f.position;monitor_->frame(f.image,f.position,f.version,f.serial);
     if(!source_){programPosition_=position_;timeline_->setPosition(position_,playing_);}else sourcePositions_[currentAsset_]=position_;
     if(sourceIsImage()){const auto& info=*history_.project.asset(currentAsset_).image;positionLabel_->setText(QString("静态图片 · %1×%2").arg(info.width).arg(info.height));return;}
     positionLabel_->setText(QString("%1:%2:%3  ·  第 %4 / %5 帧").arg(position_/1800,2,10,QChar('0')).arg(position_/30%60,2,10,QChar('0')).arg(position_%30,2,10,QChar('0')).arg(position_).arg(f.length));

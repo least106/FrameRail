@@ -35,6 +35,7 @@ signals:
 private:
     void finish();
     void readOutput(bool notify = true);
+    void readErrors();
     void beginCleanup(const QString& result);
     QProcess process_;
     QTimer cleanup_;

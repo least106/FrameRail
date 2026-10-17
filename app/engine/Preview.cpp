@@ -103,6 +103,7 @@ void Preview::work()
             if (!graph || built != request.graphVersion) {
                 listener.reset();
                 consumer.reset();
+                if(graph)graph->flushDecodeDiagnostic();
                 graph.reset();
                 if (!request.factory) continue;
                 graph = request.factory();
@@ -142,7 +143,7 @@ void Preview::work()
             }
         } catch (const std::exception& error) {
             if (consumer) consumer->stop();
-            listener.reset(); consumer.reset(); graph.reset(); built=0;
+            listener.reset(); consumer.reset(); if(graph)graph->flushDecodeDiagnostic(); graph.reset(); built=0;
             std::lock_guard guard(mutex_);
             frame_.image = {};
             frame_.error = QString::fromUtf8(error.what());
@@ -150,7 +151,7 @@ void Preview::work()
         }
     }
     if (consumer) consumer->stop();
-    listener.reset(); consumer.reset(); graph.reset();
+    listener.reset(); consumer.reset(); if(graph)graph->flushDecodeDiagnostic(); graph.reset();
     finished_.store(true);
 }
 }

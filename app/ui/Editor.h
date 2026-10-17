@@ -25,15 +25,18 @@ class VideoSurface final:public QWidget {
     Q_OBJECT
 public:
     explicit VideoSurface(QWidget* parent=nullptr);
-    void frame(const QImage& image,int position=-1){image_=image;position_=position;targetAwaitingPaint_|=!pending_.isEmpty();pending_.clear();update();}
+    void frame(const QImage& image,int position=-1,quint64 version=0,quint64 serial=0){image_=image;position_=position;version_=version;serial_=serial;targetAwaitingPaint_|=!pending_.isEmpty();pending_.clear();update();}
     void pending(const QString& text){pending_=text;update();}
-    void clear(const QString& message){image_={};position_=presentedPosition_=-1;targetAwaitingPaint_=false;pending_.clear();emptyMessage_=message;update();}
+    void clear(const QString& message){image_={};version_=serial_=0;position_=presentedPosition_=-1;targetAwaitingPaint_=false;pending_.clear();emptyMessage_=message;update();}
     bool updating()const{return !pending_.isEmpty()||targetAwaitingPaint_;}
     int presentedPosition()const{return presentedPosition_;}
+    QSize frameSize()const{return image_.size();}
+    QImage frameImage()const{return image_;}
 signals:
     void presented(int position,bool hasImage);
+    void framePresented(int position,quint64 version,quint64 serial);
 protected:void paintEvent(QPaintEvent*)override;
-private:QImage image_;int position_=-1,presentedPosition_=-1;bool targetAwaitingPaint_=false;QString pending_;QString emptyMessage_="导入素材并拖到时间线\n\n节目监视器显示编辑后的结果";
+private:QImage image_;quint64 version_=0,serial_=0;int position_=-1,presentedPosition_=-1;bool targetAwaitingPaint_=false;QString pending_;QString emptyMessage_="导入素材并拖到时间线\n\n节目监视器显示编辑后的结果";
 };
 class Editor final:public QMainWindow {
     Q_OBJECT
@@ -45,6 +48,7 @@ public:
     bool importing()const{return probe_||!pendingImports_.isEmpty();}
     const Project& project()const{return history_.project;}
     quint64 graphBuildCount()const{return preview_.graphBuildCount();}
+    quint64 previewRequestVersion()const{return preview_.requestVersion();}
     void automatedCheck(const QString& directory,bool real=false);
     void captureCurrentFrame(const QString& requestedFile = {});
     bool capturing()const{return capture_.running();}
