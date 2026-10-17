@@ -221,11 +221,22 @@ void Project::validate() const
     require(assets.size() <= 1000 && clips.size() <= 10000, "原型工程大小超出支持范围。");
     std::set<QUuid> ids;
     for (const auto& a : assets) {
-        require(!a.id.isNull() && ids.insert(a.id).second && !a.path.isEmpty()
-                && a.duration.ticks > 0 && a.duration.ticks <= timebase * 86400, "素材 ID、路径或时长无效。");
-        std::set<int> streams;
-        for (const auto& s : a.streams) require(s.index >= 0 && streams.insert(s.index).second, "媒体流编号无效或重复。");
-        require(!a.streams.empty(), "素材没有音视频流。");
+        require(!a.id.isNull() && ids.insert(a.id).second && !a.path.isEmpty(), "素材 ID 或路径无效。");
+        require(a.kind == AssetKind::Media || a.kind == AssetKind::Image, "素材类型无效。");
+        if (a.isImage()) {
+            require(a.duration.ticks == 0 && a.streams.empty() && a.image.has_value(), "图片素材不能包含源时长或音视频流。");
+            const auto& image = *a.image;
+            require(image.width > 0 && image.width <= 16384 && image.height > 0 && image.height <= 16384
+                    && qint64(image.width) * image.height <= maximumImagePixels, "图片尺寸超过支持范围（最多 3200 万像素）。");
+            require((image.format == "png" || image.format == "jpeg") && (image.colorSpace == "sRGB" || image.colorSpace == "BT.709")
+                    && image.orientation >= 1 && image.orientation <= 8 && (!image.assumedSrgb || image.colorSpace == "sRGB")
+                    && (image.format != "jpeg" || !image.hasAlpha), "图片格式、颜色或方向信息无效。");
+        } else {
+            require(!a.image && a.duration.ticks > 0 && a.duration.ticks <= timebase * 86400, "媒体素材时长或类型信息无效。");
+            std::set<int> streams;
+            for (const auto& s : a.streams) require(s.index >= 0 && streams.insert(s.index).second, "媒体流编号无效或重复。");
+            require(!a.streams.empty(), "素材没有音视频流。");
+        }
     }
     ids.clear();
     for (const auto& c : clips) {
@@ -233,13 +244,15 @@ void Project::validate() const
         require(index(c.track) >= 0 && size_t(index(c.track)) < tracks.size() && c.start.value >= 0 && c.start.value <= maximumFrames
                 && c.duration.value > 0 && c.duration.value <= maximumFrames - c.start.value, "片段轨道/时间区间无效。");
         const auto& a = asset(c.asset);
-        require(a.stream(c.stream).video == (isVideo(c.track)), "片段轨道与媒体流类型不符。");
-        require(c.sourceIn.ticks >= 0 && c.sourceIn.ticks % 3000 == 0
-                && c.sourceIn.ticks + frameTime(c.duration).ticks <= a.duration.ticks, "修剪超出源素材或项目帧边界。");
+        if (a.isImage()) require(isVideo(c.track) && c.stream == -1 && c.link.isNull(), "图片只能作为无链接的视频片段。");
+        else require(a.stream(c.stream).video == isVideo(c.track), "片段轨道与媒体流类型不符。");
+        const SourceTime extent = a.isImage() ? SourceTime{timebase * 86400} : a.duration;
+        require(c.sourceIn.ticks >= 0 && c.sourceIn.ticks <= extent.ticks && c.sourceIn.ticks % 3000 == 0
+                && c.sourceIn.ticks <= extent.ticks - frameTime(c.duration).ticks, "修剪超出素材或项目时间范围。");
         checkGain(c.gain);
         require(c.effects.size() <= 100, "单片段效果数量超过原型上限。");
         for (const auto& e : c.effects) {
-            require(e.start.ticks >= 0 && e.start < e.end && e.end <= a.duration
+            require(e.start.ticks >= 0 && e.start < e.end && e.end <= extent
                     && e.start.ticks % 3000 == 0 && e.end.ticks % 3000 == 0, "效果源时间范围无效。");
             require(std::isfinite(e.first) && std::isfinite(e.last), "效果参数不是有限数值。");
             if (e.kind == EffectKind::Volume) { require(!isVideo(c.track), "视频轨不接受音量效果。"); checkGain(e.first); checkGain(e.last); }
@@ -371,7 +384,12 @@ Placement Project::place(Placement plan) const {
 Placement Project::planInsert(const AssetId& id,Frame at,std::optional<Track> target,int audioStream)const {
     const auto& a=asset(id);const bool video=target&&isVideo(*target);
     if(target)require(!tracks[index(*target)].locked,"轨道已锁定。");
-    Placement plan{tracks,{},trackOrder};Clip c;c.asset=id;c.start=at;c.duration=floorFrame(a.duration);c.stream=video?a.videoIndex():audioStream;
+    Placement plan{tracks,{},trackOrder};Clip c;c.asset=id;c.start=at;
+    if (a.isImage()) {
+        require(video && audioStream == -1, "图片只能放入视频轨道，且不包含声音。");
+        c.duration={150};c.stream=-1;c.track=*target;plan.clips.push_back(c);return place(std::move(plan));
+    }
+    c.duration=floorFrame(a.duration);c.stream=video?a.videoIndex():audioStream;
     require(c.stream>=0&&a.stream(c.stream).video==video,"素材不含选定类型的流。");
     c.track=target?*target:reserveTrack(plan,{});
     if(video&&audioStream>=0){
@@ -439,13 +457,22 @@ void Project::move(const ClipId& id,Frame at,std::optional<Track> target) {
 }
 void Project::trim(const ClipId& id, Frame start, Frame end)
 {
+    require(start.value >= 0 && end.value > start.value && end.value <= maximumFrames, "片段时长必须至少一帧且位于项目时间范围内。");
     const auto original = clip(id);
     const int left = start.value - original.start.value, right = end.value - original.end().value;
+    auto next = *this;
     for (auto key : linked(id)) {
-        auto& c = clip(key); c.start.value += left; c.sourceIn.ticks += qint64(left) * 3000;
+        auto& c = next.clip(key); c.start.value += left; c.sourceIn.ticks += qint64(left) * 3000;
         c.duration.value += right - left;
+        if (asset(c.asset).isImage() && c.sourceIn.ticks < 0) {
+            // Extending an image to the left adds display time. Preserve every
+            // existing effect sample at its original timeline position.
+            for (auto& effect : c.effects) { effect.start.ticks -= c.sourceIn.ticks; effect.end.ticks -= c.sourceIn.ticks; }
+            c.sourceIn.ticks = 0;
+        }
     }
-    if (range && range->end > length()) range.reset();
+    if (next.range && next.range->end > next.length()) next.range.reset();
+    next.validate();clips=std::move(next.clips);range=next.range;
 }
 void Project::split(const ClipId& id, Frame at)
 {
@@ -560,8 +587,14 @@ QJsonObject Project::json(const QString& directory) const
             {"language",s.language},{"name",s.name},{"layout",s.layout},{"pixelFormat",s.pixelFormat},
             {"colorSpace",s.colorSpace},{"transfer",s.transfer},{"primaries",s.primaries},{"width",s.width},{"height",s.height},
             {"channels",s.channels},{"sampleRate",s.sampleRate},{"rate",s.rate},{"averageRate",s.averageRate},{"sourceTimebase",s.sourceTimebase}});
-        aa.append(QJsonObject{{"id",a.id.toString()},{"path",QDir(directory).relativeFilePath(a.path)},
-                              {"durationTicks",a.duration.ticks},{"streams",ss}});
+        QJsonObject item{{"id",a.id.toString()},{"path",QDir(directory).relativeFilePath(a.path)},
+                         {"kind",a.isImage()?"image":"media"},{"durationTicks",a.duration.ticks},{"streams",ss}};
+        if (a.image) {
+            const auto& image=*a.image;
+            item["image"]=QJsonObject{{"width",image.width},{"height",image.height},{"format",image.format},{"colorSpace",image.colorSpace},
+                                      {"assumedSrgb",image.assumedSrgb},{"hasAlpha",image.hasAlpha},{"orientation",image.orientation}};
+        }
+        aa.append(item);
     }
     for (const auto& c : clips) {
         QJsonArray ee;
@@ -578,21 +611,32 @@ QJsonObject Project::json(const QString& directory) const
         rr.append(QJsonObject{{"id",r.id.toString()},{"name",r.name},{"start",r.span.start.value},{"end",r.span.end.value},{"target",target}});
     }
     QJsonArray order;for(auto t:trackOrder)order.append(index(t));
-    QJsonObject result{{"version",5},{"timebase",timebase},{"fpsNum",30},{"fpsDen",1},{"width",1920},{"height",1080},
+    QJsonObject result{{"version",6},{"timebase",timebase},{"fpsNum",30},{"fpsDen",1},{"width",1920},{"height",1080},
                        {"color","SDR-BT709-8"},{"assets",aa},{"clips",cc},{"tracks",tt},{"trackOrder",order},{"markers",mm},{"savedRanges",rr}};
     return result;
 }
 Project Project::fromJson(const QJsonObject& object, const QString& directory)
 {
-    require(object["version"].isDouble() && object["version"].toDouble()==5, "不支持的工程版本：当前仅支持 v5，请使用当前版本生成的工程。");
+    require(object["version"].isDouble() && (object["version"].toDouble()==5 || object["version"].toDouble()==6),
+            "不支持的工程版本：当前支持 v6，并可读取已有 v5 音视频工程。");
+    const int version=object["version"].toInt();
     integer(object,"timebase",timebase,timebase); integer(object,"fpsNum",30,30); integer(object,"fpsDen",1,1);
     integer(object,"width",1920,1920); integer(object,"height",1080,1080);
     require(string(object,"color") == "SDR-BT709-8", "不支持的工程色彩配置。");
     Project p;
     for (const auto& item : array(object,"assets")) {
         const auto a = item.toObject(); Asset asset;
-        asset.id = QUuid(string(a,"id")); asset.path = QDir(directory).absoluteFilePath(string(a,"path"));
-        asset.duration = {integer(a,"durationTicks",1,timebase*86400)};
+        asset.id = QUuid(string(a,"id")); asset.path = QDir::cleanPath(QDir(directory).absoluteFilePath(string(a,"path")));
+        if (version==6) {
+            const auto kind=string(a,"kind");require(kind=="media" || kind=="image", "素材类型无效。");
+            asset.kind=kind=="image"?AssetKind::Image:AssetKind::Media;
+            if (asset.isImage()) {
+                require(a["image"].isObject(), "图片信息缺失。");const auto image=a["image"].toObject();
+                asset.image=ImageInfo{int(integer(image,"width",1,16384)),int(integer(image,"height",1,16384)),string(image,"format"),string(image,"colorSpace"),
+                                      boolean(image,"assumedSrgb"),boolean(image,"hasAlpha"),int(integer(image,"orientation",1,8))};
+            } else require(!a.contains("image"), "媒体素材不能包含图片信息。");
+        } else require(!a.contains("kind") && !a.contains("image"), "v5 仅接受已有音视频素材结构。");
+        asset.duration = {integer(a,"durationTicks",asset.isImage()?0:1,asset.isImage()?0:timebase*86400)};
         for (const auto& entry : array(a,"streams")) {
             auto s = entry.toObject(); Stream stream;
             stream.index = int(integer(s,"index",0,10000)); stream.video = boolean(s,"video");
@@ -609,7 +653,7 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
     for (const auto& item : array(object,"clips")) {
         auto c = item.toObject(); Clip clip;
         clip.id=QUuid(string(c,"id")); clip.asset=QUuid(string(c,"asset")); clip.link=QUuid(string(c,"link"));
-        clip.track=Track(integer(c,"track",0,127)); clip.stream=int(integer(c,"stream",0,10000));
+        clip.track=Track(integer(c,"track",0,127)); clip.stream=int(integer(c,"stream",version==6?-1:0,10000));
         clip.start={int(integer(c,"start",0,maximumFrames))}; clip.duration={int(integer(c,"duration",1,maximumFrames))};
         clip.sourceIn={integer(c,"sourceIn",0,timebase*86400)}; clip.gain=real(c,"gain");
         for (const auto& itemEffect : array(c,"effects")) {
@@ -622,7 +666,7 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
     auto tracks = array(object,"tracks");require(tracks.size()>=3&&tracks.size()<=128,"工程轨道数量无效。");p.tracks.clear();
     for(const auto& item:tracks){const auto t=item.toObject();p.tracks.push_back({boolean(t,"muted"),boolean(t,"solo"),boolean(t,"locked"),real(t,"gain"),boolean(t,"video"),int(integer(t,"pairedAudio",-1,127))});}
     p.trackOrder.clear();for(const auto& t:array(object,"trackOrder"))p.trackOrder.push_back(Track(integer(QJsonObject{{"id",t}},"id",0,127)));
-    // Transient selection is not persisted. Only the current v5 format is accepted.
+    // Transient selection is not persisted; v5 media projects are read without rewriting their source file.
     for(const auto& item:array(object,"markers")){const auto m=item.toObject();const int track=int(integer(m,"track",-1,127));p.markers.push_back({QUuid(string(m,"id")),{int(integer(m,"position",0,maximumFrames))},string(m,"name"),track<0?std::nullopt:std::optional<Track>{Track(track)}});}
     for(const auto& item:array(object,"savedRanges")){
         const auto r=item.toObject(),t=r["target"].toObject();RangeTarget target;
@@ -637,7 +681,15 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
 }
 void Project::save(const QString& file) const
 {
-    validate(); QSaveFile output(file); output.setDirectWriteFallback(false);
+    validate();
+    if (QFileInfo::exists(file)) {
+        QFile existing(file);require(existing.open(QIODevice::ReadOnly), "无法检查已有工程："+existing.errorString());
+        require(existing.size()<=16*1024*1024, "已有工程文件超过原型 16 MiB 上限。");
+        const auto document=QJsonDocument::fromJson(existing.readAll());
+        require(!document.isObject() || document.object()["version"].toDouble()!=5,
+                "为保留原 v5 工程，请另存为新的 v6 工程文件。");
+    }
+    QSaveFile output(file); output.setDirectWriteFallback(false);
     require(output.open(QIODevice::WriteOnly), "无法写入工程："+output.errorString());
     const auto bytes=QJsonDocument(json(QFileInfo(file).absolutePath())).toJson();
     require(output.write(bytes)==bytes.size(),"写入工程不完整："+output.errorString());

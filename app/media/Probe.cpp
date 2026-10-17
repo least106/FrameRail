@@ -1,4 +1,8 @@
 #include "Probe.h"
+#include "StillImage.h"
+#include <QCoreApplication>
+#include <QPointer>
+#include <QThreadPool>
 #include "engine/Graph.h"
 #include <QDir>
 #include <QFileInfo>
@@ -64,10 +68,33 @@ Probe::Probe(QString path,QObject* parent):QObject(parent),path_(std::move(path)
         } catch(const std::exception& e){emit failed(QString::fromUtf8(e.what()));}
     });
 }
+Probe::~Probe()
+{
+    if(imageJob_)imageJob_->cancelled.store(true);
+    deadline_.stop();process_.disconnect(this);
+    if(process_.state()!=QProcess::NotRunning){process_.kill();process_.waitForFinished(1000);}
+}
 void Probe::start()
 {
+    if(isStillImagePath(path_)) {
+        require(!imageJob_,"图片探测不能重复启动。");imageJob_=std::make_shared<ImageJob>();
+        const auto job=imageJob_;const auto path=path_;const QPointer<Probe> guard(this);
+        QThreadPool::globalInstance()->start([job,path,guard]{
+            Asset asset;QString error;
+            try {asset=probeStillImage(path,&job->cancelled);}catch(const std::exception& e){error=QString::fromUtf8(e.what());}
+            job->running.store(false);
+            if(job->cancelled.load())return;
+            QMetaObject::invokeMethod(QCoreApplication::instance(),[guard,job,asset=std::move(asset),error]{
+                if(!guard||job->cancelled.load())return;guard->deadline_.stop();
+                if(error.isEmpty())emit guard->ready(asset);else emit guard->failed(error);
+            },Qt::QueuedConnection);
+        });deadline_.start();return;
+    }
+    const auto suffix=QFileInfo(path_).suffix().toLower();
+    if(QStringList{"gif","webp","apng","bmp","tif","tiff","heic","heif","avif","svg"}.contains(suffix)){emit failed("目前仅支持静态 PNG、JPEG 图片；此格式尚未支持。");return;}
+
     try { process_.setProgram(mediaTool("ffprobe")); process_.setArguments({"-v","error","-show_streams","-show_format","-of","json",path_}); process_.start(); deadline_.start(); }
     catch(const std::exception& e){emit failed(QString::fromUtf8(e.what()));}
 }
-void Probe::cancel(){cancelled_=true;deadline_.stop();process_.kill();}
+void Probe::cancel(){if(cancelled_)return;cancelled_=true;deadline_.stop();if(imageJob_){imageJob_->cancelled.store(true);emit failed(cancelReason_);}else process_.kill();}
 }

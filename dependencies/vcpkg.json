@@ -4,7 +4,7 @@
   "builtin-baseline": "a1cae005c39be7b18ba319fced856b68d7276271",
   "dependencies": [
     "dirent", "dlfcn-win32", "pthreads", "libiconv", "pkgconf",
-    "libxml2", "libsamplerate", "sdl2",
+    "libxml2", "libsamplerate", "sdl2", "libjpeg-turbo", "zlib",
     { "name": "qtbase", "default-features": false,
       "features": ["gui", "widgets", "opengl", "thread", "concurrent", "testlib", "png", "jpeg"] },
     "qtsvg",

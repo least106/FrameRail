@@ -1,4 +1,4 @@
-param([string]$RealSource)
+﻿param([string]$RealSource)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Enter-Dev.ps1"
 $taskDir = "$DepsRoot\prototype"

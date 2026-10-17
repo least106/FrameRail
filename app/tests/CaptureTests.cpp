@@ -1,6 +1,8 @@
 #include "engine/FrameCapture.h"
+#include "media/StillImage.h"
 #include <QtTest>
 #include <QColorSpace>
+#include <cmath>
 #include <QJsonDocument>
 #include <QJsonArray>
 using namespace cut;
@@ -21,6 +23,24 @@ private slots:
         request.source=p.assets.back();QVERIFY_EXCEPTION_THROWN(captureImage(request),std::runtime_error);
         request={Project{},{},{0},"空工程"};QVERIFY_EXCEPTION_THROWN(captureImage(request),std::runtime_error);
         auto gap=p;std::erase_if(gap.clips,[](const auto& c){return c.track==Track::Video;});for(auto& c:gap.clips)c.link={};request={gap,{},{30},"节目黑场"};const auto black=captureImage(request);QCOMPARE(black.pixelColor(100,100),QColor(Qt::black));
+    }
+    void stillSourceAndScreenshotRoundTrip(){
+        QTemporaryDir dir;QVERIFY(dir.isValid());QImage input(240,360,QImage::Format_RGBA8888);
+        input.fill(QColor(128,128,128));input.setColorSpace(QColorSpace::SRgb);
+        for(int y=0;y<40;++y)for(int x=0;x<40;++x)input.setPixelColor(x,y,QColor(255,0,0,0));
+        const auto path=dir.filePath("portrait.png");QVERIFY(input.save(path));
+        auto asset=probeStillImage(path);CaptureRequest request{Project{},asset,{0},"源 · 图片"};
+        auto shot=captureImage(request);QCOMPARE(shot.size(),QSize(240,360));QVERIFY(shot.colorSpace().isValid());
+        QCOMPARE(shot.pixelColor(10,10),QColor(Qt::black));
+        // Independent sRGB -> linear -> BT.709 transfer, without image-graph self comparison.
+        const double encoded=128./255.,linear=std::pow((encoded+.055)/1.055,2.4);
+        const int expected=int(std::lround((1.099*std::pow(linear,.45)-.099)*255));
+        QVERIFY(std::abs(shot.pixelColor(120,180).red()-expected)<=2);
+        const auto saved=dir.filePath("本机截图.png");QVERIFY(shot.save(saved));
+        const auto reopened=probeStillImage(saved);QCOMPARE(reopened.image->colorSpace,QString("BT.709"));
+        const auto again=captureImage(CaptureRequest{Project{},reopened,{0},"源 · 重开截图"});
+        QVERIFY(samePixels(shot,again));QCOMPARE(shot.colorSpace(),again.colorSpace());
+        request.frame={1};QVERIFY_EXCEPTION_THROWN(captureImage(request),std::runtime_error);
     }
     void pngTransactionAndCancellation(){
         const auto p=Project::load(".deps/prototype/test-project.json");CaptureRequest request{p,{},{90},"节目 · 安全截图"};

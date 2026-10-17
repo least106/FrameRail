@@ -47,6 +47,9 @@ public static class FrameRaiProbeDesktop {
  } else {
   $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Run-IsolatedTestSuite.ps1",'-TestRoot',$taskRoot)
   switch($taskMode){
+   {$_ -in @('StillImages','StillRegression','StillAcceptance')} {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-StillImages.ps1",'-Mode',$taskMode.Substring(5))
+   }
    'Smoke' {}
    'Full' {$taskArgs+='-Full'}
    {$_ -in @('AppearanceDiagnostic','Appearance','AppearanceMatrix')} {

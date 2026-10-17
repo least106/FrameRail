@@ -3,6 +3,8 @@
 #include <QObject>
 #include <QProcess>
 #include <QTimer>
+#include <atomic>
+#include <memory>
 namespace cut {
 QString mediaTool(const QString& name);
 Asset parseProbe(const QByteArray& json, const QString& path);
@@ -12,13 +14,16 @@ class Probe final : public QObject {
     Q_OBJECT
 public:
     explicit Probe(QString path, QObject* parent = nullptr);
+    ~Probe() override;
     void start();
     void cancel();
-    bool running()const{return process_.state()!=QProcess::NotRunning;}
+    bool running()const{return imageJob_?imageJob_->running.load():process_.state()!=QProcess::NotRunning;}
 signals:
     void ready(cut::Asset asset);
     void failed(QString error);
 private:
+    struct ImageJob { std::atomic_bool cancelled=false, running=true; };
+    std::shared_ptr<ImageJob> imageJob_;
     QString path_;
     QProcess process_;
     QTimer deadline_;

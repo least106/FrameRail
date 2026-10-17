@@ -4,6 +4,9 @@
 #include <QTemporaryDir>
 #include <QFile>
 #include <QJsonArray>
+#include <QJsonDocument>
+#include <cmath>
+#include <limits>
 using namespace cut;
 class ModelTests: public QObject {
     Q_OBJECT
@@ -13,7 +16,111 @@ class ModelTests: public QObject {
         Stream v;v.index=0;v.video=true; Stream s;s.index=1;s.channels=2;s.sampleRate=48000;
         a.streams={v,s};p.assets.push_back(a);p.insert(a.id,{0},Track::Video,1);p.validate();return p;
     }
+    Project imageFixture(){
+        Project p;Asset image;image.path=QDir::current().absoluteFilePath("image.png");image.kind=AssetKind::Image;
+        image.image=ImageInfo{640,480,"png","sRGB",true,true,1};p.assets.push_back(image);p.validate();return p;
+    }
 private slots:
+    void imageDuration_data(){
+        QTest::addColumn<int>("frames");for(int frames:{1,60,150,240})QTest::newRow(qPrintable(QString::number(frames)))<<frames;
+    }
+    void imageDuration(){
+        QFETCH(int,frames);History h;h.reset(imageFixture());const auto asset=h.project.assets.front().id;
+        const auto id=h.project.insert(asset,{30},Track::Video,-1);QCOMPARE(h.project.clip(id).duration.value,150);
+        const auto before=h.project;h.apply([&](auto& p){p.trim(id,{30},{30+frames});});
+        QCOMPARE(h.project.clip(id).duration.value,frames);QCOMPARE(h.project.clip(id).sourceIn.ticks,qint64(0));
+        QCOMPARE(h.project.assets.front().duration.ticks,qint64(0));QVERIFY(h.project.assets.front().streams.empty());
+        QVERIFY(h.project.clip(id).link.isNull());QCOMPARE(h.project.clip(id).stream,-1);
+        if(frames!=150){QVERIFY(h.undo());QCOMPARE(h.project,before);QVERIFY(h.redo());}
+        const auto copy=h.project.insert(asset,{300},Track::Video,-1);QCOMPARE(h.project.clip(copy).duration.value,150);
+        QCOMPARE(h.project.clip(id).duration.value,frames);QCOMPARE(h.project.trackOrder.size(),size_t(2));
+        auto current=h.project;current.range.reset();QCOMPARE(Project::fromJson(current.json(QDir::currentPath()),QDir::currentPath()),current);
+    }
+    void imagePlacementIsVideoOnly(){
+        auto p=imageFixture();const auto asset=p.assets.front().id;const auto original=p;
+        for(const auto target:{std::optional<Track>{},std::optional<Track>{Track::Original}}){
+            QVERIFY_EXCEPTION_THROWN(p.insert(asset,{0},target,-1),std::runtime_error);QCOMPARE(p,original);
+        }
+        QVERIFY_EXCEPTION_THROWN(p.insert(asset,{0},Track::Video,0),std::runtime_error);QCOMPARE(p,original);
+        const auto first=p.insert(asset,{30},Track::Video,-1);const auto before=p.clip(first);
+        const auto plan=p.planInsert(asset,{60},Track::Video,-1);QCOMPARE(plan.clips.size(),size_t(1));
+        QCOMPARE(plan.tracks.size(),size_t(4));QCOMPARE(plan.order.size(),size_t(3));
+        const auto overlapping=p.insert(asset,{60},Track::Video,-1);const auto extra=p.clip(overlapping).track;
+        QVERIFY(p.isVideo(extra));QCOMPARE(p.tracks[int(extra)].pairedAudio,-1);QVERIFY(p.clip(overlapping).link.isNull());
+        QCOMPARE(p.clip(first),before);QCOMPARE(p.clips.size(),size_t(2));
+        p.move(overlapping,{180},Track::Video);QCOMPARE(p.clip(overlapping).track,Track::Video);
+        QCOMPARE(p.clip(first),before);QCOMPARE(p.trackGroup(extra),(std::vector<Track>{extra}));
+        const auto unchanged=p;QVERIFY_EXCEPTION_THROWN(p.toggleLink(first),std::runtime_error);QCOMPARE(p,unchanged);
+    }
+    void imageSplitAndTrimPreserveEffectProgress(){
+        History h;h.reset(imageFixture());const auto id=h.project.insert(h.project.assets.front().id,{30},Track::Video,-1);
+        h.project.range=Range{{30},{180}};h.project.effect(Track::Video,id,EffectKind::Zoom,1,3);const auto initial=h.project;
+        auto value=[](const Project& p,const ClipId& clip,int frame){const auto& c=p.clip(clip);return c.effects.front().value({c.sourceIn.ticks+qint64(frame-c.start.value)*3000});};
+        h.apply([&](auto& p){p.trim(id,{0},{180});});
+        QCOMPARE(h.project.clip(id).sourceIn.ticks,qint64(0));QCOMPARE(h.project.clip(id).effects.front().start.ticks,qint64(90000));
+        for(int f:{30,60,120,179})QCOMPARE(value(h.project,id,f),value(initial,id,f));
+        h.apply([&](auto& p){p.split(id,{75});});const auto right=h.project.clips.back().id;
+        QCOMPARE(h.project.clip(right).sourceIn.ticks,qint64(75*3000));QVERIFY(h.project.clip(right).link.isNull());
+        for(int f:{75,90,120,179})QCOMPARE(value(h.project,right,f),value(initial,id,f));
+        h.apply([&](auto& p){p.trim(right,{90},{240});});QCOMPARE(h.project.clip(right).sourceIn.ticks,qint64(90*3000));
+        for(int f:{90,120,179})QCOMPARE(value(h.project,right,f),value(initial,id,f));
+        const auto prior=h.project;h.apply([&](auto& p){p.range=Range{{105},{135}};p.effect(Track::Video,right,EffectKind::Zoom,2,2);});
+        auto sample=[](const Project& p,const ClipId& id,int frame){const auto& c=p.clip(id);const SourceTime t{c.sourceIn.ticks+qint64(frame-c.start.value)*3000};
+            for(const auto& e:c.effects)if(e.kind==EffectKind::Zoom&&e.start<=t&&t<e.end)return e.value(t);return 1.0;};
+        for(int f:{90,104,135,150,179})QVERIFY(std::abs(sample(h.project,right,f)-sample(prior,right,f))<1e-12);
+        QCOMPARE(sample(h.project,right,110),2.0);const auto after=h.project;QVERIFY(h.undo());QCOMPARE(h.project,prior);QVERIFY(h.redo());QCOMPARE(h.project,after);
+    }
+    void imageEditBoundsAndFailureAreTransactional(){
+        auto p=imageFixture();const auto id=p.insert(p.assets.front().id,{0},Track::Video,-1);const auto before=p;
+        for(const auto end:{Frame{0},Frame{-1},Frame{2592001},Frame{std::numeric_limits<int>::max()}}){
+            QVERIFY_EXCEPTION_THROWN(p.trim(id,{0},end),std::runtime_error);QCOMPARE(p,before);
+        }
+        p.trim(id,{0},{2592000});p.validate();QCOMPARE(p.clip(id).duration.value,2592000);
+        p.clip(id).sourceIn.ticks=3000;QVERIFY_EXCEPTION_THROWN(p.validate(),std::runtime_error);
+        p=before;p.clip(id).sourceIn.ticks=1;QVERIFY_EXCEPTION_THROWN(p.validate(),std::runtime_error);
+        p=before;p.tracks[0].locked=true;const auto locked=p;QVERIFY_EXCEPTION_THROWN(p.trim(id,{0},{60}),std::runtime_error);QCOMPARE(p,locked);
+        p=before;p.insert(p.assets.front().id,{150},Track::Video,-1);const auto adjacent=p;
+        QVERIFY_EXCEPTION_THROWN(p.trim(id,{0},{240}),std::runtime_error);QCOMPARE(p,adjacent);
+    }
+    void imageMetadataAndClipValidation(){
+        const auto original=imageFixture();
+        auto rejects=[&](const std::function<void(Project&)>& change){auto p=original;change(p);QVERIFY_EXCEPTION_THROWN(p.validate(),std::runtime_error);};
+        rejects([](auto& p){p.assets[0].duration={1};});rejects([](auto& p){p.assets[0].streams.push_back({});});
+        rejects([](auto& p){p.assets[0].image.reset();});rejects([](auto& p){p.assets[0].image->width=0;});
+        rejects([](auto& p){p.assets[0].image->width=16384;p.assets[0].image->height=16384;});
+        rejects([](auto& p){p.assets[0].image->format="gif";});rejects([](auto& p){p.assets[0].image->colorSpace="Display P3";});
+        rejects([](auto& p){p.assets[0].image->orientation=9;});rejects([](auto& p){p.assets[0].image->format="jpeg";});
+        rejects([](auto& p){p.assets[0].kind=AssetKind::Media;});
+        auto p=original;const auto id=p.insert(p.assets.front().id,{0},Track::Video,-1);const auto placed=p;
+        p.clip(id).stream=0;QVERIFY_EXCEPTION_THROWN(p.validate(),std::runtime_error);p=placed;
+        p.clip(id).track=Track::Original;QVERIFY_EXCEPTION_THROWN(p.validate(),std::runtime_error);p=placed;
+        p.clip(id).link=QUuid::createUuid();QVERIFY_EXCEPTION_THROWN(p.validate(),std::runtime_error);
+        auto json=placed.json(QDir::currentPath());auto assets=json["assets"].toArray();auto asset=assets[0].toObject();asset.remove("image");assets[0]=asset;json["assets"]=assets;
+        QVERIFY_EXCEPTION_THROWN(Project::fromJson(json,QDir::currentPath()),std::runtime_error);
+        json=placed.json(QDir::currentPath());json["version"]=5;QVERIFY_EXCEPTION_THROWN(Project::fromJson(json,QDir::currentPath()),std::runtime_error);
+    }
+    void imageSaveReopenAndRelocation(){
+        QTemporaryDir dir(QDir::current().filePath(".deps/prototype/image-model-XXXXXX"));QVERIFY(dir.isValid());
+        auto p=imageFixture();const auto asset=p.assets.front().id;const auto first=p.insert(asset,{0},Track::Video,-1);
+        p.trim(first,{0},{60});const auto second=p.insert(asset,{60},Track::Video,-1);p.trim(second,{60},{300});
+        p.range=Range{{60},{120}};p.effect(Track::Video,second,EffectKind::Crop,.1,.1);p.range.reset();
+        const auto file=dir.filePath("图片工程.json");p.save(file);auto reopened=Project::load(file);QCOMPARE(reopened,p);
+        QCOMPARE(reopened.assets.front().kind,AssetKind::Image);QCOMPARE(reopened.clip(first).duration.value,60);QCOMPARE(reopened.clip(second).duration.value,240);
+        const auto before=reopened;reopened.assets.front().path=dir.filePath("missing-relocated.png");reopened.save(file);QCOMPARE(Project::load(file),reopened);
+        QVERIFY(!before.sameRender(reopened));QCOMPARE(reopened.clips,before.clips);
+        auto duplicate=reopened.assets.front();duplicate.id=QUuid::createUuid();duplicate.path=dir.filePath("other/missing-relocated.png");reopened.assets.push_back(duplicate);
+        const auto labels=assetLabels(reopened.assets);QCOMPARE(labels[asset].name,labels[duplicate.id].name);QVERIFY(labels[asset].context!=labels[duplicate.id].context);
+    }
+    void existingV5IsReadWithoutOverwriting(){
+        QTemporaryDir dir(QDir::current().filePath(".deps/prototype/v5-model-XXXXXX"));QVERIFY(dir.isValid());
+        const auto original=fixture();auto json=original.json(dir.path());json["version"]=5;auto assets=json["assets"].toArray();
+        for(qsizetype i=0;i<assets.size();++i){auto asset=assets[i].toObject();asset.remove("kind");assets[i]=asset;}json["assets"]=assets;
+        const auto path=dir.filePath("原工程-v5.json");const auto bytes=QJsonDocument(json).toJson();QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));QCOMPARE(file.write(bytes),qint64(bytes.size()));file.close();
+        auto loaded=Project::load(path);QCOMPARE(loaded,original);QCOMPARE(loaded.json(dir.path())["version"].toInt(),6);
+        QVERIFY_EXCEPTION_THROWN(loaded.save(path),std::runtime_error);QVERIFY(file.open(QIODevice::ReadOnly));QCOMPARE(file.readAll(),bytes);file.close();
+        const auto converted=dir.filePath("新工程-v6.json");loaded.save(converted);QCOMPARE(Project::load(converted),original);
+        QVERIFY(file.open(QIODevice::ReadOnly));QCOMPARE(file.readAll(),bytes);
+    }
     void audioTracksCreatedOnPlacement(){
         Project p;p.assets=fixture().assets;p.validate();
         QCOMPARE(p.trackOrder,(std::vector<Track>{Track::Video,Track::Original}));
@@ -202,7 +309,7 @@ private slots:
         h.apply([&](auto& p){p.selectRange(p.markerSpan({p.markers[1].id,p.markers[3].id},0,target),target);r2=p.saveRange(target,"R2");});
         QCOMPARE(h.project.savedRanges.size(),size_t(2));QVERIFY(r1!=r2);h.project.activateRange(r1);QCOMPARE(*h.project.range,(Range{{30},{90}}));h.project.activateRange(r2);QCOMPARE(*h.project.range,(Range{{60},{120}}));
         h.apply([&](auto& p){p.renameRange(r1,"重叠范围");p.removeRange(r2);});QCOMPARE(h.project.savedRanges.size(),size_t(1));QVERIFY(h.undo());QVERIFY(h.redo());QVERIFY(h.undo());
-        auto p=h.project;p.range.reset();const auto json=p.json(QDir::currentPath());QCOMPARE(json["version"].toInt(),5);QCOMPARE(Project::fromJson(json,QDir::currentPath()),p);
+        auto p=h.project;p.range.reset();const auto json=p.json(QDir::currentPath());QCOMPARE(json["version"].toInt(),6);QCOMPARE(Project::fromJson(json,QDir::currentPath()),p);
         const auto original=h.project.savedRanges;h.apply([&](auto& q){q.moveMarker(q.markers[0].id,{10});q.removeMarker(q.markers[1].id);});QCOMPARE(h.project.savedRanges,original);
         h.apply([&](auto& q){q.move(clip,{150});});QVERIFY(!h.project.savedRangeIssue(h.project.savedRange(r1)).isEmpty());QCOMPARE(h.project.savedRanges,original);QVERIFY(h.undo());QVERIFY(h.project.savedRangeIssue(h.project.savedRange(r1)).isEmpty());
         h.apply([&](auto& q){q.remove(clip);});QVERIFY(!h.project.savedRangeIssue(h.project.savedRange(r1)).isEmpty());h.project.validate();QCOMPARE(Project::fromJson(h.project.json(QDir::currentPath()),QDir::currentPath()).savedRanges,original);
@@ -397,9 +504,9 @@ private slots:
     }
     void serialization(){try { auto p=fixture();QTemporaryDir dir(QDir::current().filePath(".deps/prototype/model-XXXXXX"));QVERIFY(dir.isValid());const auto path=dir.filePath("工程.json");
         p.range=Range{{0},{1}};p.save(path);auto q=Project::load(path);QCOMPARE(q.json(dir.path()),p.json(dir.path()));
-        for(int version : {1,2,3,4,6}){auto unsupported=p.json(dir.path());unsupported["version"]=version;QVERIFY_EXCEPTION_THROWN(Project::fromJson(unsupported,dir.path()),std::runtime_error);}
-        auto invalid=p.json(dir.path());invalid["version"]=6;QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,dir.path()),std::runtime_error);
-        auto cc=invalid["clips"].toArray();auto c=cc[0].toObject();c["duration"]=0.5;cc[0]=c;invalid["version"]=5;invalid["clips"]=cc;
+        for(int version : {1,2,3,4,7}){auto unsupported=p.json(dir.path());unsupported["version"]=version;QVERIFY_EXCEPTION_THROWN(Project::fromJson(unsupported,dir.path()),std::runtime_error);}
+        auto invalid=p.json(dir.path());invalid["version"]=7;QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,dir.path()),std::runtime_error);
+        auto cc=invalid["clips"].toArray();auto c=cc[0].toObject();c["duration"]=0.5;cc[0]=c;invalid["version"]=6;invalid["clips"]=cc;
         QVERIFY_EXCEPTION_THROWN(Project::fromJson(invalid,dir.path()),std::runtime_error);
         p.clips[0].duration={0};QVERIFY_EXCEPTION_THROWN(p.save(path),std::runtime_error);
         QCOMPARE(Project::load(path).json(dir.path()),q.json(dir.path()));

@@ -79,7 +79,8 @@ void Editor::showTrackMenu(int track,QPoint at){
 }
 void Editor::showClipMenu(QUuid id,int frame,QPoint at){
     auto* menu=context(this);connect(menu->addAction("在此处分割"),&QAction::triggered,this,[this,id,frame]{monitorMode(false);command([&](auto& p){p.split(id,{frame});});});
-    connect(menu->addAction(history_.project.clip(id).link.isNull()?"链接音视频":"解除链接"),&QAction::triggered,this,[this,id]{command([&](auto& p){p.toggleLink(id);});});
+    auto* link=menu->addAction(history_.project.clip(id).link.isNull()?"链接音视频":"解除链接");link->setEnabled(!history_.project.asset(history_.project.clip(id).asset).isImage());
+    connect(link,&QAction::triggered,this,[this,id]{command([&](auto& p){p.toggleLink(id);});});
     connect(menu->addAction("删除片段（保留空隙）"),&QAction::triggered,this,[this,id]{command([&](auto& p){p.remove(id);});});menu->popup(at);
 }
 }

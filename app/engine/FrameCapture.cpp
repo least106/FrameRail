@@ -1,4 +1,5 @@
 #include "FrameCapture.h"
+#include "media/StillImage.h"
 #include <QColorSpace>
 #include <QDir>
 #include <QElapsedTimer>
@@ -13,12 +14,18 @@ QImage captureImage(const CaptureRequest& request)
 {
     std::unique_ptr<Graph> graph;
     if(request.source){
-        const auto& a=*request.source;require(a.videoIndex()>=0,"纯音频源没有可截图的视频。");const auto& stream=a.stream(a.videoIndex());
+        const auto& a=*request.source;
+        if(a.isImage()){
+            require(a.image.has_value()&&request.frame.value==0,"静态图片截图只能使用唯一源帧。");
+            graph=stillImageGraph(a,a.image->width,a.image->height);
+        }else{
+        require(a.videoIndex()>=0,"纯音频源没有可截图的视频。");const auto& stream=a.stream(a.videoIndex());
         require(stream.width>0&&stream.height>0,"源视频尺寸无效。");require(QFileInfo::exists(a.path),"截图源素材丢失："+a.path);
         require(request.frame.value>=0&&request.frame<floorFrame(a.duration),"源截图位置越界。");
         graph=std::make_unique<Graph>();graph->profile.set_width(stream.width);graph->profile.set_height(stream.height);graph->profile.set_display_aspect(stream.width,stream.height);
         graph->root=std::make_unique<Mlt::Producer>(graph->profile,"loader",a.path.toUtf8().constData());require(graph->root->is_valid(),"截图源视频打开失败。");
         graph->root->set("video_index",stream.index);graph->root->set("audio_index",-1);graph->root->Mlt::Properties::clear("vstream");graph->root->Mlt::Properties::clear("astream");graph->root->set("set.test_audio",1);graph->root->set("threads",2);
+        }
     }else{
         require(request.project.length().value>0&&request.frame.value>=0&&request.frame<request.project.length(),"节目截图位置越界或序列为空。");graph=projectGraph(request.project,false);
     }
@@ -30,9 +37,8 @@ QImage captureImage(const CaptureRequest& request)
     // MLT converts limited-range BT.709 YUV to full-range RGB, retaining its
     // transfer curve. Embed an exact sampled BT.709 RGB ICC profile, not HDR
     // desktop pixels or a misleading sRGB tag. Qt's TRC table maps to linear.
-    QList<quint16> trc;trc.reserve(4096);for(int i=0;i<4096;++i){const double v=i/4095.0;trc.push_back(quint16(std::lround((v<.081?v/4.5:std::pow((v+.099)/1.099,1/.45))*65535)));}
-    const QColorSpace color(QColorSpace::Primaries::SRgb,trc);require(color.isValid(),"截图 BT.709 颜色配置创建失败。");image.setColorSpace(color);
-    image.setText("Description",QString("%1; frame %2; 30 fps timeline; full-range RGB, BT.709 primaries/transfer").arg(request.label).arg(request.frame.value));
+    const auto color=bt709ImageColorSpace();require(color.isValid(),"截图 BT.709 颜色配置创建失败。");image.setColorSpace(color);
+    image.setText("Description",request.source&&request.source->isImage()?QString("%1; static picture; full-range RGB, BT.709 primaries/transfer").arg(request.label):QString("%1; frame %2; 30 fps timeline; full-range RGB, BT.709 primaries/transfer").arg(request.label).arg(request.frame.value));
     return image;
 }
 FrameCapture::~FrameCapture(){cancel();if(worker_.joinable())worker_.join();}

@@ -24,5 +24,7 @@ struct Graph {
     void updateAudio(const Project& project);
 };
 std::unique_ptr<Graph> sourceGraph(const QString& path, bool half = false);
+std::unique_ptr<Graph> stillImageGraph(const Asset& asset, int width, int height);
+std::unique_ptr<Graph> stillSourceGraph(const Asset& asset, bool half = false);
 std::unique_ptr<Graph> projectGraph(const Project& project, bool half = false);
 }

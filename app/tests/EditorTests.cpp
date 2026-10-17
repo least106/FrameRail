@@ -203,7 +203,8 @@ private slots:
         QTemporaryDir directory(QDir::current().filePath(".deps/prototype/categories-XXXXXX"));QVERIFY(directory.isValid());const auto path=directory.filePath("project.json");p.save(path);
         Editor editor;editor.openProject(path);editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
         auto* tabs=editor.findChild<QTabWidget*>("assetTabs");auto* video=editor.findChild<QListWidget*>("videoAssets");auto* audio=editor.findChild<QListWidget*>("audioAssets");
-        QCOMPARE(tabs->count(),2);QCOMPARE(video->count(),2);QCOMPARE(audio->count(),1);
+        QCOMPARE(tabs->count(),3);QCOMPARE(video->count(),2);QCOMPARE(audio->count(),1);
+        auto* images=editor.findChild<QListWidget*>("imageAssets");QVERIFY(images);QCOMPARE(images->count(),0);QVERIFY(images->dragEnabled());
         QCOMPARE(video->count()+audio->count(),int(p.assets.size()));QVERIFY(video->dragEnabled()&&audio->dragEnabled());
         const auto original=editor.project();tabs->setCurrentIndex(1);tabs->setCurrentIndex(0);QCOMPARE(editor.project(),original);
         QTest::mouseClick(video->viewport(),Qt::LeftButton,Qt::NoModifier,video->visualItemRect(video->item(0)).center());

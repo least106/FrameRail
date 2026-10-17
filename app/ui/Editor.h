@@ -80,6 +80,8 @@ private:
     void syncSelectionControls();
     void changeRangeTarget();
     void syncAssetDetails();
+    bool sourceIsImage()const;
+    void syncSourceTransport();
     void selectClip(QUuid id,int track);
     void syncTrack();
     void syncTrackList();
@@ -108,8 +110,10 @@ private:
     quint64 frameSerial_=0;
     AssetId currentAsset_;
     QHash<AssetId,int> selectedAudio_;
+    QHash<AssetId,QPointer<Probe>> relocationJobs_;
     QString projectFile_;
-    AssetList *assets_=nullptr,*audioAssets_=nullptr;
+    bool saveAsRequired_=false;
+    AssetList *assets_=nullptr,*audioAssets_=nullptr,*imageAssets_=nullptr;
     QTabWidget* assetTabs_=nullptr;
     QAction* linkAction_=nullptr;
     RangeTarget rangeTarget_;
@@ -131,6 +135,9 @@ private:
     quint64 projectEpoch_=0,captureEpoch_=0;
     QString captureDirectory_;
     QPushButton* captureButton_=nullptr;
+    QPushButton *previousFrame_=nullptr,*playPause_=nullptr,*nextFrame_=nullptr;
+    QLabel *imageDurationLabel_=nullptr;
+    QDoubleSpinBox* imageDuration_=nullptr;
     QToolButton* effectTargets_=nullptr;
     Timeline* timeline_=nullptr;
     VideoSurface* monitor_=nullptr;

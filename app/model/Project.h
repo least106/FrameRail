@@ -59,12 +59,26 @@ struct Stream {
     int width = 0, height = 0, channels = 0, sampleRate = 0;
     QString rate, averageRate, sourceTimebase;
 };
+enum class AssetKind { Media, Image };
+constexpr qint64 maximumImagePixels = 32000000;
+struct ImageInfo {
+    bool operator==(const ImageInfo&) const = default;
+    // Display dimensions after applying the original EXIF orientation.
+    int width = 0, height = 0;
+    QString format, colorSpace;
+    bool assumedSrgb = false, hasAlpha = false;
+    int orientation = 1;
+};
 struct Asset {
     bool operator==(const Asset&) const = default;
     AssetId id = QUuid::createUuid();
     QString path;
     SourceTime duration;
     std::vector<Stream> streams;
+    AssetKind kind = AssetKind::Media;
+    std::optional<ImageInfo> image;
+    bool isImage() const { return kind == AssetKind::Image; }
+    bool hasVideo() const { return isImage() || videoIndex() >= 0; }
     int videoIndex() const;
     int audioIndex() const;
     const Stream& stream(int index) const;
@@ -83,7 +97,7 @@ struct Clip {
     Track track = Track::Video;
     int stream = -1;
     Frame start, duration;
-    SourceTime sourceIn;
+    SourceTime sourceIn; // Media source time; images use a virtual, frame-aligned effect clock.
     QUuid link;
     double gain = 1;
     std::vector<Effect> effects;
@@ -103,7 +117,7 @@ struct Project {
     bool operator==(const Project&) const = default;
     std::vector<Asset> assets;
     std::vector<Clip> clips;
-    // v5 keeps the first three typed slots; the external audio slot starts inactive.
+    // The first three typed slots remain stable; the external audio slot starts inactive.
     std::vector<TrackState> tracks{{false,false,false,1,true,1},{},{}};
     // Live IDs only; removing a track does not renumber the other slots.
     std::vector<Track> trackOrder{Track::Video,Track::Original};
