@@ -49,7 +49,7 @@ if (-not $SkipPackages) {
 $taskMltBuildSource = "$DepsRoot\sources\mlt"
 New-Item -ItemType Directory -Path $taskMltBuildSource -Force | Out-Null
 Copy-Item -Path "$MltSource\*" -Destination $taskMltBuildSource -Recurse -Force
-foreach ($taskMltPatchName in @('mlt-7.40-ffmpeg9-msvc.patch', 'mlt-7.40-aac-planar-tail.patch', 'mlt-7.40-decode-diagnostic.patch', 'mlt-7.40-preview-startup.patch')) {
+foreach ($taskMltPatchName in @('mlt-7.40-ffmpeg9-msvc.patch', 'mlt-7.40-aac-planar-tail.patch', 'mlt-7.40-decode-diagnostic.patch', 'mlt-7.40-preview-startup.patch', 'mlt-7.40-cuda-primary-context.patch')) {
     $taskMltPatch = "$ProjectRoot\dependencies\patches\$taskMltPatchName"
     Invoke-Checked git @('-C', $taskMltBuildSource, 'apply', '--check', $taskMltPatch)
     Invoke-Checked git @('-C', $taskMltBuildSource, 'apply', $taskMltPatch)

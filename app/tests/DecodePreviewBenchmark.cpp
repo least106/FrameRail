@@ -24,6 +24,7 @@ struct Paint {
     int position = -1;
     quint64 version = 0, serial = 0;
     qint64 ns = 0;
+    QJsonObject pipeline;
 };
 QJsonObject asJson(const Paint& p)
 {
@@ -59,10 +60,12 @@ int main(int argc,char** argv)
 {
     QApplication app(argc,argv);
     const auto args=app.arguments();
-    if(args.size()!=4){std::fprintf(stderr,"Usage: decode-preview-benchmark <source> <project> <new-report.json>\n");return 2;}
+    const bool startupOnly=args.size()==5&&args[4]=="--startup-only";
+    if(args.size()!=4&&!startupOnly){std::fprintf(stderr,"Usage: decode-preview-benchmark <source> <project> <new-report.json>\n");return 2;}
     const auto output=args[3];
     if(QFileInfo::exists(output)){std::fprintf(stderr,"Refusing to overwrite an existing preview report.\n");return 2;}
     QElapsedTimer clock;clock.start();
+    const auto steadyOrigin=previewClockNs()-clock.nsecsElapsed();
     std::vector<Paint> paints;
     std::deque<std::pair<quint64,QImage>> recentImages;
     QJsonArray requests,imageSamples;
@@ -73,6 +76,9 @@ int main(int argc,char** argv)
         {"source",QFileInfo(args[1]).absoluteFilePath()},{"project",QFileInfo(args[2]).absoluteFilePath()},
         {"requestedHwaccel",qEnvironmentVariable("MLT_AVFORMAT_HWACCEL")},
         {"requestedDevice",qEnvironmentVariable("MLT_AVFORMAT_HWACCEL_DEVICE")},
+        {"steadyOriginNs",steadyOrigin},{"startupOnly",startupOnly},{"timingEnabled",previewTimingEnabled()},
+        {"decodeDiagnostic",qEnvironmentVariable("LOCALCUT_DECODE_DIAGNOSTIC")},
+        {"cudaPrimaryContext",qEnvironmentVariable("LOCALCUT_CUDA_PRIMARY_CONTEXT")},
         {"preview","960x540"},{"endpoint","Qt VideoSurface paint completion; excludes RDP transmission, compositor scanout and physical audio"},
         {"cache","OS cache not cleared; new process; source first open precedes project first open, subsequent samples are warm"},
         {"stallThresholdMs",100},{"timeoutMs",15000},
@@ -97,6 +103,12 @@ int main(int argc,char** argv)
             if(serial==0||(!paints.empty()&&serial==paints.back().serial))return;
             if(paints.size()>=4096){overflow=true;return;}
             paints.push_back({position,version,serial,clock.nsecsElapsed()});
+            // Capture stage data at this exact paint. A later sample() call can
+            // observe a newer frame while playback is advancing.
+            if(previewTimingEnabled()){
+                auto& timing=paints.back().pipeline;timing=editor.previewTiming();
+                timing["frameVersion"]=qint64(version);timing["frameSerial"]=qint64(serial);timing["framePosition"]=position;
+            }
             if(recentImages.size()==16)recentImages.pop_front();
             recentImages.emplace_back(serial,surface->frameImage());
         });
@@ -128,7 +140,11 @@ int main(int argc,char** argv)
             entry["imagePath"]=QFileInfo(output).dir().relativeFilePath(imagePath);
             entry["imageSha256"]=QString::fromLatin1(QCryptographicHash::hash(imageFile.readAll(),QCryptographicHash::Sha256).toHex());
             entry["imageWidth"]=found->second.width();entry["imageHeight"]=found->second.height();entry["advancing"]=advancing;
-            entry["stage"]=report["stage"];imageSamples.append(entry);return entry;
+            entry["stage"]=report["stage"];
+            entry["pipeline"]=paint.pipeline;
+            if(report["stage"]=="source-first-open")entry["probe"]=editor.importTiming();
+            if(report["stage"].toString().contains("open"))entry["processContextAfterPaint"]=exportProcessContext();
+            imageSamples.append(entry);return entry;
         };
         auto seek=[&](int at){
             const auto start=clock.nsecsElapsed();const auto before=editor.previewRequestVersion();
@@ -155,6 +171,25 @@ int main(int argc,char** argv)
         report["projectFirstOpen"]=sample(projectStart,editor.previewRequestVersion(),0);
         require(surface->frameSize()==QSize(960,540),"节目监视器没有使用固定半尺寸预览。");save();
 
+        auto knownOpens=[&]{
+            stage("known-source-opens");QJsonArray entries;
+            auto* sourceButton=editor.findChild<QPushButton*>("sourceMonitor");
+            auto* programButton=editor.findChild<QPushButton*>("programMonitor");
+            require(sourceButton&&programButton,"缺少源/节目切换按钮。");
+            auto* bin=editor.findChild<QListWidget*>("videoAssets");require(bin&&bin->count()>0,"没有可重复打开的视频素材。");
+            bin->setCurrentRow(0);
+            for(int i=0;i<3;++i){
+                const auto start=clock.nsecsElapsed();QTest::mouseClick(sourceButton,Qt::LeftButton,Qt::NoModifier,{},0);
+                auto entry=sample(start,editor.previewRequestVersion(),0);entry["probePerformed"]=false;entries.append(entry);
+                const auto back=clock.nsecsElapsed();QTest::mouseClick(programButton,Qt::LeftButton,Qt::NoModifier,{},0);
+                waitPaint(editor.previewRequestVersion(),0,back);
+            }
+            report["knownSourceOpens"]=entries;save();
+        };
+        if(startupOnly){
+            knownOpens();editor.close();await([&]{return !editor.isVisible();},"关闭首帧测试窗口");
+            report["processEndContext"]=exportProcessContext();report["status"]="success";report["stage"]="complete";save();return 0;
+        }
         constexpr std::array<int,24> targets={1,137,29,251,61,419,89,563,151,719,211,887,17,827,97,673,181,521,239,367,307,193,47,1};
         QJsonArray planned;for(int at:targets)planned.append(at);report["fixedSeekTargets"]=planned;
         QJsonArray seeks;std::vector<double> seekMs;
@@ -222,6 +257,8 @@ int main(int argc,char** argv)
             {"lastFrameAgeMs",lastAge},{"terminalStallOver100Ms",lastAge>100},
             {"observedFps",double(playback.size()-1)*1e9/double(playback.back().ns-playback.front().ns)}};
         report["continuousPlayback"]=continuous;save();require(backwards==0,"连续播放出现逆向帧。");
+
+        seek(0);knownOpens();
 
         // Lifecycle checks follow all timed samples and do not change the plan.
         stage("cancel-rebuild-close");

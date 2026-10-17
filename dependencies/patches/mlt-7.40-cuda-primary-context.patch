@@ -1,0 +1,54 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -164,7 +164,7 @@
+         char request[32], device[128], decoder[64];
+         char device_init[32], device_name[256], device_uuid[40];
+         char frame_format[32], software_format[32];
+-        int device_init_code, device_evidence_code, threads;
++        int device_init_code, device_evidence_code, threads, context_flags;
+         uint64_t decoder_opens, hardware_frames, software_frames;
+         uint64_t download_count, download_errors, errors;
+         int64_t download_us;
+@@ -245,7 +245,7 @@
+             "LOCALCUT_DECODE {\"schema\":1,\"type\":\"%s\",\"contextId\":%" PRIu64
+             ",\"decoder\":\"%s\",\"request\":\"%s\",\"requestedDevice\":\"%s\""
+             ",\"deviceInitStatus\":\"%s\",\"deviceInitResult\":%d,\"deviceEvidenceCode\":%d"
+-            ",\"deviceName\":\"%s\",\"deviceUuid\":\"%s\",\"threads\":%d"
++            ",\"deviceName\":\"%s\",\"deviceUuid\":\"%s\",\"threads\":%d,\"contextFlags\":%d"
+             ",\"decoderOpens\":%" PRIu64 ",\"hardwareFrames\":%" PRIu64
+             ",\"softwareFrames\":%" PRIu64 ",\"frameFormat\":\"%s\""
+             ",\"softwareFormat\":\"%s\",\"downloadCount\":%" PRIu64
+@@ -253,7 +253,7 @@
+             event, self->decode_diagnostic.context_id, decoder, request, device,
+             self->decode_diagnostic.device_init, self->decode_diagnostic.device_init_code,
+             self->decode_diagnostic.device_evidence_code, name, self->decode_diagnostic.device_uuid,
+-            self->decode_diagnostic.threads, self->decode_diagnostic.decoder_opens,
++            self->decode_diagnostic.threads, self->decode_diagnostic.context_flags, self->decode_diagnostic.decoder_opens,
+             self->decode_diagnostic.hardware_frames, self->decode_diagnostic.software_frames,
+             self->decode_diagnostic.frame_format, self->decode_diagnostic.software_format,
+             self->decode_diagnostic.download_count, self->decode_diagnostic.download_us / 1000.0,
+@@ -3654,12 +3654,23 @@
+ 
+         if (found_hw_pix_fmt) {
+             av_buffer_unref(&self->hwaccel.device_ctx);
++            // Opt-in startup experiment. FFmpeg retains/releases the primary
++            // context with this AVHWDeviceContext; no additional application cache
++            // or prewarming. Software decoding is unchanged.
++            int device_flags = 0;
++#if defined(_WIN32)
++            const char *primary = getenv("LOCALCUT_CUDA_PRIMARY_CONTEXT");
++            if (self->hwaccel.device_type == AV_HWDEVICE_TYPE_CUDA
++                && primary && !strcmp(primary, "1"))
++                device_flags = AV_CUDA_USE_PRIMARY_CONTEXT;
++#endif
++            self->decode_diagnostic.context_flags = device_flags;
+             const int64_t device_begin = startup_begin();
+             int ret = av_hwdevice_ctx_create(&self->hwaccel.device_ctx,
+                                              self->hwaccel.device_type,
+                                              self->hwaccel.device,
+                                              NULL,
+-                                             0);
++                                             device_flags);
+             startup_emit(self, "hardware_device_init", device_begin, ret);
+             if (self->decode_diagnostic.enabled) {
+                 self->decode_diagnostic.device_init_code = ret;

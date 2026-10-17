@@ -47,7 +47,7 @@ public static class FrameRaiProbeDesktop {
  } else {
   $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Run-IsolatedTestSuite.ps1",'-TestRoot',$taskRoot)
   switch($taskMode){
-   {$_ -in @('DecodeCorrectness','DecodeShort','DecodeFull','DecodeRegression','DecodeFallback')} {
+   {$_ -in @('DecodeCorrectness','DecodeShort','DecodeFull','DecodeRegression','DecodeFallback','DecodeStartupLegacy','DecodeStartupDiagnostic','DecodeStartupBefore','DecodeStartupAfter','DecodeStartupDiagnosticAfter','DecodeStartupCorrectness','DecodeStartupFallback','DecodeStartupRegression')} {
     $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-DecodeComparison.ps1",'-Mode',$taskMode.Substring(6))
    }
    {$_ -in @('StillImages','StillRegression','StillAcceptance')} {
