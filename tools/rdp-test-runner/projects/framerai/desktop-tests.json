@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "project": "framerai",
+  "suites": {
+    "smoke": {
+      "executable": "bin/appearance-tests.exe",
+      "arguments": ["-style", "windows11", "-o", "{output}\\qtest.txt,txt", "checkboxPixels"],
+      "workingDirectory": ".",
+      "timeoutSeconds": 120,
+      "desktopProbe": true,
+      "environment": {
+        "QT_QPA_PLATFORM": "windows",
+        "QT_PLUGIN_PATH": "{snapshot}\\qt-plugins",
+        "QT_SCALE_FACTOR": "1",
+        "QT_FORCE_STDERR_LOGGING": "1",
+        "MLT_REPOSITORY": "{snapshot}\\mlt\\lib\\mlt",
+        "MLT_DATA": "{snapshot}\\mlt\\share\\mlt",
+        "MLT_PROFILES_PATH": "{snapshot}\\mlt\\share\\mlt\\profiles",
+        "SDL_AUDIODRIVER": "dummy",
+        "LOCALCUT_APPEARANCE_DIR": "{output}"
+      },
+      "artifacts": ["qtest.txt", "report.json", "checkbox-states.png", "editor.png"]
+    },
+    "dropdowns": {
+      "executable": "bin/appearance-tests.exe",
+      "arguments": ["-style", "windows11", "-o", "{output}\\qtest.txt,txt", "dropdownsAndTools"],
+      "workingDirectory": ".",
+      "timeoutSeconds": 120,
+      "desktopProbe": true,
+      "environment": {
+        "QT_QPA_PLATFORM": "windows",
+        "QT_PLUGIN_PATH": "{snapshot}\\qt-plugins",
+        "QT_SCALE_FACTOR": "1",
+        "QT_FORCE_STDERR_LOGGING": "1",
+        "MLT_REPOSITORY": "{snapshot}\\mlt\\lib\\mlt",
+        "MLT_DATA": "{snapshot}\\mlt\\share\\mlt",
+        "MLT_PROFILES_PATH": "{snapshot}\\mlt\\share\\mlt\\profiles",
+        "SDL_AUDIODRIVER": "dummy",
+        "LOCALCUT_APPEARANCE_DIR": "{output}"
+      },
+      "artifacts": ["qtest.txt", "controls.json", "controls.png", "controls-window.png"]
+    }
+  }
+}

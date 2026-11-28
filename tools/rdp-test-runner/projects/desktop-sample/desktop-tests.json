@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "project": "desktop-sample",
+  "suites": {
+    "smoke": {
+      "allowCurrent": true,
+      "executable": "bin/window-test.exe",
+      "arguments": ["--click", "confirm"],
+      "workingDirectory": ".",
+      "timeoutSeconds": 30,
+      "artifacts": ["result.json", "window.png"]
+    },
+    "failure-evidence": {
+      "executable": "bin/window-test.exe",
+      "arguments": ["--click", "expect-failure"],
+      "workingDirectory": ".",
+      "timeoutSeconds": 30,
+      "artifacts": ["result.json", "window.png"]
+    }
+  }
+}

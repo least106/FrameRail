@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "project": "recovery",
+  "suites": {
+    "hold": {
+      "executable": "Test-RecoveryFixture.ps1",
+      "arguments": ["hang"],
+      "argumentOverrides": {"behavior": {"index": 0, "values": ["hang", "finish"]}},
+      "workingDirectory": ".",
+      "timeoutSeconds": 120,
+      "artifacts": ["parent.json", "child.json"],
+      "allowCurrent": true
+    },
+    "manual-hold": {
+      "executable": "Test-RecoveryFixture.ps1",
+      "arguments": ["hang"],
+      "argumentOverrides": {"behavior": {"index": 0, "values": ["hang", "finish"]}},
+      "workingDirectory": ".",
+      "timeoutSeconds": 600,
+      "artifacts": ["parent.json", "child.json"],
+      "allowCurrent": false
+    },
+    "limit": {
+      "executable": "Test-RecoveryFixture.ps1",
+      "arguments": ["hang"],
+      "workingDirectory": ".",
+      "timeoutSeconds": 10,
+      "artifacts": ["parent.json", "child.json"],
+      "allowCurrent": true
+    },
+    "fail": {
+      "executable": "Test-RecoveryFixture.ps1",
+      "arguments": ["fail"],
+      "workingDirectory": ".",
+      "timeoutSeconds": 30,
+      "artifacts": ["failure.json"],
+      "allowCurrent": true
+    }
+  }
+}
