@@ -15,6 +15,10 @@
 #include <QScreen>
 #include <QWindow>
 #include <cmath>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <imm.h>
+#endif
 
 using namespace cut;
 namespace {
@@ -223,39 +227,116 @@ private slots:
     void dropdownsAndTools(){
         Editor editor;QVERIFY(showOnScreen(editor));
         const auto directory=qEnvironmentVariable("LOCALCUT_APPEARANCE_DIR",QDir::current().filePath(".deps/prototype/appearance"));QVERIFY(QDir().mkpath(directory));
-        const auto combos=editor.findChildren<QComboBox*>();QCOMPARE(combos.size(),8);
-        QImage sheet(1500,int(combos.size())*90+130,QImage::Format_RGB32);sheet.fill(QColor("#1b212b"));QPainter painter(&sheet);QFont font("Microsoft YaHei UI");font.setPixelSize(12);painter.setFont(font);painter.setPen(Qt::white);
-        const QStringList states{"closed","hover","focus","open","disabled"};for(int s=0;s<states.size();++s)painter.drawText(230+s*245,25,states[s]);QJsonArray samples;int row=0;
-        for(auto* box:combos){
-            auto* dialog=editor.findChild<QDialog*>("exportDialog");if(box->window()==dialog){QVERIFY(showOnScreen(*dialog,QSize(540,340)));}else{dialog->hide();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));}
-            reveal(box);QVERIFY(QTest::qWaitFor([&]{reveal(box);return fullyVisible(box);},2000));
-            if(box->count()<2)box->addItems({"音频流 1","音频流 2"});QVERIFY(box->count()>1);
-            painter.drawText(8,65+row*90,box->objectName().isEmpty()?box->currentText():box->objectName());
-            auto* styled=static_cast<ComboBox*>(box);const QRect glyph(styled->arrowRect().center()-QPoint(6,5),QSize(12,10));
+        const QStringList names{"previewQuality","sourceAudio","insertPlacement","audioTarget","rangeScope",
+                                "targetTrack","effectChoice","exportFormat","exportCodec","exportQuality"};
+        QStringList actualNames;
+        for(const auto* box:editor.findChildren<QComboBox*>())actualNames.append(box->objectName());
+        auto expectedNames=names;
+        expectedNames.sort();
+        actualNames.sort();
+        QCOMPARE(actualNames,expectedNames);
+
+        // Selecting a real audio asset supplies the stream and destination menus.
+        const auto audioPath=QDir::current().filePath(".deps/prototype/s3.wav");
+        QVERIFY2(QFileInfo::exists(audioPath),qPrintable(audioPath));
+        editor.importFiles({audioPath});
+        QTRY_VERIFY_WITH_TIMEOUT(!editor.importing(),15000);
+        QCOMPARE(editor.project().assets.size(),size_t(1));
+        auto* tabs=editor.findChild<QTabWidget*>("assetTabs");
+        QVERIFY(tabs);
+        auto* dialog=editor.findChild<QDialog*>("exportDialog");
+        QVERIFY(dialog);
+        QImage sheet(1500,int(names.size())*90+130,QImage::Format_RGB32);sheet.fill(QColor("#1b212b"));QPainter painter(&sheet);QFont font("Microsoft YaHei UI");font.setPixelSize(12);painter.setFont(font);painter.setPen(Qt::white);
+        // Measure states on the owner window first. Its native popup takes
+        // mouse capture and returns focus to the owner when it closes.
+        const QStringList states{"closed","hover","focus","disabled","open"};for(int s=0;s<states.size();++s)painter.drawText(230+s*245,25,states[s]);QJsonArray samples;int row=0;
+        for(const auto& name:names){
+            auto* box=dynamic_cast<ComboBox*>(editor.findChild<QComboBox*>(name));
+            QVERIFY2(box,qPrintable(name));
+            if(box->window()==dialog && !dialog->isVisible())QVERIFY(showOnScreen(*dialog,QSize(540,380)));
+            QVERIFY2(readyForMouse(box),qPrintable(name));
+            QVERIFY2(box->isEnabled() && box->count()>1,qPrintable(name));
+            painter.drawText(8,65+row*90,name);
+            const auto arrow=box->arrowRect().center();
+            auto* window=box->window()->windowHandle();
+            const auto arrowOnWindow=window->mapFromGlobal(box->mapToGlobal(arrow));
+            const QRect glyph(arrow-QPoint(6,5),QSize(12,10));
             for(int state=0;state<states.size();++state){
-                box->setEnabled(state!=4);box->clearFocus();QTest::mouseMove(editor.centralWidget(),{2,2});
-                if(state==1)QTest::mouseMove(box,styled->arrowRect().center());
-                if(state==2)box->setFocus(Qt::TabFocusReason);
-                if(state==3){QTest::mouseClick(box,Qt::LeftButton,Qt::NoModifier,{10,box->height()/2});QTRY_VERIFY(box->view()->isVisible());}
-                QTest::qWait(30);const auto pixels=box->grab(glyph).toImage();int visible=0;
-                for(int y=0;y<pixels.height();++y)for(int x=0;x<pixels.width();++x)if(contrast(pixels.pixelColor(x,y),QColor(state==4?"#293341":"#34445b"))>=3)++visible;
-                const double ratio=double(visible)/(pixels.width()*pixels.height());QVERIFY2(ratio>.10,"下拉箭头实际高对比像素不足。");
-                painter.drawPixmap(QRect(230+state*245,40+row*90,220,34),box->grab());
-                painter.drawText(230+state*245,94+row*90,QString("arrow %1%").arg(ratio*100,0,'f',1));
-                samples.append(QJsonObject{{"control",box->objectName()},{"state",states[state]},{"arrowContrastRatio",ratio}});
-                if(state==3){QTest::keyClick(box->view(),Qt::Key_Escape);QTRY_VERIFY2(!box->view()->isVisible(),qPrintable("Popup did not close: "+box->objectName()));}
+                const auto& label=states[state];
+                const auto context=name+"/"+label;
+                box->clearFocus();
+                box->setEnabled(label!="disabled");
+                QCursor::setPos(window->mapToGlobal(QPoint(5,5)));
+                QTest::mouseMove(window,QPoint(5,5));
+                QTRY_VERIFY2(!box->underMouse(),qPrintable(context));
+                if(label=="hover" || label=="open"){
+                    QCursor::setPos(box->mapToGlobal(arrow));
+                    QTest::mouseMove(window,arrowOnWindow);
+                    QTRY_VERIFY2(box->underMouse(),qPrintable(context));
+                }
+                if(label=="focus")box->setFocus(Qt::TabFocusReason);
+                if(label=="open"){
+                    QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,arrowOnWindow);
+                }
+                const auto stateReached=[&]{
+                    if(box->isEnabled()!=(label!="disabled") || box->view()->isVisible()!=(label=="open"))return false;
+                    if(label=="open")return QApplication::activePopupWidget()==box->view()->window();
+                    return box->hasFocus()==(label=="focus") && box->underMouse()==(label=="hover")
+                        && (QApplication::widgetAt(QCursor::pos())==box)==(label=="hover");
+                };
+                QTRY_VERIFY2(stateReached(),qPrintable(context));
+                const auto pixels=box->grab(glyph).toImage();int visible=0;
+                for(int y=0;y<pixels.height();++y)for(int x=0;x<pixels.width();++x)if(contrast(pixels.pixelColor(x,y),QColor(box->isEnabled()?"#34445b":"#293341"))>=3)++visible;
+                const double ratio=double(visible)/(pixels.width()*pixels.height());QVERIFY2(ratio>.10,qPrintable(context+" 下拉箭头实际高对比像素不足"));
+                const QPoint cell(230+state*245,40+row*90);
+                if(label=="open"){
+                    auto* view=box->view();
+                    QVERIFY2(QTest::qWaitForWindowExposed(view->window()),qPrintable(context));
+                    auto* viewport=view->viewport();
+                    const auto crop=viewport->rect().intersected(QRect(0,0,220,60));
+                    QVERIFY2(!crop.isEmpty() && view->indexAt(crop.center()).isValid(),qPrintable(context));
+                    painter.drawPixmap(cell,viewport->grab(crop));
+                }else{
+                    // Keep text and glyphs at their real size even on wide export controls.
+                    const int width=std::min(box->width(),220);
+                    const int arrowWidth=box->width()-box->arrowRect().left();
+                    painter.drawPixmap(cell,box->grab(QRect(0,0,width-arrowWidth,box->height())));
+                    painter.drawPixmap(cell+QPoint(width-arrowWidth,0),
+                        box->grab(QRect(box->arrowRect().left(),0,arrowWidth,box->height())));
+                }
+                painter.drawText(230+state*245,116+row*90,QString("arrow %1%").arg(ratio*100,0,'f',1));
+                samples.append(QJsonObject{{"control",name},{"state",label},{"enabled",box->isEnabled()},
+                    {"hovered",box->underMouse()},{"focused",box->hasFocus()},{"popupVisible",box->view()->isVisible()},
+                    {"arrowContrastRatio",ratio}});
+                if(label=="open"){QTest::keyClick(box->view(),Qt::Key_Escape);QTRY_VERIFY2(!box->view()->isVisible(),qPrintable("Popup did not close: "+box->objectName()));}
             }
-            box->setEnabled(true);box->setCurrentIndex(0);box->setFocus();QTest::keyClick(box,Qt::Key_Down);QCOMPARE(box->currentIndex(),1);box->setCurrentIndex(0);++row;
+            box->setEnabled(true);
+            const auto original=box->currentIndex();
+            box->setCurrentIndex(0);box->setFocus();QTest::keyClick(box,Qt::Key_Down);
+            QCOMPARE(box->currentIndex(),1);box->setCurrentIndex(original);++row;
         }
         editor.findChild<QDialog*>("exportDialog")->hide();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));
         auto* select=editor.findChild<QToolButton*>("selectTool");auto* razor=editor.findChild<QToolButton*>("razorTool");QVERIFY(readyForMouse(razor));const auto off=razor->grab().toImage();QTest::mouseClick(razor,Qt::LeftButton);QVERIFY(razor->isChecked());QVERIFY(!select->isChecked());QVERIFY(!razor->icon().isNull());QVERIFY(!razor->toolTip().isEmpty());
         const auto on=razor->grab().toImage();QVERIFY(off!=on);painter.drawImage(QRect(12,60+row*90,100,32),off);painter.drawImage(QRect(130,60+row*90,100,32),on);editor.findChild<Timeline*>()->setFocus();QTest::qWait(100);QTest::keyClick(editor.findChild<Timeline*>(),Qt::Key_Escape);QTRY_VERIFY(select->isChecked());
-        auto* tabs=editor.findChild<QTabWidget*>("assetTabs");auto* bar=tabs->findChild<QTabBar*>();reveal(bar);QVERIFY(QTest::qWaitFor([&]{reveal(bar);return fullyVisible(bar);},2000));const auto tabOff=bar->grab(bar->tabRect(1)).toImage();QTest::mouseClick(bar,Qt::LeftButton,Qt::NoModifier,bar->tabRect(1).center());QCOMPARE(tabs->currentIndex(),1);const auto tabOn=bar->grab(bar->tabRect(1)).toImage();QVERIFY(tabOff!=tabOn);painter.drawImage(QRect(260,60+row*90,95,32),tabOff);painter.drawImage(QRect(370,60+row*90,95,32),tabOn);
+        tabs->setCurrentIndex(0);
+        auto* bar=tabs->findChild<QTabBar*>();reveal(bar);QVERIFY(QTest::qWaitFor([&]{reveal(bar);return fullyVisible(bar);},2000));const auto tabOff=bar->grab(bar->tabRect(1)).toImage();QTest::mouseClick(bar,Qt::LeftButton,Qt::NoModifier,bar->tabRect(1).center());QCOMPARE(tabs->currentIndex(),1);const auto tabOn=bar->grab(bar->tabRect(1)).toImage();QVERIFY(tabOff!=tabOn);painter.drawImage(QRect(260,60+row*90,95,32),tabOff);painter.drawImage(QRect(370,60+row*90,95,32),tabOn);
         auto* scroll=editor.findChild<Timeline*>()->horizontalScrollBar();scroll->setRange(0,1000);scroll->setPageStep(100);scroll->setValue(0);reveal(scroll);QVERIFY(QTest::qWaitFor([&]{reveal(scroll);return fullyVisible(scroll);},2000));const auto scrollBefore=scroll->grab().toImage();
         QTest::mousePress(scroll,Qt::LeftButton,Qt::NoModifier,{20,scroll->height()/2});QTest::mouseMove(scroll,{150,scroll->height()/2});QTest::mouseRelease(scroll,Qt::LeftButton,Qt::NoModifier,{150,scroll->height()/2});QVERIFY(scroll->value()>0);QVERIFY(scrollBefore!=scroll->grab().toImage());painter.drawImage(QRect(510,60+row*90,400,20),scrollBefore);painter.drawPixmap(QRect(950,60+row*90,400,20),scroll->grab());
         painter.end();QVERIFY(sheet.save(directory+"/controls.png"));QVERIFY(editor.grab().save(directory+"/controls-window.png"));
-        QFile report(directory+"/controls.json");QVERIFY(report.open(QIODevice::WriteOnly));report.write(QJsonDocument(QJsonObject{{"style",QApplication::style()->objectName()},{"dpr",editor.devicePixelRatioF()},{"arrows",samples}}).toJson());
+        QFile report(directory+"/controls.json");QVERIFY(report.open(QIODevice::WriteOnly));
+        const auto json=QJsonDocument(QJsonObject{{"jobId",qEnvironmentVariable("RDP_TEST_JOB_ID")},
+            {"style",QApplication::style()->objectName()},{"dpr",editor.devicePixelRatioF()},{"arrows",samples}}).toJson();
+        QCOMPARE(report.write(json),json.size());
     }
 };
-int main(int argc,char** argv){QApplication app(argc,argv);try{Runtime runtime;AppearanceTests tests;return QTest::qExec(&tests,argc,argv);}catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}}
+int main(int argc,char** argv){
+#ifdef Q_OS_WIN
+    // Appearance checks use mouse and navigation keys. Keep this process from
+    // starting an input-method daemon that could outlive the test window.
+    ImmDisableIME(DWORD(-1));
+#endif
+    QApplication app(argc,argv);
+    try{Runtime runtime;AppearanceTests tests;return QTest::qExec(&tests,argc,argv);}
+    catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
+}
 #include "AppearanceTests.moc"

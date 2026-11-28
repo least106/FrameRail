@@ -24,17 +24,22 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 public static class RdpProbeHit {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("imm32.dll")] public static extern bool ImmDisableIME(uint threadId);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point pt);
 }
 '@
 
 $null = [RdpProbeHit]::SetProcessDPIAware()
+# This probe draws markers and checks a button. A text service started by its
+# window could otherwise keep the probe's private job alive after the capture.
+$null = [RdpProbeHit]::ImmDisableIME([uint32]::MaxValue)
 $result = [ordered]@{ jobId = $jobId.ToString('N'); session = $session; passed = $false;
     markerA = $null; markerB = $null; hit = $false; error = $null }
 $form = [Windows.Forms.Form]::new()
 $capture = $null
 try {
     $form.Text = 'RDP desktop probe'
+    $form.ImeMode = 'Disable'
     $form.StartPosition = 'CenterScreen'
     $form.FormBorderStyle = 'FixedToolWindow'
     $form.ClientSize = [Drawing.Size]::new(240, 125)

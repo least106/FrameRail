@@ -28,6 +28,7 @@
       "timeoutSeconds": 120,
       "desktopProbe": true,
       "environment": {
+        "LOCALCUT_FFMPEG_BIN": "{snapshot}\\bin",
         "QT_QPA_PLATFORM": "windows",
         "QT_PLUGIN_PATH": "{snapshot}\\qt-plugins",
         "QT_SCALE_FACTOR": "1",

@@ -26,7 +26,7 @@ Set-Alias rdp-test "$install\rdp-test.ps1"
 
 登记时复制清单所在的**整个目录**，请先准备只含测试入口和所需运行库的专用快照。复制后根据相对路径及文件内容生成 SHA-256 标识。替换项目时重新准备快照，再用 `Register-Project.ps1 -Replace` 登记。已提交任务绑定原标识，执行前遇到另一版本会返回环境错误。旧快照和失败现场保留供核查。
 
-FrameRai 的 `smoke` 运行 QtTest 的 `checkboxPixels`，保留八种状态的报告和截图。另一个 `dropdowns` 套件用于复现接入时发现的 FrameRai 断言过期问题。2026-11-28 的快照含 10 个下拉框，旧用例期望 8 个，详细差异在该任务的 `output/qtest.txt`。
+FrameRai 的 `smoke` 运行 QtTest 的 `checkboxPixels`，保留八种状态的报告和截图。`dropdowns` 按 Qt 控件名核对 10 个下拉框的关闭、悬停、焦点、禁用和展开状态。套件使用快照里的 `ffprobe.exe` 和合成音频 `.deps/prototype/s3.wav` 填充编辑器的音频选项。从 FrameRai 源码构建后打包时，可指定 `-DeployedRoot <源码根目录> -BuildDirectory .deps/build/prototype`。合成素材由 FrameRai 的 `scripts/New-PrototypeFixtures.ps1` 生成。
 
 ## 运行与取回结果
 
@@ -35,6 +35,8 @@ rdp-test sessions
 rdp-test probe --session 2
 rdp-test run --project desktop-sample --suite smoke
 rdp-test run --project $qt --suite smoke --session 2
+$dropdowns = rdp-test run --project framerai --suite dropdowns --session 2 | ConvertFrom-Json
+.\tests\Confirm-DesktopResult.ps1 -JobDirectory $dropdowns.jobDirectory
 
 $job = rdp-test run --project desktop-sample --suite smoke --wait 0 | ConvertFrom-Json
 rdp-test status $job.id

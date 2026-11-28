@@ -1,20 +1,26 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$DeployedRoot,
-      [Parameter(Mandatory)][string]$Destination)
+      [Parameter(Mandatory)][string]$Destination,
+      [string]$BuildDirectory='.deps\build\session')
 $ErrorActionPreference = 'Stop'
 $deployed = (Get-Item -LiteralPath $DeployedRoot).FullName
 $destinationPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
-$build = Join-Path $deployed '.deps\build\session'
+$build = (Get-Item -LiteralPath ([IO.Path]::Combine($deployed,$BuildDirectory))).FullName
 $prefix = Join-Path $deployed '.deps\installed\x64-windows-release'
 $mlt = Join-Path $deployed '.deps\mlt'
 $program = Get-Item -LiteralPath (Join-Path $build 'appearance-tests.exe')
-$required = @("$prefix\Qt6\plugins\platforms\qwindows.dll", "$prefix\Qt6\plugins\styles\qmodernwindowsstyle.dll",
+$audioFixture = Join-Path $deployed '.deps\prototype\s3.wav'
+$ffprobe = Join-Path $prefix 'tools\ffmpeg\ffprobe.exe'
+$required = @($audioFixture, $ffprobe, "$prefix\Qt6\plugins\platforms\qwindows.dll", "$prefix\Qt6\plugins\styles\qmodernwindowsstyle.dll",
     "$mlt\bin\mlt++-7.dll", "$mlt\lib\mlt\mltcore.dll", "$mlt\share\mlt\profiles")
 foreach ($path in $required) { $null = Get-Item -LiteralPath $path }
 $null = New-Item -ItemType Directory -Path $destinationPath
 $bin = [IO.Directory]::CreateDirectory((Join-Path $destinationPath 'bin')).FullName
 Copy-Item -LiteralPath $program.FullName -Destination $bin
+Copy-Item -LiteralPath $ffprobe -Destination $bin
+$fixtures = [IO.Directory]::CreateDirectory((Join-Path $destinationPath '.deps\prototype')).FullName
+Copy-Item -LiteralPath $audioFixture -Destination $fixtures
 # Reproduce DLL lookup order of the deployed test EXE: its adjacent DLLs win.
 foreach ($source in @($build, "$mlt\bin", "$prefix\bin")) {
     foreach ($file in Get-ChildItem -LiteralPath $source -Filter '*.dll' -File) {
