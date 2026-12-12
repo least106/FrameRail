@@ -1,0 +1,19 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -828,6 +828,16 @@
+             mlt_properties_set(meta_media, key, av_get_pix_fmt_name(codec_params->format));
+             snprintf(key, sizeof(key), "meta.media.%u.codec.sample_aspect_ratio", i);
+             mlt_properties_set_double(meta_media, key, av_q2d(codec_params->sample_aspect_ratio));
++            // Preserve the demuxer's stream tags, including unspecified values, before
++            // MLT folds matrix IDs, infers a matrix from geometry, or applies overrides.
++            snprintf(key, sizeof(key), "meta.media.%u.codec.raw_color_space", i);
++            mlt_properties_set_int(meta_media, key, codec_params->color_space);
++            snprintf(key, sizeof(key), "meta.media.%u.codec.raw_color_primaries", i);
++            mlt_properties_set_int(meta_media, key, codec_params->color_primaries);
++            snprintf(key, sizeof(key), "meta.media.%u.codec.raw_color_trc", i);
++            mlt_properties_set_int(meta_media, key, codec_params->color_trc);
++            snprintf(key, sizeof(key), "meta.media.%u.codec.raw_color_range", i);
++            mlt_properties_set_int(meta_media, key, codec_params->color_range);
+             snprintf(key, sizeof(key), "meta.media.%u.codec.colorspace", i);
+             mlt_colorspace colorspace = av_to_mlt_colorspace(codec_params->color_space,
+                                                              codec_params->width,

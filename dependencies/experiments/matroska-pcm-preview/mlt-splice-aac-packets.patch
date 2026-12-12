@@ -1,0 +1,73 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -48,9 +48,11 @@
+ #include <libavutil/dict.h>
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/imgutils.h>
++#include <libavutil/intreadwrite.h>
+ #include <libavutil/opt.h>
+ #include <libavutil/pixdesc.h>
+ #include <libavutil/samplefmt.h>
++#include <libavutil/sha.h>
+ #include <libavutil/time.h>
+ #if defined(_WIN32)
+ #include <windows.h>
+@@ -4406,6 +4408,37 @@
+     w->count = keep;
+ }
+ 
++// Test-only evidence from the packet accepted by the decoder. PTS remains
++// in the stream time base. Compare payload hashes with ffprobe -show_data_hash.
++static void observe_aac_packet(producer_avformat self, const AVPacket *pkt)
++{
++    size_t size = 0;
++    const uint8_t *side = av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, &size);
++    struct AVSHA *sha = av_sha_alloc();
++    if ((side && size < 10) || !sha || av_sha_init(sha, 256) < 0) {
++        av_free(sha);
++        splice_event("aacPacket", pkt->pts, self, "invalid");
++        return;
++    }
++
++    uint8_t digest[32];
++    av_sha_update(sha, pkt->data, pkt->size);
++    av_sha_final(sha, digest);
++    av_free(sha);
++
++    static const char hex[] = "0123456789abcdef";
++    char hash[65];
++    for (int i = 0; i < 32; ++i) {
++        hash[2 * i] = hex[digest[i] >> 4];
++        hash[2 * i + 1] = hex[digest[i] & 15];
++    }
++    hash[64] = 0;
++    char detail[112];
++    snprintf(detail, sizeof(detail), "%d:%u:%u:%s", pkt->stream_index,
++             side ? (unsigned) AV_RL32(side) : 0u, side ? (unsigned) AV_RL32(side + 4) : 0u, hash);
++    splice_event("aacPacket", pkt->pts, self, detail);
++}
++
+ static int decode_audio(producer_avformat self,
+                         int *ignore,
+                         const AVPacket *pkt,
+@@ -4447,6 +4480,8 @@
+     splice_event("audioSendBegin", -1, self, NULL);
+     int error = avcodec_send_packet(codec_context, pkt);
+     splice_event("audioSendEnd", -1, self, NULL);
++    if (!error && codec_context->codec_id == AV_CODEC_ID_AAC && pkt->data && pkt->size > 0)
++        observe_aac_packet(self, pkt);
+     mlt_log_debug(MLT_PRODUCER_SERVICE(self->parent),
+                   "decoded audio packet with size %d => %d\n",
+                   pkt->size,
+@@ -4460,6 +4495,11 @@
+             splice_event("audioReceiveBegin", -1, self, NULL);
+             error = avcodec_receive_frame(codec_context, self->audio_frame);
+             splice_event("audioReceiveEnd", -1, self, NULL);
++            if (!error && codec_context->codec_id == AV_CODEC_ID_AAC) {
++                char count[16];
++                snprintf(count, sizeof(count), "%d", self->audio_frame->nb_samples);
++                splice_event("aacFrame", self->audio_frame->pts, self, count);
++            }
+             if (error) {
+                 if (error != AVERROR(EAGAIN)) {
+                     mlt_log_warning(MLT_PRODUCER_SERVICE(self->parent),

@@ -6,6 +6,8 @@
 #include "Timeline.h"
 #include "AssetList.h"
 #include <QMainWindow>
+#include "media/MediaFileWatcher.h"
+#include <QSet>
 #include <QPointer>
 #include <QListWidget>
 #include <QComboBox>
@@ -27,8 +29,9 @@ public:
     explicit VideoSurface(QWidget* parent=nullptr);
     void frame(const QImage& image,int position=-1,quint64 version=0,quint64 serial=0){image_=image;position_=position;version_=version;serial_=serial;targetAwaitingPaint_|=!pending_.isEmpty();pending_.clear();update();}
     void pending(const QString& text){pending_=text;update();}
-    void clear(const QString& message){image_={};version_=serial_=0;position_=presentedPosition_=-1;targetAwaitingPaint_=false;pending_.clear();emptyMessage_=message;update();}
+    void clear(const QString& message){image_={};version_=serial_=presentedSerial_=0;position_=presentedPosition_=-1;targetAwaitingPaint_=false;pending_.clear();emptyMessage_=message;update();}
     bool updating()const{return !pending_.isEmpty()||targetAwaitingPaint_;}
+    bool awaitingPaint(quint64 version)const{return version_==version && serial_!=presentedSerial_;}
     int presentedPosition()const{return presentedPosition_;}
     QSize frameSize()const{return image_.size();}
     QImage frameImage()const{return image_;}
@@ -36,7 +39,7 @@ signals:
     void presented(int position,bool hasImage);
     void framePresented(int position,quint64 version,quint64 serial);
 protected:void paintEvent(QPaintEvent*)override;
-private:QImage image_;quint64 version_=0,serial_=0;int position_=-1,presentedPosition_=-1;bool targetAwaitingPaint_=false;QString pending_;QString emptyMessage_="导入素材并拖到时间线\n\n节目监视器显示编辑后的结果";
+private:QImage image_;quint64 version_=0,serial_=0,presentedSerial_=0;int position_=-1,presentedPosition_=-1;bool targetAwaitingPaint_=false;QString pending_;QString emptyMessage_="导入素材并拖到时间线\n\n节目监视器显示编辑后的结果";
 };
 class Editor final:public QMainWindow {
     Q_OBJECT
@@ -49,18 +52,22 @@ public:
     const Project& project()const{return history_.project;}
     quint64 graphBuildCount()const{return preview_.graphBuildCount();}
     quint64 previewRequestVersion()const{return preview_.requestVersion();}
+    void beginPublicationTrace(){preview_.beginPublicationTrace();}
+    std::vector<FrameStamp> endPublicationTrace(){return preview_.endPublicationTrace();}
     QJsonObject previewTiming()const{return lastPreviewTiming_.json();}
     QJsonObject importTiming()const{return lastImportTiming_;}
     void automatedCheck(const QString& directory,bool real=false);
     void captureCurrentFrame(const QString& requestedFile = {});
     bool capturing()const{return capture_.running();}
 signals:
+    void frameTaken(int position,quint64 version,quint64 serial);
     void frameCaptured(QString path,QString error,QString label,int frame,double milliseconds);
 protected:
     void closeEvent(QCloseEvent*)override;
     void dragEnterEvent(QDragEnterEvent*)override;
     void dropEvent(QDropEvent*)override;
 private:
+    bool applyEdit(const std::function<void(Project&)>& edit);
     void command(const std::function<void(Project&)>& fn);
     void changed(const Project& before);
     void monitorMode(bool source);
@@ -77,8 +84,10 @@ private:
     void placeAsset(AssetId id, Frame at, std::optional<Track> target);
     void refresh(bool rebuild=true);
     void rebuild();
+    void watchPreviewMedia();
     void stopPreview(const QString& message);
     void tick();
+    void takePreviewFrame();
     void seek(int frame);
     void nextImport();
     void cancelImports();
@@ -102,10 +111,12 @@ private:
     void syncCapture();
     void cancelCapture();
     History history_;
-    Preview preview_;
+    Preview preview_{false, Preview::Delivery::Ordered};
     Export export_;
     FrameCapture capture_;
     QTimer timer_;
+    MediaFileWatcher mediaWatcher_;
+    QTimer mediaChangeTimer_;
     QPointer<Probe> probe_;
     QStringList pendingImports_;
     bool arrange_=false,playing_=false,source_=false,closing_=false,dirty_=false,half_=true;

@@ -58,6 +58,22 @@ struct Stream {
     QString codec, language, name, layout, pixelFormat, colorSpace, transfer, primaries;
     int width = 0, height = 0, channels = 0, sampleRate = 0;
     QString rate, averageRate, sourceTimebase;
+    // Older projects did not store range. An engaged empty string is a probed, untagged stream.
+    std::optional<QString> colorRange;
+    bool usesBt601() const {
+        return colorSpace == "smpte170m" || colorSpace == "bt470bg";
+    }
+    bool hasSupportedColorTags() const {
+        const bool standard709 = (colorSpace.isEmpty() || colorSpace == "bt709")
+            && (primaries.isEmpty() || primaries == "bt709") && (transfer.isEmpty() || transfer == "bt709");
+        if (standard709 && colorRange != QStringLiteral("pc")) return true;
+        const bool matrixAndTransfer = (colorSpace == "smpte170m" && transfer == "smpte170m")
+            || ((colorSpace == "bt709" || colorSpace == "bt470bg") && transfer == "bt709");
+        return matrixAndTransfer && (primaries == "bt709" || primaries == "smpte170m" || primaries == "bt470bg");
+    }
+    bool needsColorConversion() const {
+        return usesBt601() || (!primaries.isEmpty() && primaries != "bt709") || colorRange == QStringLiteral("pc");
+    }
 };
 enum class AssetKind { Media, Image };
 constexpr qint64 maximumImagePixels = 32000000;

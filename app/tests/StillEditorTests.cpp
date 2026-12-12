@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QFileDialog>
 #include <QJsonDocument>
+#include <QImageWriter>
 #include <QLineEdit>
 #include <QMimeData>
 #include <QScrollArea>
@@ -110,7 +111,21 @@ private slots:
     void samePathRelocationRefreshesPixels(){
         QFETCH(bool,program);QTemporaryDir temporary(QDir(directory_).filePath("same-path-XXXXXX"));QVERIFY(temporary.isValid());
         const auto path=temporary.filePath("same.png"),backup=temporary.filePath("restored.png");
-        QImage image(320,180,QImage::Format_RGBA8888);image.setColorSpace(QColorSpace::SRgb);image.fill(Qt::blue);QVERIFY(image.save(path));
+        const auto modified=QDateTime::currentDateTimeUtc().addSecs(-30);
+        const auto writeImage=[&](Qt::GlobalColor color) {
+            QImage image(320,180,QImage::Format_RGBA8888);
+            image.setColorSpace(QColorSpace::SRgb);
+            image.fill(color);
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly)) return false;
+            QImageWriter png(&file,"png");
+            png.setCompression(0);
+            return png.write(image) && file.flush() && file.setFileTime(modified,QFileDevice::FileModificationTime);
+        };
+        QVERIFY(writeImage(Qt::blue));
+        const QFileInfo original(path);
+        const auto originalSize=original.size();
+        const auto originalTime=original.lastModified();
         Editor editor;editor.show();editor.activateWindow();QVERIFY(QTest::qWaitForWindowActive(&editor));editor.importFiles({path});QTRY_VERIFY_WITH_TIMEOUT(!editor.importing(),15000);
         const auto id=editor.project().assets.front().id;if(program)editor.findChild<QPushButton*>("insertVideo")->click();const auto project=editor.project();
         auto* surface=editor.findChild<VideoSurface*>();auto* capture=editor.findChild<QPushButton*>("captureFrame");
@@ -121,7 +136,9 @@ private slots:
         QVERIFY(QFile::rename(backup,path));const auto restoreBuilds=editor.graphBuildCount();editor.relocateAsset(id,path);
         QTRY_VERIFY_WITH_TIMEOUT(editor.graphBuildCount()>restoreBuilds&&!surface->updating()&&capture->isEnabled()&&center().blue()>200&&center().red()<30,15000);
         QCOMPARE(editor.project(),project);
-        const auto modified=QFileInfo(path).lastModified();image.fill(Qt::red);QVERIFY(image.save(path));QFile changed(path);QVERIFY(changed.open(QIODevice::ReadWrite));QVERIFY(changed.setFileTime(modified.addSecs(2),QFileDevice::FileModificationTime));changed.close();QVERIFY(QFileInfo(path).lastModified()!=modified);
+        QVERIFY(writeImage(Qt::red));
+        QCOMPARE(QFileInfo(path).size(),originalSize);
+        QCOMPARE(QFileInfo(path).lastModified(),originalTime);
         const auto replaceBuilds=editor.graphBuildCount();editor.relocateAsset(id,path);
         QTRY_VERIFY_WITH_TIMEOUT(editor.graphBuildCount()>replaceBuilds&&!surface->updating()&&center().red()>200&&center().blue()<30,15000);
         QCOMPARE(editor.project(),project);QVERIFY(editor.grab().save(QDir(directory_).filePath(program?"same-path-program.png":"same-path-source.png")));

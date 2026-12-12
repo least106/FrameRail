@@ -1,0 +1,457 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -58,6 +58,8 @@
+ #endif
+ #include <libavutil/version.h>
+ #include <libswscale/swscale.h>
++#include <libswresample/swresample.h>
++#include <libavutil/mathematics.h>
+ 
+ #include <libavfilter/avfilter.h>
+ #include <libavfilter/buffersink.h>
+@@ -80,6 +82,19 @@
+ #define IMAGE_ALIGN (1)
+ #define VFR_THRESHOLD \
+     (3) // The minimum number of video frames with differing durations to be considered VFR.
++
++// Per-reader sparse PCM sample index. Container timestamps alone may have
++// only millisecond precision; packet sizes supply exact native sample counts.
++#define PCM_ANCHORS 4096
++typedef struct {
++    int64_t pos, pts, sample;
++    int size;
++} pcm_anchor;
++typedef struct {
++    int stream, count, valid;
++    int64_t next, spacing, last_pos;
++    pcm_anchor anchors[PCM_ANCHORS];
++} pcm_seek_index;
+ 
+ struct producer_avformat_s
+ {
+@@ -117,6 +132,8 @@
+     unsigned int invalid_dts_counter;
+     mlt_cache image_cache;
+     mlt_cache audio_cache;
++    int audio_output_frequency;
++    pcm_seek_index *pcm_index;
+     mlt_colorspace yuv_colorspace;
+     mlt_color_primaries color_primaries;
+     mlt_color_trc color_trc;
+@@ -1915,6 +1932,8 @@
+         self->decode_buffer[i] = NULL;
+         avcodec_free_context(&self->audio_codec[i]);
+     }
++    free(self->pcm_index);
++    self->pcm_index = NULL;
+     avcodec_free_context(&self->video_codec);
+     av_frame_unref(self->video_frame);
+     av_buffer_unref(&self->hwaccel.device_ctx);
+@@ -3963,6 +3982,142 @@
+ 
+ static int audio_codec_init(producer_avformat self, int index, mlt_properties properties);
+ 
++
++// Optional callback supplied by the owning preview. It only reads atomic
++// request state; no MLT properties are modified while readers are active.
++static int audio_seek_cancelled(producer_avformat self)
++{
++    mlt_properties props = MLT_PRODUCER_PROPERTIES(self->parent);
++    int (*callback)(void *) = mlt_properties_get_data(props, "localcut.audio.cancel", NULL);
++    void *opaque = mlt_properties_get_data(props, "localcut.audio.cancel_data", NULL);
++    return callback && callback(opaque);
++}
++
++static int coarse_pcm(producer_avformat self, int index)
++{
++    if (index < 0 || index >= MAX_AUDIO_STREAMS || !self->audio_format
++        || index >= self->audio_format->nb_streams || !self->seekable)
++        return 0;
++    AVStream *stream = self->audio_format->streams[index];
++    const AVCodecDescriptor *desc = avcodec_descriptor_get(stream->codecpar->codec_id);
++    return desc && !strncmp(desc->name, "pcm_", 4)
++           && av_get_exact_bits_per_sample(stream->codecpar->codec_id) > 0
++           && av_q2d(stream->time_base) * stream->codecpar->sample_rate > 1.0;
++}
++
++static void remember_pcm(pcm_seek_index *idx, const AVPacket *pkt, int64_t sample)
++{
++    if (pkt->pos < 0 || pkt->pts == AV_NOPTS_VALUE)
++        return;
++    if (idx->count && sample < idx->anchors[idx->count - 1].sample + idx->spacing)
++        return;
++    if (idx->count == PCM_ANCHORS) {
++        // Keep the head and coarsen only the seek accelerator, never sample data.
++        for (int i = 1; i < PCM_ANCHORS / 2; ++i)
++            idx->anchors[i] = idx->anchors[i * 2];
++        idx->count = PCM_ANCHORS / 2;
++        idx->spacing *= 2;
++    }
++    idx->anchors[idx->count++] = (pcm_anchor){pkt->pos, pkt->pts, sample, pkt->size};
++}
++
++static int64_t pcm_packet_sample(producer_avformat self, const AVPacket *pkt)
++{
++    pcm_seek_index *idx = self->pcm_index;
++    AVStream *stream = self->audio_format->streams[pkt->stream_index];
++    const int samples = av_get_audio_frame_duration2(stream->codecpar, pkt->size);
++    if (!idx || idx->stream != pkt->stream_index || samples <= 0)
++        return AV_NOPTS_VALUE;
++    const int64_t stamp = av_rescale_q(pkt->pts, stream->time_base,
++                                     (AVRational){1, stream->codecpar->sample_rate});
++    // Preserve real timestamp gaps. Only absorb uncertainty within one tick.
++    if (!idx->valid || (pkt->pts != AV_NOPTS_VALUE
++        && llabs(stamp - idx->next) > ceil(av_q2d(stream->time_base)
++                                          * stream->codecpar->sample_rate)))
++        idx->next = stamp;
++    const int64_t sample = idx->next;
++    idx->valid = 1;
++    idx->next += samples;
++    // Laced packets can share a byte position and rounded PTS. Anchor only
++    // the first packet at a new position, so a seek cannot match a later twin.
++    if (pkt->pos != idx->last_pos) remember_pcm(idx, pkt, sample);
++    idx->last_pos = pkt->pos;
++    return sample;
++}
++
++// Called only for an explicit discontinuity, in the audio worker, using the
++// already open demuxer. Walk packet metadata only as far as the requested
++// position. No import scan, second ffprobe, decoded cache or fixed packet size.
++static int seek_pcm(producer_avformat self, double timecode)
++{
++    AVFormatContext *context = self->audio_format;
++    const int stream_index = self->audio_index;
++    AVStream *stream = context->streams[stream_index];
++    if (!self->pcm_index) {
++        self->pcm_index = calloc(1, sizeof(pcm_seek_index));
++        if (!self->pcm_index) return AVERROR(ENOMEM);
++        self->pcm_index->stream = stream_index;
++        self->pcm_index->spacing = stream->codecpar->sample_rate;
++    }
++    pcm_seek_index *idx = self->pcm_index;
++    if (idx->stream != stream_index) {
++        memset(idx, 0, sizeof(*idx));
++        idx->stream = stream_index;
++        idx->spacing = stream->codecpar->sample_rate;
++    }
++    const int rate = stream->codecpar->sample_rate;
++    const double origin = context->start_time == AV_NOPTS_VALUE ? 0
++                          : (double) context->start_time / AV_TIME_BASE;
++    const int64_t target = llrint((timecode + origin) * rate);
++    int anchor = -1;
++    for (int i = 0; i < idx->count && idx->anchors[i].sample <= target; ++i)
++        anchor = i;
++    // A failed/stale anchor is retried from the head, never guessed from PTS.
++    for (int attempt = 0; attempt < 2; ++attempt) {
++        pcm_anchor selected = {0};
++        if (anchor >= 0) selected = idx->anchors[anchor];
++        const int64_t start = stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
++        int result = av_seek_frame(context, stream_index,
++                                   anchor >= 0 ? selected.pts - 1 : start,
++                                   AVSEEK_FLAG_BACKWARD);
++        if (result < 0) {anchor = -1; continue;}
++        idx->valid = 0;
++        idx->last_pos = -1;
++        int found = anchor < 0;
++        AVPacket pkt = {0};
++        while (!audio_seek_cancelled(self) && (result = av_read_frame(context, &pkt)) >= 0) {
++            if (pkt.stream_index != stream_index) {av_packet_unref(&pkt); continue;}
++            if (!found) {
++                found = pkt.pos == selected.pos && pkt.pts == selected.pts && pkt.size == selected.size;
++                if (!found) {
++                    int missed = pkt.pts != AV_NOPTS_VALUE && pkt.pts > selected.pts;
++                    av_packet_unref(&pkt);
++                    if (missed) break;
++                    continue;
++                }
++                idx->valid = 1;
++                idx->next = selected.sample;
++            }
++            int64_t sample = pcm_packet_sample(self, &pkt);
++            if (sample == AV_NOPTS_VALUE) {av_packet_unref(&pkt); return AVERROR_INVALIDDATA;}
++            if (idx->next > target) {
++                AVPacket *queued = av_packet_clone(&pkt);
++                av_packet_unref(&pkt);
++                if (!queued) return AVERROR(ENOMEM);
++                idx->next = sample; // Decoder will consume this packet next.
++                mlt_deque_push_back(self->apackets, queued);
++                return 0;
++            }
++            av_packet_unref(&pkt);
++        }
++        av_packet_unref(&pkt);
++        if (audio_seek_cancelled(self)) {idx->valid = 0; return AVERROR_EXIT;}
++        if (found) return result < 0 ? result : AVERROR_INVALIDDATA;
++        anchor = -1;
++    }
++    return AVERROR_INVALIDDATA;
++}
++
+ static int seek_audio(producer_avformat self, mlt_position position, double timecode)
+ {
+     int paused = 0;
+@@ -3999,8 +4154,12 @@
+                 timestamp = av_rescale_q(timestamp, AV_TIME_BASE_Q,
+                                          context->streams[seek_index]->time_base);
+             }
+-            int seek_result = av_seek_frame(context, seek_index, timestamp, AVSEEK_FLAG_BACKWARD);
+-            if (seek_result < 0 && timecode < 0) {
++            AVPacket *queued;
++            while ((queued = mlt_deque_pop_front(self->apackets))) av_packet_free(&queued);
++            int seek_result = coarse_pcm(self, self->audio_index)
++                                  ? seek_pcm(self, timecode)
++                                  : av_seek_frame(context, seek_index, timestamp, AVSEEK_FLAG_BACKWARD);
++            if (seek_result < 0 && timecode < 0 && !coarse_pcm(self, self->audio_index)) {
+                 // Some demuxers (notably MP3 generic seek) reject targets before
+                 // their first index entry. Retry at the valid start only after
+                 // negative preroll fails; successful AAC priming is untouched.
+@@ -4085,6 +4244,8 @@
+ #endif
+     int audio_used = self->audio_used[index];
+     int audio_used_at_start = audio_used;
++    int64_t exact_sample = self->pcm_index && self->pcm_index->valid
++                               && coarse_pcm(self, index) ? pcm_packet_sample(self, pkt) : AV_NOPTS_VALUE;
+     int ret = 0;
+     int discarded = 1;
+     int sizeof_sample = sample_bytes(codec_context);
+@@ -4186,7 +4347,14 @@
+             pts -= av_rescale_q(context->start_time,
+                                 AV_TIME_BASE_Q,
+                                 context->streams[index]->time_base);
+-        int64_t int_position = llrint(timebase * pts * fps);
++        double buffer_time = timebase * pts;
++        if (exact_sample != AV_NOPTS_VALUE) {
++            // Apply the same timeline origin without quantizing buffer samples
++            // back into the container's coarse clock.
++            buffer_time = (double) (exact_sample - audio_used_at_start) / codec_context->sample_rate
++                          - timebase * (pkt->pts - pts - pts_offset);
++        }
++        int64_t int_position = llrint(buffer_time * fps);
+         int64_t req_position = llrint(timecode * fps);
+ 
+         mlt_log_debug(MLT_PRODUCER_SERVICE(self->parent),
+@@ -4205,13 +4373,13 @@
+                 ahead_threshold = 4;
+             }
+ 
+-            if (timecode > timebase * pts) {
++            if (timecode > buffer_time) {
+                 // Preserve the requested sample position. Rounding the request
+                 // down to a container tick (e.g. Matroska milliseconds) loses
+                 // up to one tick before conversion to audio samples.
+                 // Keep the existing packet timestamp uncertainty margin.
+-                int sample_error_margin = ceil(timebase * codec_context->sample_rate);
+-                int sample_delta = lrint((timecode - timebase * pts) * codec_context->sample_rate);
++                int sample_error_margin = exact_sample == AV_NOPTS_VALUE ? ceil(timebase * codec_context->sample_rate) : 0;
++                int sample_delta = lrint((timecode - buffer_time) * codec_context->sample_rate);
+                 if (sample_delta > sample_error_margin) {
+                     *ignore = sample_delta;
+                 }
+@@ -4236,6 +4404,57 @@
+     return ret;
+ }
+ 
++// A finite source window supplies the resampler's past/future support. Its
++// start is on the rational conversion phase, so cropping addresses the exact
++// requested samples without a per-seek resampler delay or duplicated tail.
++static int resample_audio_window(AVCodecContext *codec, const uint8_t *input,
++                                 int input_samples, int requested_input_samples,
++                                 int output_rate, int output_offset,
++                                 float *output, int output_samples, int channels)
++{
++    SwrContext *swr = NULL;
++    AVChannelLayout layout = {0};
++    if (codec->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC)
++        av_channel_layout_default(&layout, channels);
++    else if (av_channel_layout_copy(&layout, &codec->ch_layout) < 0)
++        return 1;
++    int error = swr_alloc_set_opts2(&swr, &layout, AV_SAMPLE_FMT_FLT, output_rate,
++                                   &layout, av_get_packed_sample_fmt(codec->sample_fmt),
++                                   codec->sample_rate, 0, NULL);
++    av_channel_layout_uninit(&layout);
++    if (error < 0 || swr_init(swr) < 0) {
++        swr_free(&swr);
++        return 1;
++    }
++    const int capacity = av_rescale_rnd(input_samples, output_rate, codec->sample_rate,
++                                       AV_ROUND_UP) + 256;
++    uint8_t *converted = mlt_pool_alloc((size_t) capacity * channels * sizeof(float));
++    if (!converted) {swr_free(&swr); return 1;}
++    int count = swr_convert(swr, &converted, capacity, &input, input_samples);
++    if (count >= 0 && input_samples < requested_input_samples) {
++        // End of source: drain the filter instead of inventing input samples.
++        uint8_t *tail = converted + (size_t) count * channels * sizeof(float);
++        int drained = swr_convert(swr, &tail, capacity - count, NULL, 0);
++        if (drained < 0) count = drained;
++        else count += drained;
++    }
++    if (count < 0 || (input_samples == requested_input_samples
++                     && count < output_offset + output_samples)) {
++        error = 1;
++    } else {
++        int available = FFMIN(output_samples, FFMAX(0, count - output_offset));
++        if (available)
++            memcpy(output, converted + (size_t) output_offset * channels * sizeof(float),
++                   (size_t) available * channels * sizeof(float));
++        memset(output + (size_t) available * channels, 0,
++               (size_t) (output_samples - available) * channels * sizeof(float));
++        error = 0;
++    }
++    mlt_pool_release(converted);
++    swr_free(&swr);
++    return error;
++}
++
+ /** Get the audio from a frame.
+ */
+ static int producer_get_audio(mlt_frame frame,
+@@ -4252,6 +4471,16 @@
+ 
+     // Obtain the frame number of this frame
+     mlt_position position = mlt_frame_original_position(frame);
++
++    const int requested_frequency = *frequency;
++    const int requested_channels = *channels, requested_samples = *samples;
++    const mlt_audio_format requested_format = *format;
++    if (self->audio_output_frequency && self->audio_output_frequency != requested_frequency) {
++        mlt_cache_close(self->audio_cache);
++        self->audio_cache = NULL;
++        self->audio_expected = POSITION_INVALID;
++    }
++    self->audio_output_frequency = requested_frequency;
+ 
+     int paused = position + 1 == self->audio_expected
+                  && mlt_properties_get_int(MLT_PRODUCER_PROPERTIES(self->parent), "mute_on_pause");
+@@ -4289,12 +4518,47 @@
+     if (mlt_properties_get(MLT_FRAME_PROPERTIES(frame), "producer_consumer_fps"))
+         fps = mlt_properties_get_double(MLT_FRAME_PROPERTIES(frame), "producer_consumer_fps");
+ 
++    int resample = 0, window_samples = 0, window_hop = 0, output_offset = 0;
++    int output_samples = 0;
++    if (self->audio_index >= 0 && self->audio_index < MAX_AUDIO_STREAMS
++        && self->audio_codec[self->audio_index] && requested_frequency > 0 && self->seekable) {
++        const int native_rate = self->audio_codec[self->audio_index]->sample_rate;
++        if (native_rate > 0 && native_rate != requested_frequency) {
++            // Align to the conversion's rational phase and include at least 64
++            // native samples of support at either end (default SWR filter: 32).
++            const int64_t period = native_rate / av_gcd(native_rate, requested_frequency);
++            const int64_t first = mlt_audio_calculate_samples_to_position(fps, native_rate, position);
++            const int64_t last = mlt_audio_calculate_samples_to_position(fps, native_rate, position + 1);
++            const int support = 64 * FFMAX(1, (native_rate + requested_frequency - 1) / requested_frequency);
++            const int64_t start = FFMAX(0, first - support) / period * period;
++            const int64_t next = FFMAX(0, last - support) / period * period;
++            const int64_t end = (last + support + period - 1) / period * period;
++            window_samples = end - start;
++            window_hop = next - start;
++            output_samples = mlt_audio_calculate_frame_samples(fps, requested_frequency, position);
++            output_offset = mlt_audio_calculate_samples_to_position(fps, requested_frequency, position)
++                            - start / period * (requested_frequency / av_gcd(native_rate, requested_frequency));
++            real_timecode = (double) start / native_rate;
++            resample = 1;
++        }
++    }
++
+     // Number of frames to ignore (for ffwd)
+     int ignore[MAX_AUDIO_STREAMS] = {0};
+ 
+     // Flag for paused (silence)
+     double timecode = real_timecode - 0.25;
+     paused = seek_audio(self, position, timecode);
++    if (audio_seek_cancelled(self)) {
++        self->audio_expected = POSITION_INVALID;
++        pthread_mutex_unlock(&self->audio_mutex);
++        *frequency = requested_frequency; *channels = requested_channels;
++        *samples = requested_samples; *format = requested_format;
++        // MLT ignores the callback error code. Supply a valid transient frame
++        // for retiring readers, but never put it in the producer audio cache.
++        return mlt_frame_get_audio(frame, buffer, format, frequency, channels, samples);
++    }
++
+ 
+     // Initialize ignore for all streams from the seek return value
+     int i = MAX_AUDIO_STREAMS;
+@@ -4357,6 +4621,9 @@
+                                                          self->audio_codec[self->audio_index]
+                                                              ->sample_rate,
+                                                          position);
++
++        if (resample)
++            *samples = window_samples;
+ 
+         while (ret >= 0 && !got_audio) {
+             // Check if the buffer already contains the samples required
+@@ -4374,6 +4641,8 @@
+                 if (got_audio)
+                     break;
+             }
++
++            if (audio_seek_cancelled(self)) break;
+ 
+             // Read a packet
+             pthread_mutex_lock(&self->packets_mutex);
+@@ -4467,13 +4736,44 @@
+                            "channel_layout",
+                            mlt_audio_channel_layout_name(mlt_layout));
+ 
++        if (resample) {
++            *format = mlt_audio_f32le;
++            *frequency = requested_frequency;
++            *samples = output_samples;
++        }
++
++        if (audio_seek_cancelled(self)) {
++            self->audio_expected = POSITION_INVALID;
++            pthread_mutex_unlock(&self->audio_mutex);
++            *frequency = requested_frequency; *channels = requested_channels;
++            *samples = requested_samples; *format = requested_format;
++            return mlt_frame_get_audio(frame, buffer, format, frequency, channels, samples);
++        }
++
+         // Allocate and set the frame's audio buffer
+         int size = mlt_audio_format_size(*format, *samples, *channels);
+         *buffer = mlt_pool_alloc(size);
+         mlt_frame_set_audio(frame, *buffer, *format, size, mlt_pool_release);
+ 
++        if (resample) {
++            index = self->audio_index;
++            int available = FFMIN(window_samples, self->audio_used[index]);
++            if (resample_audio_window(self->audio_codec[index], self->audio_buffer[index],
++                                      available, window_samples, *frequency, output_offset,
++                                      *buffer, *samples, *channels)) {
++                mlt_log_error(MLT_PRODUCER_SERVICE(self->parent), "Audio window resampling failed\n");
++                pthread_mutex_unlock(&self->audio_mutex);
++                return 1;
++            }
++            // Retain overlap for the next sequential frame; seeking clears it.
++            int consumed = FFMIN(window_hop, self->audio_used[index]);
++            self->audio_used[index] -= consumed;
++            memmove(self->audio_buffer[index],
++                    self->audio_buffer[index] + (size_t) consumed * *channels * sizeof_sample,
++                    (size_t) self->audio_used[index] * *channels * sizeof_sample);
++        }
+         // Interleave tracks if audio_index=all
+-        if (self->audio_index == INT_MAX) {
++        else if (self->audio_index == INT_MAX) {
+             uint8_t *dest = *buffer;
+             int i;
+             for (i = 0; i < *samples; i++) {
+@@ -4532,6 +4832,10 @@
+             }
+         }
+ 
++        // The enclosing frame callback sets these only after we return, but
++        // the deep audio-cache copy is made here. Cache the delivered format.
++        mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "audio_frequency", *frequency);
++        mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "audio_channels", *channels);
+         mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "audio_samples", *samples);
+ 
+         if (self->audio_cache) {
+@@ -4923,6 +5227,8 @@
+         av_free(self->decode_buffer[i]);
+         avcodec_free_context(&self->audio_codec[i]);
+     }
++    free(self->pcm_index);
++    self->pcm_index = NULL;
+     avcodec_free_context(&self->video_codec);
+     // Close the file
+     if (self->is_thread_init) {

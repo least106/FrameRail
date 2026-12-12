@@ -4,6 +4,7 @@
 #include "engine/Export.h"
 #include "engine/Graph.h"
 #include "engine/Validation.h"
+#include "media/Probe.h"
 #include <QtTest>
 #include <cmath>
 extern "C" {
@@ -504,6 +505,109 @@ private slots:
         QCOMPARE(WaitForSingleObject(validator.get(),0),DWORD(WAIT_OBJECT_0)); clean(dir);traceValid(report(diagnostic),"cancelled");
         QCOMPARE(report(diagnostic)["terminatedPhase"].toString(),mode=="hold-mux"?QString("encode"):QString("frame_count"));
     }
+    void sourceChangeAtExportBoundary_data() {
+        QTest::addColumn<QString>("phase");
+        QTest::addColumn<bool>("referenced");
+        QTest::newRow("validator-child-and-occupied-target") << QString("frame_count") << true;
+        QTest::newRow("commit-notification-before-rename") << QString("commit") << true;
+        QTest::newRow("outside-the-exported-range") << QString("commit") << false;
+    }
+    void sourceChangeAtExportBoundary() {
+        QFETCH(QString,phase);
+        QFETCH(bool,referenced);
+        const bool validating = phase == "frame_count";
+        const auto oldMode = qgetenv("LOCALCUT_TEST_WORKER");
+        auto restore = qScopeGuard([oldMode]{
+            if (oldMode.isNull()) qunsetenv("LOCALCUT_TEST_WORKER");
+            else qputenv("LOCALCUT_TEST_WORKER",oldMode);
+        });
+        if (validating) qputenv("LOCALCUT_TEST_WORKER","hold-validation");
+
+        QTemporaryDir inputs(scratch()), outputs(scratch());
+        QVERIFY(inputs.isValid() && outputs.isValid());
+        auto snapshot = project();
+        const auto clip = std::find_if(snapshot.clips.begin(),snapshot.clips.end(),[&](const Clip& item) {
+            return item.track == Track::Video && (referenced ? item.start.value == 0 : item.start.value >= 3);
+        });
+        QVERIFY(clip != snapshot.clips.end());
+        auto asset = std::find_if(snapshot.assets.begin(),snapshot.assets.end(),[&](const Asset& item){return item.id == clip->asset;});
+        QVERIFY(asset != snapshot.assets.end());
+        const QString original = asset->path;
+        const QString watched = inputs.filePath("source.mkv");
+        const QString replacement = inputs.filePath("new.mkv");
+        // Even byte-identical media at the same path has a different file identity after replacement.
+        QVERIFY(QFile::copy(original,watched));
+        QVERIFY(QFile::copy(original,replacement));
+        asset->path = watched;
+        if (!referenced) {
+            // The other clip shares a watched directory, while its own time span is outside this export.
+            const auto firstVideo = std::find_if(snapshot.clips.begin(),snapshot.clips.end(),[](const Clip& item){
+                return item.track == Track::Video && item.start.value == 0;
+            });
+            QVERIFY(firstVideo != snapshot.clips.end());
+            auto active = std::find_if(snapshot.assets.begin(),snapshot.assets.end(),[&](const Asset& item){return item.id == firstVideo->asset;});
+            QVERIFY(active != snapshot.assets.end() && active != asset);
+            const QString activePath = inputs.filePath("active.mkv");
+            QVERIFY(QFile::copy(active->path,activePath));
+            active->path = activePath;
+        }
+        const auto replaceSource = [&] {
+            return MoveFileExW(reinterpret_cast<LPCWSTR>(replacement.utf16()),
+                               reinterpret_cast<LPCWSTR>(watched.utf16()),MOVEFILE_REPLACE_EXISTING) != FALSE;
+        };
+
+        Export task;
+        QSignalSpy done(&task,&Export::done), progress(&task,&Export::progress);
+        const QString target = outputs.filePath("movie.mkv");
+        bool replaced = false;
+        if (!validating) {
+            // Change the path synchronously after successful validation, before the parent publishes.
+            connect(&task,&Export::stageChanged,this,[&](const QString& stage){
+                if (stage == QStringLiteral("正在提交")) replaced = replaceSource();
+            });
+        }
+        task.start(snapshot,target,{{0},{3}},"libx264");
+        std::unique_ptr<void,decltype(&CloseHandle)> validator(nullptr,&CloseHandle);
+        if (validating) {
+            QTRY_VERIFY_WITH_TIMEOUT(!validatorMarker(outputs).isEmpty(),10000);
+            QFile marker(validatorMarker(outputs));
+            QVERIFY(marker.open(QIODevice::ReadOnly));
+            validator.reset(OpenProcess(SYNCHRONIZE,FALSE,marker.readAll().toULong()));
+            marker.close();
+            QVERIFY(validator);
+            QCOMPARE(WaitForSingleObject(validator.get(),0),DWORD(WAIT_TIMEOUT));
+            // A different valid movie appears at the reserved destination during the run.
+            QVERIFY(QFile::copy(original,target));
+            replaced = replaceSource();
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,10000);
+        QVERIFY2(replaced,"The source replacement must succeed before testing the export outcome.");
+        const auto result = report(task.diagnosticPath());
+        if (!referenced) {
+            traceValid(result,"success");
+            QCOMPARE(done[0][0].toString(),target);
+            QVERIFY(done[0][1].toString().isEmpty());
+            clean(outputs,1);
+            return;
+        }
+        traceValid(result,"source_changed");
+        QCOMPARE(result["terminatedPhase"].toString(),phase);
+        QVERIFY(!result["retainedStagedFile"].toBool());
+        QVERIFY(!task.running());
+        QVERIFY(done[0][0].toString().isEmpty());
+        QVERIFY2(done[0][1].toString().contains(QStringLiteral("重新定位")),qPrintable(done[0][1].toString()));
+        QCOMPARE(result["error"].toString(),done[0][1].toString());
+        for (const auto& value : progress) QVERIFY(value[0].toInt() < 100);
+        if (validating) {
+            QCOMPARE(WaitForSingleObject(validator.get(),0),DWORD(WAIT_OBJECT_0));
+            QFile retained(target), reference(original);
+            QVERIFY(retained.open(QIODevice::ReadOnly) && reference.open(QIODevice::ReadOnly));
+            QVERIFY(retained.readAll() == reference.readAll());
+        } else {
+            QVERIFY(!QFileInfo::exists(target));
+        }
+        clean(outputs,validating ? 1 : 0);
+    }
     void validationBudgetAndTimeout() {
         QVERIFY_EXCEPTION_THROWN(validationTimeoutMs({0}),std::runtime_error);
         const int longBudget=validationTimeoutMs({16*60*30});
@@ -602,6 +706,23 @@ private slots:
         const auto result=report(diagnostic);traceValid(result,"success");
         for(const auto& phase:result["phases"].toArray())QVERIFY(!phase.toObject()["name"].toString().isEmpty());
     }
+    void destructionFromCommitNoticeIsSafe() {
+        QTemporaryDir dir(scratch());
+        auto task = std::make_unique<Export>();
+        const auto target = dir.filePath("unpublished.mkv");
+        QSignalSpy done(task.get(),&Export::done);
+        connect(task.get(),&Export::stageChanged,this,[&](const QString& stage){
+            if (stage == QStringLiteral("正在提交")) task.reset();
+        });
+        task->start(project(),target,{{0},{3}},"libx264");
+        const auto diagnostic = task->diagnosticPath();
+        QTRY_VERIFY_WITH_TIMEOUT(!task,30000);
+        QCOMPARE(done.size(),0);
+        clean(dir);
+        const auto result = report(diagnostic);
+        traceValid(result,"cancelled");
+        QCOMPARE(result["terminatedPhase"].toString(),QStringLiteral("commit"));
+    }
     void failedWorkerKeepsDiagnostic_data() {
         QTest::addColumn<QString>("codec");
         QTest::newRow("software") << QString("libx264");
@@ -642,30 +763,88 @@ private slots:
         QVERIFY_EXCEPTION_THROWN(task.start(project(),dir.filePath("output.mkv"),{{0},{3}},"libx264"),std::runtime_error);
         QVERIFY(!task.running());clean(dir);QVERIFY(task.diagnosticPath().isEmpty());
     }
+    void mp4TailSizes_data() {
+        QTest::addColumn<int>("frames");
+        QTest::newRow("one-video-frame") << 1;
+        QTest::newRow("whole-aac-units") << 16;
+    }
+    void mp4TailSizes() {
+        QFETCH(int,frames);
+        QTemporaryDir dir(scratch());QVERIFY(dir.isValid());
+        const auto path=dir.filePath("end.mp4");
+        Export task;QSignalSpy done(&task,&Export::done);
+        task.start(project(),path,{{10},{10+frames}},"libx264",std::nullopt,std::nullopt,
+                   H264Quality::Current,ExportContainer::Mp4);
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,30000);
+        QVERIFY2(done[0][1].toString().isEmpty(),qPrintable(done[0][1].toString()));
+        const auto probe=report(task.diagnosticPath())["outputProbe"].toObject();
+        const auto streams=probe["streams"].toArray();
+        const auto audio=std::find_if(streams.begin(),streams.end(),[](const QJsonValue& stream){
+            return stream.toObject()["codec_type"]=="audio";
+        });
+        QVERIFY(audio!=streams.end());
+        QCOMPARE(audio->toObject()["time_base"].toString(),QString("1/48000"));
+        QCOMPARE(audio->toObject()["duration_ts"].toInteger(),qint64(frames)*1600);
+        const double movieEnd=probe["format"].toObject()["duration"].toString().toDouble();
+        QVERIFY(std::abs(movieEnd-double(frames)/30.0)<=0.000001);
+        const auto pcm=runValidationProcess(mediaTool("ffmpeg"),
+            {"-v","error","-xerror","-i",path,"-map","0:a:0","-f","s16le","pipe:1"},15000);
+        QCOMPARE(pcm.size(),qsizetype(frames)*1600*2*qsizetype(sizeof(qint16)));
+    }
     void mp4PresentationBoundaries_data() {
-        QTest::addColumn<QString>("change");QTest::addColumn<bool>("accepted");
-        QTest::newRow("negative-dts-and-aac-priming") << QString() << true;
-        QTest::newRow("aac-tail-padding") << QString("tail-padding") << true;
+        QTest::addColumn<QString>("change");QTest::addColumn<int>("frames");QTest::addColumn<bool>("accepted");
+        QTest::newRow("negative-dts-and-aac-priming") << QString() << 30 << true;
+        QTest::newRow("coded-packet-with-discard") << QString("tail-padding") << 30 << true;
+        QTest::newRow("one-frame") << QString("short-duration-and-discard") << 1 << true;
+        QTest::newRow("whole-aac-blocks") << QString() << 16 << true;
+        QTest::newRow("51-frames-320-discard") << QString("short-duration-and-discard") << 51 << true;
+        QTest::newRow("50-frames-896-discard") << QString("short-duration-and-discard") << 50 << true;
+        QTest::newRow("51-frames-320-padded") << QString("untrimmed-output") << 51 << false;
+        QTest::newRow("50-frames-896-padded") << QString("untrimmed-output") << 50 << false;
         for(const auto name:{"audio-start","missing-priming","video-start","video-tail","backwards-dts",
-                             "missing-duration","excessive-padding","missing-stream-index","coarse-timebase"})
-            QTest::newRow(name) << QString(name) << false;
+                             "missing-duration","excessive-padding","missing-stream-index","coarse-timebase",
+                             "audio-extra-sample","movie-extra-sample","untrimmed-packet","missing-tail-sample",
+                             "inconsistent-discard"})
+            QTest::newRow(name) << QString(name) << 30 << false;
     }
     void mp4PresentationBoundaries() {
-        QFETCH(QString,change);QFETCH(bool,accepted);
-        QJsonObject video{{"index",0},{"codec_type","video"},{"time_base","1/15360"},{"start_time","0"},{"duration","1"}};
-        QJsonObject audio{{"index",1},{"codec_type","audio"},{"start_time","0"},{"duration","1"}};
+        QFETCH(QString,change);QFETCH(int,frames);QFETCH(bool,accepted);
+        const int count=frames*1600, tailStart=(count-1)/1024*1024, validTail=count-tailStart;
+        auto seconds=[](double value){return QString::number(value,'f',6);};
+        const QString duration=seconds(frames/30.0);
+        QJsonObject video{{"index",0},{"codec_type","video"},{"time_base","1/15360"},{"start_time","0"},{"duration",duration}};
+        QJsonObject audio{{"index",1},{"codec_type","audio"},{"time_base","1/48000"},{"start_pts",0},
+                          {"duration_ts",count},{"start_time","0"},{"duration",duration}};
+        QJsonObject format{{"start_time","0"},{"duration",duration}};
         auto packet=[](int stream,double pts,double dts,double duration) {
+            const int rate=stream?48000:15360;
             return QJsonObject{{"stream_index",stream},{"codec_type",stream?"audio":"video"},
-                {"pts_time",QString::number(pts,'f',9)},{"dts_time",QString::number(dts,'f',9)},
-                {"duration_time",QString::number(duration,'f',9)}};
+                {"pts",qRound64(pts*rate)},{"duration",qRound64(duration*rate)},
+                {"pts_time",QString::number(pts,'f',6)},{"dts_time",QString::number(dts,'f',6)},
+                {"duration_time",QString::number(duration,'f',6)}};
         };
         auto priming=packet(1,-1024.0/48000,-1024.0/48000,1024.0/48000);
         priming["side_data_list"]=QJsonArray{QJsonObject{{"side_data_type","Skip Samples"},{"skip_samples",1024},{"discard_padding",0}}};
         QJsonArray head{packet(0,0,-2.0/30,1.0/30),priming,packet(0,2.0/30,-1.0/30,1.0/30),
             packet(0,1.0/30,0,1.0/30),packet(1,0,0,1024.0/48000)};
-        auto lastAudio=packet(1,47104.0/48000,47104.0/48000,896.0/48000);
-        QJsonArray tail{packet(0,29.0/30,27.0/30,1.0/30),lastAudio};
-        if(change=="audio-start")audio["start_time"]="0.01";
+        int packetLength=validTail;
+        int discard=0;
+        if(change=="untrimmed-output"||change=="untrimmed-packet"||change=="tail-padding")packetLength=1024;
+        if(change=="missing-tail-sample")--packetLength;
+        if(change=="tail-padding"||change=="short-duration-and-discard")discard=1024-validTail;
+        if(change=="excessive-padding")discard=2048;
+        if(change=="inconsistent-discard")discard=1;
+        auto lastAudio=packet(1,tailStart/48000.0,tailStart/48000.0,packetLength/48000.0);
+        if(discard)lastAudio["side_data_list"]=QJsonArray{QJsonObject{{"side_data_type","Skip Samples"},
+            {"skip_samples",0},{"discard_padding",discard}}};
+        QJsonArray tail{packet(0,(frames-1)/30.0,(frames-3)/30.0,1.0/30),lastAudio};
+        if(change=="untrimmed-output"||change=="audio-extra-sample"){
+            const int padded=change=="untrimmed-output"?tailStart+1024:count+1;
+            audio["duration_ts"]=padded;audio["duration"]=seconds(padded/48000.0);
+            if(change=="untrimmed-output")format["duration"]=audio["duration"];
+        }
+        if(change=="movie-extra-sample")format["duration"]=seconds((count+1)/48000.0);
+        if(change=="audio-start"){audio["start_time"]="0.01";audio["start_pts"]=480;}
         if(change=="missing-priming"){priming.remove("side_data_list");head[1]=priming;}
         if(change=="video-start")head[0]=packet(0,1.0/30,-2.0/30,1.0/30);
         if(change=="video-tail")tail[0]=packet(0,28.0/30,27.0/30,1.0/30);
@@ -673,21 +852,17 @@ private slots:
         if(change=="missing-duration"){lastAudio.remove("duration_time");tail[1]=lastAudio;}
         if(change=="missing-stream-index")audio.remove("index");
         if(change=="coarse-timebase")video["time_base"]="1/2";
-        if(change=="tail-padding"||change=="excessive-padding") {
-            lastAudio["duration_time"]=QString::number(1024.0/48000,'f',9);
-            lastAudio["side_data_list"]=QJsonArray{QJsonObject{{"side_data_type","Skip Samples"},{"skip_samples",0},
-                {"discard_padding",change=="tail-padding"?128:2048}}};tail[1]=lastAudio;
-        }
-        const QJsonObject probe{{"streams",QJsonArray{video,audio}},
-            {"format",QJsonObject{{"start_time","0"},{"duration","1"}}}};
-        const auto evidence=exportMp4TimingEvidence(probe,head,tail,{30});
+        const QJsonObject probe{{"streams",QJsonArray{video,audio}},{"format",format}};
+        const auto evidence=exportMp4TimingEvidence(probe,head,tail,{frames});
         QCOMPARE(evidence["available"].toBool(),accepted);
         if(accepted) {
             QVERIFY(evidence["negativeDecodeTimestampsAllowed"].toBool());QVERIFY(!evidence["audioCompared"].toBool());
             QCOMPARE(evidence["audioFirstSkipSamples"].toInt(),1024);
             QVERIFY(std::abs(evidence["audioPresentationStartSeconds"].toDouble())<0.000001);
             QVERIFY(evidence["videoFirstPresentationPacket"].toObject()["dts_time"].toString().toDouble()<0);
-            QCOMPARE(evidence["audioLastDiscardPaddingSamples"].toInt(),change=="tail-padding"?128:0);
+            QCOMPARE(evidence["audioLastDiscardPaddingSamples"].toInt(),discard);
+            QCOMPARE(evidence["audioLastValidSamples"].toInt(),validTail);
+            QCOMPARE(evidence["audioStreamDurationSamples"].toInt(),count);
         }else QVERIFY(!evidence["reason"].toString().isEmpty());
     }
     void invalidContainerAndSuffix() {
@@ -719,6 +894,45 @@ private slots:
         Export task;
         QVERIFY_EXCEPTION_THROWN(task.start(project(), dir.filePath("absent/render.mkv"), {{0},{1}}, "libx264"), std::runtime_error);
         QVERIFY(!task.running()); clean(dir);
+    }
+    void shortenedExternalAudio_data() {
+        QTest::addColumn<int>("begin");QTest::addColumn<int>("end");QTest::addColumn<bool>("available");
+        QTest::newRow("before-audio") << 0 << 12 << true;
+        QTest::newRow("ends-at-last-sample") << 12 << 18 << true;
+        QTest::newRow("one-frame-missing") << 12 << 19 << false;
+    }
+    void shortenedExternalAudio() {
+        QFETCH(int,begin);QFETCH(int,end);QFETCH(bool,available);
+        const auto fixture=project();
+        const auto wav=std::find_if(fixture.assets.begin(),fixture.assets.end(),[](const Asset& a){return !a.isImage()&&!a.hasVideo();});
+        QVERIFY(wav!=fixture.assets.end());
+        const int actualFrames=floorFrame(wav->duration).value;
+        QVERIFY(actualFrames>=6);
+        Project saved;
+        saved.assets.push_back(*wav);
+        saved.assets.back().duration=frameTime({actualFrames+30});
+        const auto id=saved.insert(wav->id,{12},std::nullopt,wav->audioIndex());
+        auto& clip=saved.clip(id);
+        clip.sourceIn=frameTime({actualFrames-6});
+        clip.duration={18};
+        saved.validate();
+        // A shorter replacement is still valid if every retained edit fits.
+        auto relinked=saved;
+        relinked.assets.front()=*wav;
+        QVERIFY_EXCEPTION_THROWN(relinked.validate(),std::runtime_error);
+        relinked.clip(id).duration={6};
+        relinked.validate();
+
+        QTemporaryDir dir(scratch());QVERIFY(dir.isValid());
+        const auto target=dir.filePath("range.mkv");
+        Export task;QSignalSpy done(&task,&Export::done);
+        task.start(saved,target,{{begin},{end}},"libx264");
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,30000);
+        const auto error=done.front()[1].toString();
+        if(available)QVERIFY2(error.isEmpty(),qPrintable(error));
+        else QVERIFY2(error.contains("时长不足")&&error.contains(QFileInfo(wav->path).fileName()),qPrintable(error));
+        QCOMPARE(QFileInfo::exists(target),available);
+        clean(dir,available?1:0);
     }
     void rangeWithBlackGapAndExternalAudio_data() {
         QTest::addColumn<bool>("mp4");QTest::addColumn<QString>("codec");

@@ -199,7 +199,7 @@ QJsonObject compare(const QString& software,const QString& actual,const QString&
         report["completed"]=true;report["passed"]=passed;writeJson(output,report);return report;
     }catch(const std::exception& error){report["error"]=QString::fromUtf8(error.what());writeJson(output,report);throw;}
 }
-QJsonObject comparePreview(const QString& software,const QString& actual,const QString& output)
+QJsonObject comparePreview(const QString& software,const QString& actual,const QString& output,bool sourceOptimization=false)
 {
     require(!QFileInfo::exists(output),"Preview comparison report already exists.");
     const auto expected=readJson(software),current=readJson(actual);
@@ -207,14 +207,15 @@ QJsonObject comparePreview(const QString& software,const QString& actual,const Q
     QJsonObject report{{"schema",1},{"completed",false},{"passed",false},{"comparison","actual-painted-preview-rgb"},
         {"referenceReport",QFileInfo(software).absoluteFilePath()},{"actualReport",QFileInfo(actual).absoluteFilePath()},
         {"referenceReportSha256",sha256(readFile(software))},{"actualReportSha256",sha256(readFile(actual))},
-        {"imageToleranceRgbRmse",1.0},{"preview","960x540"},
+        {"imageToleranceRgbRmse",sourceOptimization?0.0:1.0},{"preview","960x540"},
         {"coverage","Source first open, program first open, 24 fixed seeks and 3 drag endpoints. Advancing playback/resume frames are not paired across processes."}};
     writeJson(output,report);
     try {
         require(expected["status"].toString()=="success"&&current["status"].toString()=="success","Preview benchmark did not complete successfully.");
         require(expected["preview"].toString()=="960x540"&&current["preview"].toString()=="960x540","Preview dimensions differ from the fixed benchmark.");
         require(expected["requestedHwaccel"].isString()&&expected["requestedHwaccel"].toString().isEmpty(),"Preview reference must request software decoding.");
-        require(current["requestedHwaccel"].toString()=="cuda","Preview candidate must request CUDA decoding.");
+        require(current["requestedHwaccel"].isString()&&current["requestedHwaccel"].toString()==(sourceOptimization?QString():QString("cuda")),
+            "Preview candidate decoder does not match the comparison protocol.");
         for(const auto* field:{"source","project","fixedSeekTargets"})require(!expected[field].isUndefined()&&expected[field]==current[field],QString("Preview conditions differ: %1").arg(field));
         const auto planned=expected["fixedSeekTargets"].toArray();require(planned.size()==24,"Preview seek plan must contain exactly 24 requests.");
         QJsonArray images;double worst=0;bool passed=true;
@@ -237,7 +238,7 @@ QJsonObject comparePreview(const QString& software,const QString& actual,const Q
             const auto actualPath=QDir::isAbsolutePath(actualName)?actualName:actualDirectory.filePath(actualName);
             require(sha256(readFile(referencePath))==x["imageSha256"].toString()&&sha256(readFile(actualPath))==y["imageSha256"].toString(),"Preview PNG changed since the measured presentation.");
             const QImage a(referencePath),b(actualPath);require(a.size()==QSize(960,540)&&b.size()==QSize(960,540),"Preview PNG dimensions differ from the benchmark.");
-            int maximum=0;const double rmse=imageRmse(a,b,maximum);const bool ok=rmse<=1.0;passed&=ok;worst=std::max(worst,rmse);
+            int maximum=0;const double rmse=imageRmse(a,b,maximum);const bool ok=rmse<=(sourceOptimization?0.0:1.0);passed&=ok;worst=std::max(worst,rmse);
             images.append(QJsonObject{{"group",group},{"index",index},{"target",target},{"rgbRmse",rmse},{"maximumRgbDifference",maximum},
                 {"passed",ok},{"reference",referencePath},{"actual",actualPath},{"referenceSerial",x["serial"]},{"actualSerial",y["serial"]}});
             report["images"]=images;report["worstRgbRmse"]=worst;report["pairedImages"]=images.size();writeJson(output,report);
@@ -245,6 +246,11 @@ QJsonObject comparePreview(const QString& software,const QString& actual,const Q
         for(const auto* group:{"sourceFirstOpen","projectFirstOpen"}){
             require(expected[group].isObject()&&current[group].isObject(),QString("Missing preview first-open sample: %1").arg(group));
             pair(QString::fromLatin1(group),0,expected[group].toObject(),current[group].toObject());
+        }
+        if(sourceOptimization){
+            const auto x=expected["knownSourceOpens"].toArray(),y=current["knownSourceOpens"].toArray();
+            require(x.size()==3&&y.size()==3,"Known-source reopen count differs.");
+            for(int i=0;i<3;++i)pair("knownSourceOpens",i,x[i].toObject(),y[i].toObject());
         }
         for(const auto* group:{"seeks","drags"}){
             const auto x=expected[group].toArray(),y=current[group].toArray();const bool seeks=QString::fromLatin1(group)=="seeks";const int count=seeks?24:3;
@@ -330,8 +336,8 @@ int main(int argc,char** argv)
             require(args.size()==5||(args.size()==6&&args[5]=="--source"),"Invalid capture arguments.");Runtime runtime;report=capture(args[2],args[3],args[4],args.size()==6);
         }else if(args[1]=="compare"){
             require(args.size()==5,"Invalid compare arguments.");report=compare(args[2],args[3],args[4]);
-        }else if(args[1]=="compare-preview"){
-            require(args.size()==5,"Invalid compare-preview arguments.");report=comparePreview(args[2],args[3],args[4]);
+        }else if(args[1]=="compare-preview"||args[1]=="compare-source-preview"){
+            require(args.size()==5,"Invalid compare-preview arguments.");report=comparePreview(args[2],args[3],args[4],args[1]=="compare-source-preview");
         }else if(args[1]=="lifecycle-export"){
             require(args.size()==5,"Invalid lifecycle-export arguments.");Runtime runtime;report=lifecycleExport(args[2],args[3],args[4]);
         }else require(false,"Unknown command.");

@@ -1,4 +1,8 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "ui/Editor.h"
+#include <windows.h>
 #include "engine/ExportTrace.h"
 #include <QtTest>
 #include <QDateTime>
@@ -79,6 +83,8 @@ int main(int argc,char** argv)
         {"steadyOriginNs",steadyOrigin},{"startupOnly",startupOnly},{"timingEnabled",previewTimingEnabled()},
         {"decodeDiagnostic",qEnvironmentVariable("LOCALCUT_DECODE_DIAGNOSTIC")},
         {"cudaPrimaryContext",qEnvironmentVariable("LOCALCUT_CUDA_PRIMARY_CONTEXT")},
+        {"sourceSingleProducer",qEnvironmentVariable("LOCALCUT_SOURCE_SINGLE_PRODUCER")},
+        {"sourceSingleProducerEnabled",singleSourcePreviewEnabled()},
         {"preview","960x540"},{"endpoint","Qt VideoSurface paint completion; excludes RDP transmission, compositor scanout and physical audio"},
         {"cache","OS cache not cleared; new process; source first open precedes project first open, subsequent samples are warm"},
         {"stallThresholdMs",100},{"timeoutMs",15000},
@@ -167,7 +173,8 @@ int main(int argc,char** argv)
 
         stage("project-first-open");
         const auto projectStart=clock.nsecsElapsed();editor.openProject(args[2]);
-        require(editor.project().length().value>=900,"固定定位方案要求至少 900 帧的工程。");
+        require(!editor.project().clips.empty() && (startupOnly || editor.project().length().value>=900),
+                "首帧测试需要有效工程，固定定位方案要求至少 900 帧。");
         report["projectFirstOpen"]=sample(projectStart,editor.previewRequestVersion(),0);
         require(surface->frameSize()==QSize(960,540),"节目监视器没有使用固定半尺寸预览。");save();
 
@@ -178,6 +185,7 @@ int main(int argc,char** argv)
             require(sourceButton&&programButton,"缺少源/节目切换按钮。");
             auto* bin=editor.findChild<QListWidget*>("videoAssets");require(bin&&bin->count()>0,"没有可重复打开的视频素材。");
             bin->setCurrentRow(0);
+            report["knownSourcePath"]=editor.project().asset(QUuid(bin->currentItem()->data(Qt::UserRole).toString())).path;
             for(int i=0;i<3;++i){
                 const auto start=clock.nsecsElapsed();QTest::mouseClick(sourceButton,Qt::LeftButton,Qt::NoModifier,{},0);
                 auto entry=sample(start,editor.previewRequestVersion(),0);entry["probePerformed"]=false;entries.append(entry);
@@ -187,7 +195,12 @@ int main(int argc,char** argv)
             report["knownSourceOpens"]=entries;save();
         };
         if(startupOnly){
-            knownOpens();editor.close();await([&]{return !editor.isVisible();},"关闭首帧测试窗口");
+            knownOpens();
+            wchar_t readerPath[32768];
+            const auto reader=GetModuleHandleW(L"mltavformat.dll");
+            require(reader&&GetModuleFileNameW(reader,readerPath,32768),"无法核对首帧测试加载的 MLT 模块。");
+            report["readerModule"]=QFileInfo(QString::fromWCharArray(readerPath)).canonicalFilePath();
+            editor.close();await([&]{return !editor.isVisible();},"关闭首帧测试窗口");
             report["processEndContext"]=exportProcessContext();report["status"]="success";report["stage"]="complete";save();return 0;
         }
         constexpr std::array<int,24> targets={1,137,29,251,61,419,89,563,151,719,211,887,17,827,97,673,181,521,239,367,307,193,47,1};

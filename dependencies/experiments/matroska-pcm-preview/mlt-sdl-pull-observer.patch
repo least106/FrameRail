@@ -1,0 +1,58 @@
+diff --git a/src/modules/sdl2/consumer_sdl2_audio.c b/src/modules/sdl2/consumer_sdl2_audio.c
+--- a/src/modules/sdl2/consumer_sdl2_audio.c
++++ b/src/modules/sdl2/consumer_sdl2_audio.c
+@@ -20,6 +20,7 @@
+ #include "common.h"
+ 
+ #include <SDL.h>
++#include <winsock2.h>
+ #include <framework/mlt_consumer.h>
+ #include <framework/mlt_deque.h>
+ #include <framework/mlt_factory.h>
+@@ -55,6 +56,9 @@
+     atomic_int running;
+     uint8_t audio_buffer[4096 * 10];
+     int audio_avail;
++    int64_t head_sample;
++    void (*observe_pull)(int64_t first, const int16_t *pcm, int frames, int channels);
++    void (*observe_request)(int64_t first, const int16_t *pcm, int requested, int available, int channels);
+     pthread_mutex_t audio_mutex;
+     pthread_cond_t audio_cond;
+     pthread_mutex_t video_mutex;
+@@ -293,6 +297,16 @@
+         memcpy(stream, self->audio_buffer, bytes);
+     }
+ 
++    if ((self->observe_pull || self->observe_request) && self->out_channels > 0) {
++        int stride = sizeof(int16_t) * self->out_channels;
++        int available = bytes / stride;
++        if (self->observe_request)
++            self->observe_request(available ? self->head_sample : -1, (const int16_t *)stream,
++                                  len / stride, available, self->out_channels);
++        if (self->observe_pull && available)
++            self->observe_pull(self->head_sample, (const int16_t *)stream, available, self->out_channels);
++        self->head_sample += available;
++    }
+     // Remove len from the audio available
+     self->audio_avail -= bytes;
+ 
+@@ -330,6 +344,8 @@
+     }
+ 
+     if (init_audio == 1) {
++        self->observe_pull = (void *)GetProcAddress(GetModuleHandleW(NULL), "framerai_sdl_pull");
++        self->observe_request = (void *)GetProcAddress(GetModuleHandleW(NULL), "framerai_sdl_request");
+         SDL_AudioSpec request;
+         SDL_AudioSpec got;
+         SDL_AudioDeviceID dev;
+@@ -418,6 +434,10 @@
+                     memset(&self->audio_buffer[self->audio_avail], 0, dst_bytes);
+                     pcm += samples_to_copy * channels;
+                 }
++                if ((self->observe_pull || self->observe_request) && !self->audio_avail)
++                    self->head_sample = mlt_audio_calculate_samples_to_position(
++                        mlt_properties_get_double(self->properties, "fps"), frequency, mlt_frame_get_position(frame))
++                        + samples_copied;
+                 self->audio_avail += dst_bytes;
+                 samples_copied += samples_to_copy;
+             }

@@ -1,5 +1,10 @@
 #include "Graph.h"
 #include "media/StillImage.h"
+extern "C" {
+#include <libavcodec/codec.h>
+#include <libavfilter/avfilter.h>
+#include <libavutil/pixdesc.h>
+}
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
@@ -12,6 +17,51 @@ namespace cut {
 void require(bool ok, const QString& message)
 {
     if (!ok) throw std::runtime_error(message.toUtf8().constData());
+}
+namespace {
+struct SourceColorTags {
+    int matrix, primaries, transfer, range;
+};
+SourceColorTags readSourceColor(Mlt::Producer& producer, int index)
+{
+    const auto prefix = "meta.media." + QByteArray::number(index) + ".codec.raw_color_";
+    const auto space = prefix + "space", primaries = prefix + "primaries";
+    const auto transfer = prefix + "trc", range = prefix + "range";
+    require(producer.get(space.constData()) && producer.get(primaries.constData())
+            && producer.get(transfer.constData()) && producer.get(range.constData()),
+            "MLT 读取器未提供原始色彩标记，请使用随 FrameRai 构建的 mltavformat 插件。");
+    return {producer.get_int(space.constData()),producer.get_int(primaries.constData()),
+            producer.get_int(transfer.constData()),producer.get_int(range.constData())};
+}
+}
+void configureVideoColor(Mlt::Producer& producer, const Stream& stream)
+{
+    require(stream.hasSupportedColorTags(), "工程中的视频色彩配置尚未支持，请重新定位素材。");
+    const auto live = readSourceColor(producer, stream.index);
+    const bool legacy = !stream.colorRange.has_value();
+    // Old projects can omit 709 tags; the old importer admitted only limited or unmarked range.
+    const auto matches = [legacy](const QString& saved, int actual, int unspecified, int bt709, auto fromName) {
+        if (saved.isEmpty()) return actual == unspecified || (legacy && actual == bt709);
+        return actual == fromName(saved.toLatin1().constData());
+    };
+    const bool rangeMatches = legacy ? (live.range == AVCOL_RANGE_MPEG || (!stream.usesBt601() && live.range == AVCOL_RANGE_UNSPECIFIED))
+        : live.range == (stream.colorRange->isEmpty() ? AVCOL_RANGE_UNSPECIFIED : av_color_range_from_name(stream.colorRange->toLatin1().constData()));
+    require(matches(stream.colorSpace, live.matrix, AVCOL_SPC_UNSPECIFIED, AVCOL_SPC_BT709, av_color_space_from_name)
+            && matches(stream.primaries, live.primaries, AVCOL_PRI_UNSPECIFIED, AVCOL_PRI_BT709, av_color_primaries_from_name)
+            && matches(stream.transfer, live.transfer, AVCOL_TRC_UNSPECIFIED, AVCOL_TRC_BT709, av_color_transfer_from_name)
+            && rangeMatches, "素材色彩标记已变化，请重新定位素材。");
+    if (!stream.needsColorConversion()) return;
+
+    const bool full = live.range == AVCOL_RANGE_JPEG;
+    require(avfilter_get_by_name("colorspace") != nullptr, "当前 FFmpeg 缺少源视频色彩转换滤镜。");
+    // Convert native YUV to limited BT.709 in a single pass before MLT scaling and effects.
+    const auto filter = QStringLiteral("colorspace=ispace=%1:iprimaries=%2:itrc=%3:irange=%4:"
+                                       "all=bt709:range=tv:format=yuv420p")
+                            .arg(stream.colorSpace,stream.primaries,stream.transfer,full ? "pc" : "tv").toLatin1();
+    producer.set("filtergraph", filter.constData());
+    producer.set("force_colorspace", 709);
+    producer.set("force_color_trc", 1);
+    producer.set("force_full_range", 0);
 }
 Runtime::Runtime()
 {
@@ -31,6 +81,13 @@ Graph::Graph(bool half)
     profile.set_colorspace(709);
     profile.set_explicit(1);
 }
+void Graph::setAudioCancellation(int (*callback)(void*), void* context)
+{
+    for(const auto& reader:audioReaders){
+        reader->set("localcut.audio.cancel",reinterpret_cast<void*>(callback),0);
+        reader->set("localcut.audio.cancel_data",context,0);
+    }
+}
 void Graph::flushDecodeDiagnostic()
 {
     for(const auto& producer:diagnosticVideoProducers)
@@ -42,11 +99,20 @@ std::unique_ptr<Graph> sourceGraph(const QString& path, bool half)
     graph->root = std::make_unique<Mlt::Producer>(graph->profile, "loader", path.toUtf8().constData());
     require(graph->root->is_valid(), "无法打开媒体：" + path);
     graph->root->set("eof", "pause");
+    graph->audioReaders.push_back(std::make_unique<Mlt::Producer>(*graph->root));
     if(qEnvironmentVariable("LOCALCUT_DECODE_DIAGNOSTIC")=="1")
         graph->diagnosticVideoProducers.push_back(std::make_unique<Mlt::Producer>(*graph->root));
     return graph;
 }
 namespace {
+// Only preview graphs opt their selected audio readers in. Offline graphs
+// retain the producer default at every resolution.
+void enablePreviewPcmIndex(Graph& graph)
+{
+    if (qgetenv("LOCALCUT_PREVIEW_PCM_INDEX") == "0") return;
+    for (const auto& reader : graph.audioReaders)
+        reader->set("localcut.preview.pcm_index", 1);
+}
 using ImagePin = std::shared_ptr<const StillImage>;
 void deleteImagePin(void* object) { delete static_cast<ImagePin*>(object); }
 void closeStillProducer(void* object)
@@ -158,7 +224,85 @@ std::unique_ptr<Graph> stillImageGraph(const Asset& asset,int width,int height)
     tractor->refresh();tractor->set_in_and_out(0,0);tractor->set("eof","pause");g->root=std::move(tractor);return g;
 }
 std::unique_ptr<Graph> stillSourceGraph(const Asset& asset,bool half) {return stillImageGraph(asset,half?960:1920,half?540:1080);}
-std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
+bool singleSourcePreviewEnabled()
+{
+    const auto setting=qgetenv("LOCALCUT_SOURCE_SINGLE_PRODUCER");
+    return setting.isNull()||setting=="1";
+}
+std::unique_ptr<Graph> sourcePreviewGraph(const Asset& asset,int audioStream,bool half)
+{
+    require(!asset.isImage(),"静态图片必须使用图片源预览。");
+    const int videoStream=asset.videoIndex(),length=floorFrame(asset.duration).value;
+    require(length>0&&(videoStream>=0||audioStream>=0),"素材没有可预览的视音频流。");
+    require(audioStream==-1||!asset.stream(audioStream).video,"所选流不是音频。");
+    require(QFileInfo::exists(asset.path),"素材丢失，请重定位："+asset.path);
+    auto g=std::make_unique<Graph>(half);
+    // Source monitoring has no independent clip effects or track gains. One
+    // validated loader can supply both streams; avformat still owns separate
+    // audio/video demux contexts for independent seeking. Do not share this
+    // producer with program graphs or across rebuilds/relocations.
+    const auto begin=previewTimingEnabled()?previewClockNs():0;
+    Mlt::Producer producer(g->profile,"loader",asset.path.toUtf8().constData());
+    const auto end=begin?previewClockNs():0;
+    require(producer.is_valid(),"MLT 无法读取素材："+asset.path);
+    if(begin)g->constructionTimings.append(QJsonObject{{"beginNs",begin},{"endNs",end},
+        {"producer",QString::number(quintptr(producer.get_producer()),16)},
+        {"source",true},{"video",videoStream>=0},{"audio",audioStream>=0},{"image",false}});
+    // Validate the current file, not just the saved stream selection. MLT may
+    // silently pick another stream when an old index no longer exists.
+    for(int index:{videoStream,audioStream})if(index>=0){
+        const auto& expected=asset.stream(index);
+        const auto prefix=QString("meta.media.%1.").arg(index);
+        auto text=[&](const char* key){return QString::fromUtf8(producer.get((prefix+key).toUtf8().constData()));};
+        auto number=[&](const char* key){return producer.get_int((prefix+key).toUtf8().constData());};
+        // MLT stores the decoder implementation name. ffprobe uses its codec ID.
+        auto codecName=text("codec.name");
+        if(codecName!=expected.codec){
+            if(const auto* decoder=avcodec_find_decoder_by_name(codecName.toLatin1().constData()))
+                codecName=QString::fromLatin1(avcodec_get_name(decoder->id));
+        }
+        bool matches=text("stream.type")==QString(expected.video?"video":"audio")
+            &&!codecName.isEmpty()&&codecName==expected.codec;
+        if(expected.video)matches=matches&&number("codec.width")==expected.width&&number("codec.height")==expected.height
+            && (text("codec.pix_fmt")==expected.pixelFormat
+                || ((text("codec.pix_fmt")=="yuv420p" || text("codec.pix_fmt")=="yuvj420p")
+                    && (expected.pixelFormat=="yuv420p" || expected.pixelFormat=="yuvj420p")));
+        else matches=matches&&number("codec.sample_rate")==expected.sampleRate&&number("codec.channels")==expected.channels;
+        require(matches,"素材流或规格已变化，请重新定位素材："+asset.path);
+    }
+    require(std::abs(producer.get_length()-length)<=1,"素材时长已变化，请重新定位素材："+asset.path);
+    producer.set("video_index",videoStream);producer.set("audio_index",audioStream);
+    if (videoStream >= 0) configureVideoColor(producer, asset.stream(videoStream));
+    if(audioStream>=0)g->audioReaders.push_back(std::make_unique<Mlt::Producer>(producer));
+    producer.Mlt::Properties::clear("vstream");producer.Mlt::Properties::clear("astream");
+    producer.set("set.test_image",videoStream<0?1:0);producer.set("set.test_audio",audioStream<0?1:0);
+    producer.set("threads",2);producer.set("eof","pause");
+    if(videoStream>=0&&qEnvironmentVariable("LOCALCUT_DECODE_DIAGNOSTIC")=="1")
+        g->diagnosticVideoProducers.push_back(std::make_unique<Mlt::Producer>(producer));
+
+    auto tractor=std::make_unique<Mlt::Tractor>(g->profile);
+    Mlt::Producer black(g->profile,"color","black");Mlt::Playlist playlist(g->profile);
+    require(tractor->is_valid()&&black.is_valid()&&playlist.is_valid(),"无法创建源预览图。");
+    Mlt::Filter audioConvert(g->profile,"audioconvert");attach(black,audioConvert);
+    black.set("length",length);black.set_in_and_out(0,length-1);
+    playlist.set("hide",videoStream<0?1:audioStream<0?2:0);
+    require(playlist.append(producer,0,length-1)==0&&tractor->set_track(black,0)==0&&tractor->set_track(playlist,1)==0,
+        "连接源预览图失败。");
+    // There is exactly one audible source at unity gain. No mix transition is
+    // needed: MLT's transition image hooks would otherwise change a paused
+    // frame's default rescale from loader's bilinear to nearest-neighbour.
+    tractor->refresh();tractor->set_in_and_out(0,length-1);tractor->set("eof","pause");
+    g->root=std::move(tractor);
+    enablePreviewPcmIndex(*g);
+    return g;
+}
+std::unique_ptr<Graph> projectPreviewGraph(const Project& project, bool half)
+{
+    auto graph = projectGraph(project, half);
+    enablePreviewPcmIndex(*graph);
+    return graph;
+}
+std::unique_ptr<Graph> projectGraph(const Project& project,bool half,std::optional<Range> renderRange)
 {
     project.validate();
     auto g=std::make_unique<Graph>(half);
@@ -198,6 +342,7 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
         std::sort(ordered.begin(),ordered.end(),[](auto a,auto b){return a->start<b->start;});
         int cursor=0;
         for(const auto* c:ordered) {
+            if(renderRange && (c->end()<=renderRange->start || c->start>=renderRange->end))continue;
             if(c->start.value>cursor)require(playlist.blank(c->start.value-cursor-1)==0,"插入时间线空隙失败。");
             const auto& asset=project.asset(c->asset);
             require(QFileInfo::exists(asset.path),"素材丢失，请重定位："+asset.path);
@@ -211,19 +356,27 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half)
                     {"track",t},{"video",video},{"image",asset.isImage()},{"clip",c->id.toString()}});
             require(producer.is_valid(),"MLT 无法读取素材："+asset.path);
             producer.set("audio_index",video?-1:c->stream);
+            if(!video)g->audioReaders.push_back(std::make_unique<Mlt::Producer>(producer));
             producer.set("video_index",video?c->stream:-1);
             producer.Mlt::Properties::clear("astream");
             producer.Mlt::Properties::clear("vstream");
             producer.set("set.test_audio",video?1:0);
             producer.set("set.test_image",video?0:1);
             producer.set("threads",2);
+            if (video && !asset.isImage()) configureVideoColor(producer, asset.stream(c->stream));
             effects(g->profile,producer,*c);
             if(video&&!asset.isImage()&&qEnvironmentVariable("LOCALCUT_DECODE_DIAGNOSTIC")=="1")
                 g->diagnosticVideoProducers.push_back(std::make_unique<Mlt::Producer>(producer));
             if(!video)g->audioControls.push_back({c->id,t,gain(g->profile,producer,c->gain)});
             const int in=floorFrame(c->sourceIn).value;
-            require(playlist.append(producer,in,in+c->duration.value-1)==0,"拼接片段失败。");
-            cursor=c->end().value;
+            const Frame end=renderRange?std::min(c->end(),renderRange->end):c->end();
+            const int sourceEnd=in+(end.value-c->start.value);
+            // MLT can accept a cut past EOF and pad or shorten the playlist.
+            // Check the opened audio file before that loses the missing samples.
+            if(!asset.isImage() && !asset.hasVideo() && producer.get_length()<sourceEnd)
+                require(false,QString("音频时长不足，无法读取片段所需的 %1 帧。请重新定位：%2").arg(sourceEnd).arg(asset.path));
+            require(playlist.append(producer,in,sourceEnd-1)==0,"拼接片段失败。");
+            cursor=end.value;
         }
         if(cursor<length)require(playlist.blank(length-cursor-1)==0,"补齐轨道失败。");
         if(!video) {

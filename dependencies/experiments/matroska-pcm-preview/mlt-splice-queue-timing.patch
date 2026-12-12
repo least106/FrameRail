@@ -1,0 +1,379 @@
+--- /dev/null
++++ b/src/framework/splice_timing.h
+@@ -0,0 +1,15 @@
++// Test-only callback, shared clock and storage in the monitor test executable.
++#pragma once
++#include <stdint.h>
++#include <winsock2.h>
++#include <windows.h>
++
++static void splice_event(const char *name, int64_t position, const void *reader, const char *resource)
++{
++    typedef void (*observer)(const char *, int64_t, const void *, const char *);
++    static __declspec(thread) observer record;
++    if (!record)
++        record = (observer) GetProcAddress(GetModuleHandleW(NULL), "framerai_splice_event");
++    if (record)
++        record(name, position, reader, resource);
++}
+--- a/src/framework/mlt_consumer.c
++++ b/src/framework/mlt_consumer.c
+@@ -26,6 +26,7 @@
+ #include "mlt_log.h"
+ #include "mlt_producer.h"
+ #include "mlt_profile.h"
++#include "splice_timing.h"
+ 
+ #include <stdatomic.h>
+ #include <stdio.h>
+@@ -823,6 +824,7 @@
+     // Time structures
+     struct timeval ante;
+ 
++    int queued_frames = 0;
+     // Average time for get_frame and get_image
+     int count = 0;
+     int skipped = 0;
+@@ -895,13 +897,19 @@
+             priv->is_purge = 0;
+         } else {
+             mlt_deque_push_back(priv->queue, frame);
++            if (frame && ++queued_frames <= 2)
++                splice_event("enqueue", mlt_frame_get_position(frame), NULL, NULL);
+         }
+         pthread_cond_broadcast(&priv->queue_cond);
+         pthread_mutex_unlock(&priv->queue_mutex);
+ 
+         mlt_log_timings_begin();
+         // Get the next frame
++        if (queued_frames == 1)
++            splice_event("getBegin", -1, NULL, NULL);
+         frame = mlt_consumer_get_frame(self);
++        if (queued_frames == 1 && frame)
++            splice_event("getEnd", mlt_frame_get_position(frame), NULL, NULL);
+         mlt_log_timings_end(NULL, "mlt_consumer_get_frame");
+ 
+         // If there's no frame, we're probably stopped...
+@@ -918,6 +926,8 @@
+ 
+         // Always process audio
+         if (!audio_off) {
++            if (queued_frames == 1)
++                splice_event("audioBegin", pos, NULL, NULL);
+             samples = mlt_audio_calculate_frame_samples(priv->fps,
+                                                         priv->frequency,
+                                                         priv->aud_counter++);
+@@ -927,6 +937,8 @@
+                                 &priv->frequency,
+                                 &priv->channels,
+                                 &samples);
++            if (queued_frames == 1)
++                splice_event("audioEnd", pos, NULL, NULL);
+         }
+ 
+         // All non-normal playback frames should be shown
+@@ -950,7 +962,11 @@
+                                 "consumer-frame-render",
+                                 mlt_event_data_from_frame(frame));
+                 mlt_log_timings_begin();
++                if (queued_frames == 1)
++                    splice_event("imageBegin", pos, NULL, NULL);
+                 mlt_frame_get_image(frame, &image, &priv->image_format, &width, &height, 0);
++                if (queued_frames == 1)
++                    splice_event("imageEnd", pos, NULL, NULL);
+                 mlt_log_timings_end(NULL, "mlt_frame_get_image");
+             }
+ 
+@@ -1639,6 +1655,8 @@
+             }
+         }
+         frame = mlt_deque_pop_front(priv->queue);
++        if (frame)
++            splice_event("dequeue", mlt_frame_get_position(frame), NULL, NULL);
+         mlt_log_timings_end(NULL, "wait_for_frame_queue");
+         pthread_cond_broadcast(&priv->queue_cond);
+         pthread_mutex_unlock(&priv->queue_mutex);
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -37,6 +37,7 @@
+ #include <framework/mlt_producer.h>
+ #include <framework/mlt_profile.h>
+ #include <framework/mlt_slices.h>
++#include <framework/splice_timing.h>
+ 
+ // ffmpeg Header files
+ #include <libavcodec/avcodec.h>
+@@ -391,6 +392,14 @@
+ static int producer_open(
+     producer_avformat self, mlt_profile profile, const char *URL, int take_lock, int test_open);
+ static int producer_get_frame(mlt_producer producer, mlt_frame_ptr frame, int index);
++
++static int observed_codec_open(producer_avformat self, AVCodecContext *ctx, const AVCodec *codec)
++{
++    splice_event("codecOpenBegin", -1, self, NULL);
++    int result = avcodec_open2(ctx, codec, NULL);
++    splice_event("codecOpenEnd", -1, self, NULL);
++    return result;
++}
+ static int producer_probe(mlt_producer producer);
+ static void producer_avformat_close(producer_avformat);
+ static void producer_close(mlt_producer parent);
+@@ -1173,8 +1182,12 @@
+         mlt_properties_set_int(properties, "seekable", self->seekable);
+         self->dummy_context = format;
+         self->video_format = NULL;
++        splice_event("formatOpenBegin", -1, self, NULL);
+         avformat_open_input(&self->video_format, filename, NULL, NULL);
++        splice_event("formatOpenEnd", -1, self, NULL);
++        splice_event("streamInfoBegin", -1, self, NULL);
+         avformat_find_stream_info(self->video_format, NULL);
++        splice_event("streamInfoEnd", -1, self, NULL);
+         format = self->video_format;
+     }
+     self->video_seekable = self->seekable;
+@@ -1767,10 +1780,12 @@
+ 
+     // Now attempt to open the file or device with filename
+     const int64_t format_begin = startup_begin();
++    splice_event("formatOpenBegin", -1, self, NULL);
+     error = avformat_open_input(&self->video_format, filename, format, &params) < 0;
+     if (error)
+         // If the URL is a network stream URL, then we probably need to open with full URL
+         error = avformat_open_input(&self->video_format, URL, format, &params) < 0;
++    splice_event("formatOpenEnd", -1, self, NULL);
+ 
+     startup_emit(self, "format_open", format_begin, error);
+ 
+@@ -1786,14 +1801,18 @@
+     if (!error && self->video_format) {
+         // Get the stream info
+         const int64_t info_begin = startup_begin();
++        splice_event("streamInfoBegin", -1, self, NULL);
+         error = avformat_find_stream_info(self->video_format, NULL) < 0;
++        splice_event("streamInfoEnd", -1, self, NULL);
+         startup_emit(self, "stream_info", info_begin, error);
+ 
+         // Continue if no error
+         if (!error && self->video_format) {
+             // Find default audio and video streams
+             find_default_streams(self);
++            splice_event("basicInfoBegin", -1, self, NULL);
+             error = get_basic_info(self, profile, filename);
++            splice_event("basicInfoEnd", -1, self, NULL);
+ 
+             // Initialize position info
+             self->first_pts = AV_NOPTS_VALUE;
+@@ -1889,14 +1908,18 @@
+                     if (self->seekable) {
+                         // And open again for our audio context
+                         const int64_t audio_begin = startup_begin();
++                        splice_event("formatOpenBegin", -1, self, NULL);
+                         avformat_open_input(&self->audio_format, filename, NULL, NULL);
++                        splice_event("formatOpenEnd", -1, self, NULL);
+                         apply_properties(self->audio_format, properties, AV_OPT_FLAG_DECODING_PARAM);
+                         if (self->audio_format->iformat && self->audio_format->iformat->priv_class
+                             && self->audio_format->priv_data)
+                             apply_properties(self->audio_format->priv_data,
+                                              properties,
+                                              AV_OPT_FLAG_DECODING_PARAM);
++                        splice_event("streamInfoBegin", -1, self, NULL);
+                         avformat_find_stream_info(self->audio_format, NULL);
++                        splice_event("streamInfoEnd", -1, self, NULL);
+                         startup_emit(self, "audio_format_and_info", audio_begin, 0);
+                     } else {
+                         self->audio_format = self->video_format;
+@@ -2250,7 +2273,7 @@
+ 
+             // If we don't have a codec and we can't initialise it, we can't do much more...
+             pthread_mutex_lock(&self->open_mutex);
+-            if (codec && avcodec_open2(codec_context, codec, NULL) >= 0) {
++            if (codec && observed_codec_open(self, codec_context, codec) >= 0) {
+                 self->audio_streams++;
+                 self->audio_max_stream = i;
+ #if HAVE_FFMPEG_CH_LAYOUT
+@@ -2980,7 +3003,9 @@
+             goto check_stop;
+         }
+ 
++        splice_event("videoReadBegin", -1, self, NULL);
+         int ret = av_read_frame(self->video_format, pkt);
++        splice_event("videoReadEnd", -1, self, NULL);
+ 
+         // don't bother signalling on EAGAIN
+         if (ret != AVERROR(EAGAIN)) {
+@@ -3048,6 +3073,8 @@
+ 
+     // Obtain the frame number of this frame
+     mlt_position position = mlt_frame_original_position(frame);
++    splice_event("videoSource", position, self,
++                 mlt_properties_get(MLT_PRODUCER_PROPERTIES(self->parent), "resource"));
+ 
+     // Get the producer properties
+     mlt_properties properties = MLT_PRODUCER_PROPERTIES(producer);
+@@ -3144,7 +3171,9 @@
+     // Seek if necessary
+     double speed = mlt_producer_get_speed(producer);
+     int preseek = must_decode && self->video_codec->has_b_frames && speed >= 0.0 && speed <= 1.0;
++    splice_event("videoSeekBegin", -1, self, NULL);
+     int paused = seek_video(self, position, req_position, preseek);
++    splice_event("videoSeekEnd", -1, self, NULL);
+ 
+     // Seek might have reopened the file
+     context = self->video_format;
+@@ -3163,6 +3192,7 @@
+         // Duplicate it
+         set_image_size(self, width, height);
+         if ((image_size = allocate_buffer(frame, codec_params, buffer, *format, *width, *height))) {
++            splice_event("videoConvertBegin", -1, self, NULL);
+             convert_image(self,
+                           frame_properties,
+                           self->video_frame,
+@@ -3174,6 +3204,7 @@
+                           &alpha,
+                           dst_colorspace,
+                           dst_full_range);
++            splice_event("videoConvertEnd", -1, self, NULL);
+             got_picture = 1;
+         }
+     } else {
+@@ -3198,6 +3229,7 @@
+                 if (self->pkt.stream_index == self->video_index)
+                     av_packet_unref(&self->pkt);
+                 av_init_packet(&self->pkt);
++                splice_event("videoWaitBegin", -1, self, NULL);
+                 pthread_mutex_lock(&self->packets_mutex);
+                 while (mlt_deque_count(self->vpackets) == 0 && self->packets_thread_ret == 0) {
+                     pthread_cond_wait(&self->packets_cond, &self->packets_mutex);
+@@ -3237,6 +3269,7 @@
+                     self->pkt.data = NULL;
+                 }
+                 pthread_mutex_unlock(&self->packets_mutex);
++                splice_event("videoWaitEnd", -1, self, NULL);
+             }
+ 
+             // We only deal with video from the selected video_index
+@@ -3289,7 +3322,9 @@
+ #endif
+                     if (int_position >= req_position)
+                         self->video_codec->skip_loop_filter = AVDISCARD_NONE;
++                    splice_event("videoSendBegin", -1, self, NULL);
+                     self->video_send_result = avcodec_send_packet(self->video_codec, &self->pkt);
++                    splice_event("videoSendEnd", -1, self, NULL);
+                     mlt_log_debug(MLT_PRODUCER_SERVICE(producer),
+                                   "decoded video packet with size %d => %d\n",
+                                   self->pkt.size,
+@@ -3302,7 +3337,9 @@
+                                         "video avcodec_send_packet failed with %d\n",
+                                         self->video_send_result);
+                     } else {
++                        splice_event("videoReceiveBegin", -1, self, NULL);
+                         int error = avcodec_receive_frame(self->video_codec, self->video_frame);
++                        splice_event("videoReceiveEnd", -1, self, NULL);
+                         if (error < 0) {
+                             if (self->decode_diagnostic.enabled && error != AVERROR(EAGAIN)
+                                 && error != AVERROR_EOF)
+@@ -3504,6 +3541,7 @@
+                 set_image_size(self, width, height);
+                 if ((image_size
+                      = allocate_buffer(frame, codec_params, buffer, *format, *width, *height))) {
++                    splice_event("videoConvertBegin", -1, self, NULL);
+                     convert_image(self,
+                                   frame_properties,
+                                   self->video_frame,
+@@ -3515,6 +3553,7 @@
+                                   &alpha,
+                                   dst_colorspace,
+                                   dst_full_range);
++                    splice_event("videoConvertEnd", -1, self, NULL);
+                     self->current_position = int_position;
+                 } else {
+                     got_picture = 0;
+@@ -3769,13 +3808,13 @@
+         const int64_t codec_begin = startup_begin();
+         // If we don't have a codec and we can't initialise it, we can't do much more...
+         pthread_mutex_lock(&self->open_mutex);
+-        if (codec && avcodec_open2(codec_context, codec, NULL) >= 0) {
++        if (codec && observed_codec_open(self, codec_context, codec) >= 0) {
+             // Switch to the native vp8/vp9 decoder if not yuva420p
+             if (codec_params->format != AV_PIX_FMT_YUVA420P
+                 && !mlt_properties_get(properties, "vcodec")
+                 && (!strcmp(codec->name, "libvpx") || !strcmp(codec->name, "libvpx-vp9"))) {
+                 codec = avcodec_find_decoder(codec_params->codec_id);
+-                if (codec && avcodec_open2(codec_context, codec, NULL) < 0) {
++                if (codec && observed_codec_open(self, codec_context, codec) < 0) {
+                     self->video_index = -1;
+                     pthread_mutex_unlock(&self->open_mutex);
+                     return 0;
+@@ -4405,7 +4444,9 @@
+         self->audio_frame = av_frame_alloc();
+     else
+         av_frame_unref(self->audio_frame);
++    splice_event("audioSendBegin", -1, self, NULL);
+     int error = avcodec_send_packet(codec_context, pkt);
++    splice_event("audioSendEnd", -1, self, NULL);
+     mlt_log_debug(MLT_PRODUCER_SERVICE(self->parent),
+                   "decoded audio packet with size %d => %d\n",
+                   pkt->size,
+@@ -4416,7 +4457,9 @@
+                         error);
+     } else
+         while (!error) {
++            splice_event("audioReceiveBegin", -1, self, NULL);
+             error = avcodec_receive_frame(codec_context, self->audio_frame);
++            splice_event("audioReceiveEnd", -1, self, NULL);
+             if (error) {
+                 if (error != AVERROR(EAGAIN)) {
+                     mlt_log_warning(MLT_PRODUCER_SERVICE(self->parent),
+@@ -4643,6 +4686,8 @@
+ 
+     // Obtain the frame number of this frame
+     mlt_position position = mlt_frame_original_position(frame);
++    splice_event("audioSource", position, self,
++                 mlt_properties_get(MLT_PRODUCER_PROPERTIES(self->parent), "resource"));
+ 
+     const int requested_frequency = *frequency;
+     const int requested_channels = *channels, requested_samples = *samples;
+@@ -4747,7 +4792,9 @@
+     const int coarse_clock = timestamped_pcm && coarse_pcm(self, self->audio_index);
+     if (coarse_clock && (!self->pcm_index || self->pcm_index->stream != self->audio_index))
+         self->audio_expected = POSITION_INVALID;
++    splice_event("audioSeekBegin", -1, self, NULL);
+     paused = seek_audio(self, position, timecode);
++    splice_event("audioSeekEnd", -1, self, NULL);
+     if (audio_seek_cancelled(self)) {
+         self->audio_expected = POSITION_INVALID;
+         pthread_mutex_unlock(&self->audio_mutex);
+@@ -4853,7 +4900,9 @@
+                 av_packet_ref(&pkt, tmp);
+                 av_packet_free(&tmp);
+             } else {
++                splice_event("audioReadBegin", -1, self, NULL);
+                 ret = av_read_frame(context, &pkt);
++                splice_event("audioReadEnd", -1, self, NULL);
+                 if (ret >= 0 && !self->seekable && pkt.stream_index == self->video_index) {
+                     mlt_deque_push_back(self->vpackets, av_packet_clone(&pkt));
+                 } else if (ret == AVERROR(EAGAIN)) {
+@@ -5145,7 +5194,7 @@
+ 
+         // If we don't have a codec and we can't initialise it, we can't do much more...
+         pthread_mutex_lock(&self->open_mutex);
+-        if (codec && avcodec_open2(codec_context, codec, NULL) >= 0) {
++        if (codec && observed_codec_open(self, codec_context, codec) >= 0) {
+             // Now store the codec with its destructor
+             if (self->audio_codec[index])
+                 avcodec_free_context(&self->audio_codec[index]);
+@@ -5363,11 +5412,14 @@
+     // Update timecode on the frame we're creating
+     mlt_frame_set_position(*frame, mlt_producer_position(producer));
+ 
++    const char *resource = mlt_properties_get(MLT_PRODUCER_PROPERTIES(producer), "resource");
++    splice_event("setupBegin", mlt_producer_frame(producer), self, resource);
+     // Set up the video
+     producer_set_up_video(self, *frame);
+ 
+     // Set up the audio
+     producer_set_up_audio(self, *frame);
++    splice_event("setupEnd", mlt_producer_frame(producer), self, NULL);
+ 
+     mlt_properties_set_int(frame_properties,
+                            "format",

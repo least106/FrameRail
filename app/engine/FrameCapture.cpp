@@ -25,6 +25,7 @@ QImage captureImage(const CaptureRequest& request)
         graph=std::make_unique<Graph>();graph->profile.set_width(stream.width);graph->profile.set_height(stream.height);graph->profile.set_display_aspect(stream.width,stream.height);
         graph->root=std::make_unique<Mlt::Producer>(graph->profile,"loader",a.path.toUtf8().constData());require(graph->root->is_valid(),"截图源视频打开失败。");
         graph->root->set("video_index",stream.index);graph->root->set("audio_index",-1);graph->root->Mlt::Properties::clear("vstream");graph->root->Mlt::Properties::clear("astream");graph->root->set("set.test_audio",1);graph->root->set("threads",2);
+        configureVideoColor(*graph->root, stream);
         }
     }else{
         require(request.project.length().value>0&&request.frame.value>=0&&request.frame<request.project.length(),"节目截图位置越界或序列为空。");graph=projectGraph(request.project,false);

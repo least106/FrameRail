@@ -1,0 +1,367 @@
+diff --git a/src/modules/avformat/producer_avformat.c b/src/modules/avformat/producer_avformat.c
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -82,6 +82,18 @@
+ #define IMAGE_ALIGN (1)
+ #define VFR_THRESHOLD \
+     (3) // The minimum number of video frames with differing durations to be considered VFR.
++
++typedef struct {
++    int64_t first, end;
++} pcm_gap;
++
++typedef struct {
++    AVPacket pending;
++    int64_t pending_sample;
++    pcm_gap *gaps; // Only gaps in the current resampling window and its overlap.
++    unsigned int capacity;
++    int count;
++} pcm_window;
+ 
+ // Per-reader sparse PCM sample index. Container timestamps alone may have
+ // only millisecond precision; packet sizes supply exact native sample counts.
+@@ -123,6 +135,8 @@
+     int audio_buffer_size[MAX_AUDIO_STREAMS];
+     uint8_t *decode_buffer[MAX_AUDIO_STREAMS];
+     int audio_used[MAX_AUDIO_STREAMS];
++    int audio_output_index;
++    pcm_window window;
+     int audio_streams;
+     int audio_max_stream;
+     int total_channels;
+@@ -1918,6 +1932,14 @@
+     return error;
+ }
+ 
++static void clear_pcm_window(pcm_window *window)
++{
++    av_packet_unref(&window->pending);
++    av_freep(&window->gaps);
++    window->count = 0;
++    window->capacity = 0;
++}
++
+ static void prepare_reopen(producer_avformat self)
+ {
+     mlt_service_lock(MLT_PRODUCER_SERVICE(self->parent));
+@@ -1935,6 +1957,7 @@
+     free(self->pcm_index);
+     self->pcm_index = NULL;
+     avcodec_free_context(&self->video_codec);
++    clear_pcm_window(&self->window);
+     av_frame_unref(self->video_frame);
+     av_buffer_unref(&self->hwaccel.device_ctx);
+     self->hwaccel.device_ctx = NULL;
+@@ -4000,7 +4023,7 @@
+            && !strcmp(context->iformat->name, "mp3");
+ }
+ 
+-static int coarse_pcm(producer_avformat self, int index)
++static int seekable_pcm(producer_avformat self, int index)
+ {
+     if (index < 0 || index >= MAX_AUDIO_STREAMS || !self->audio_format
+         || index >= self->audio_format->nb_streams || !self->seekable)
+@@ -4009,7 +4032,28 @@
+     const AVCodecDescriptor *desc = avcodec_descriptor_get(stream->codecpar->codec_id);
+     return desc && !strncmp(desc->name, "pcm_", 4)
+            && av_get_exact_bits_per_sample(stream->codecpar->codec_id) > 0
+-           && av_q2d(stream->time_base) * stream->codecpar->sample_rate > 1.0;
++           && stream->codecpar->sample_rate > 0;
++}
++
++static int coarse_pcm(producer_avformat self, int index)
++{
++    if (!seekable_pcm(self, index))
++        return 0;
++    AVStream *stream = self->audio_format->streams[index];
++    return av_q2d(stream->time_base) * stream->codecpar->sample_rate > 1.0;
++}
++
++static int64_t pcm_origin(producer_avformat self, AVStream *stream)
++{
++    const AVRational samples = {1, stream->codecpar->sample_rate};
++    if (self->first_pts != AV_NOPTS_VALUE) {
++        int video = self->video_index >= 0 ? self->video_index : first_video_index(self);
++        AVRational clock = video >= 0 ? self->audio_format->streams[video]->time_base
++                                      : stream->time_base;
++        return av_rescale_q(self->first_pts, clock, samples);
++    }
++    return self->audio_format->start_time == AV_NOPTS_VALUE ? 0
++               : av_rescale_q(self->audio_format->start_time, AV_TIME_BASE_Q, samples);
+ }
+ 
+ static void remember_pcm(pcm_seek_index *idx, const AVPacket *pkt, int64_t sample)
+@@ -4033,7 +4077,8 @@
+     pcm_seek_index *idx = self->pcm_index;
+     AVStream *stream = self->audio_format->streams[pkt->stream_index];
+     const int samples = av_get_audio_frame_duration2(stream->codecpar, pkt->size);
+-    if (!idx || idx->stream != pkt->stream_index || samples <= 0)
++    if (!idx || idx->stream != pkt->stream_index || samples <= 0
++        || (!idx->valid && pkt->pts == AV_NOPTS_VALUE))
+         return AV_NOPTS_VALUE;
+     const int64_t stamp = av_rescale_q(pkt->pts, stream->time_base,
+                                      (AVRational){1, stream->codecpar->sample_rate});
+@@ -4073,9 +4118,7 @@
+         idx->spacing = stream->codecpar->sample_rate;
+     }
+     const int rate = stream->codecpar->sample_rate;
+-    const double origin = context->start_time == AV_NOPTS_VALUE ? 0
+-                          : (double) context->start_time / AV_TIME_BASE;
+-    const int64_t target = llrint((timecode + origin) * rate);
++    const int64_t target = llrint(timecode * rate) + pcm_origin(self, stream);
+     int anchor = -1;
+     for (int i = 0; i < idx->count && idx->anchors[i].sample <= target; ++i)
+         anchor = i;
+@@ -4173,6 +4216,7 @@
+                 timestamp = av_rescale_q(timestamp, AV_TIME_BASE_Q,
+                                          context->streams[seek_index]->time_base);
+             }
++            clear_pcm_window(&self->window);
+             AVPacket *queued;
+             while ((queued = mlt_deque_pop_front(self->apackets))) av_packet_free(&queued);
+             int seek_result = coarse_pcm(self, self->audio_index)
+@@ -4238,12 +4282,70 @@
+     }
+ }
+ 
++// Store native silence only as far as this request needs. The next packet
++// stays owned by this reader until a window reaches its presentation time.
++static int pad_pcm_gap(producer_avformat self, int index, int64_t cursor, int count, int resample)
++{
++    AVCodecContext *codec = self->audio_codec[index];
++#if HAVE_FFMPEG_CH_LAYOUT
++    const int channels = codec->ch_layout.nb_channels;
++#else
++    const int channels = codec->channels;
++#endif
++    const int stride = channels * sample_bytes(codec);
++    const int used = self->audio_used[index];
++    if (stride <= 0 || count > INT_MAX / stride - used)
++        return AVERROR_INVALIDDATA;
++    const int needed = (used + count) * stride;
++    if (needed > self->audio_buffer_size[index]) {
++        uint8_t *buf = mlt_pool_realloc(self->audio_buffer[index], needed);
++        if (!buf) return AVERROR(ENOMEM);
++        self->audio_buffer[index] = buf;
++        self->audio_buffer_size[index] = needed;
++    }
++    if (resample) {
++        pcm_window *w = &self->window;
++        if (w->count && w->gaps[w->count - 1].end == cursor) {
++            w->gaps[w->count - 1].end += count;
++        } else {
++            pcm_gap *gaps = av_fast_realloc(w->gaps, &w->capacity, (w->count + 1) * sizeof(pcm_gap));
++            if (!gaps) return AVERROR(ENOMEM);
++            w->gaps = gaps;
++            w->gaps[w->count++] = (pcm_gap){cursor, cursor + count};
++        }
++    }
++    memset(self->audio_buffer[index] + used * stride,
++           av_get_packed_sample_fmt(codec->sample_fmt) == AV_SAMPLE_FMT_U8 ? 0x80 : 0,
++           (size_t) count * stride);
++    self->audio_used[index] += count;
++    return 0;
++}
++
++// A sample belongs to a gap if its presentation time is in [first, end).
++// Suppress SWR ringing only there, preserving both adjacent waveforms.
++static void silence_resampled_gaps(pcm_window *w, float *out, int64_t first, int count,
++                                   int channels, int native_rate, int output_rate)
++{
++    int keep = 0;
++    for (int i = 0; i < w->count; ++i) {
++        const int64_t lo = av_rescale_rnd(w->gaps[i].first, output_rate, native_rate, AV_ROUND_UP);
++        const int64_t hi = av_rescale_rnd(w->gaps[i].end, output_rate, native_rate, AV_ROUND_UP);
++        const int64_t begin = FFMAX(lo, first), end = FFMIN(hi, first + count);
++        if (end > begin)
++            memset(out + (begin - first) * channels, 0, (end - begin) * channels * sizeof(float));
++        if (hi > first + count)
++            w->gaps[keep++] = w->gaps[i];
++    }
++    w->count = keep;
++}
++
+ static int decode_audio(producer_avformat self,
+                         int *ignore,
+                         const AVPacket *pkt,
+                         int samples,
+                         double timecode,
+-                        double fps)
++                        double fps,
++                        int64_t pcm_skip)
+ {
+     // Fetch the audio_format
+     AVFormatContext *context = self->audio_format;
+@@ -4266,8 +4368,6 @@
+     AVStream *stream = context->streams[index];
+     const int raw_mp3 = is_raw_mp3(context, index);
+     int64_t mp3_sample = AV_NOPTS_VALUE;
+-    int64_t exact_sample = self->pcm_index && self->pcm_index->valid
+-                               && coarse_pcm(self, index) ? pcm_packet_sample(self, pkt) : AV_NOPTS_VALUE;
+     int ret = 0;
+     int discarded = 1;
+     int sizeof_sample = sample_bytes(codec_context);
+@@ -4348,6 +4448,20 @@
+             }
+         }
+ 
++    if (pcm_skip >= 0) {
++        const int added = audio_used - audio_used_at_start;
++        const int skip = (int) FFMIN(pcm_skip, added);
++        if (skip && added > skip) {
++            const int stride = channels * sizeof_sample;
++            uint8_t *start = audio_buffer + (size_t) audio_used_at_start * stride;
++            memmove(start, start + (size_t) skip * stride, (size_t) (added - skip) * stride);
++        }
++        self->audio_used[index] = audio_used - skip;
++        if (!discarded && self->video_index == -1 && self->last_position == POSITION_INITIAL)
++            self->last_position = llrint(timecode * fps);
++        return ret;
++    }
++
+     // Handle ignore
+     if (*ignore > 0 && audio_used) {
+         int n = FFMIN(audio_used, *ignore);
+@@ -4380,11 +4494,6 @@
+         double buffer_time = timebase * pts;
+         if (mp3_sample != AV_NOPTS_VALUE) {
+             buffer_time = (double) (mp3_sample - audio_used_at_start) / codec_context->sample_rate;
+-        } else if (exact_sample != AV_NOPTS_VALUE) {
+-            // Apply the same timeline origin without quantizing buffer samples
+-            // back into the container's coarse clock.
+-            buffer_time = (double) (exact_sample - audio_used_at_start) / codec_context->sample_rate
+-                          - timebase * (pkt->pts - pts - pts_offset);
+         }
+         int64_t int_position = llrint(buffer_time * fps);
+         int64_t req_position = llrint(timecode * fps);
+@@ -4410,7 +4519,7 @@
+                 // down to a container tick (e.g. Matroska milliseconds) loses
+                 // up to one tick before conversion to audio samples.
+                 // Keep the existing packet timestamp uncertainty margin.
+-                int sample_error_margin = exact_sample == AV_NOPTS_VALUE && mp3_sample == AV_NOPTS_VALUE
++                int sample_error_margin = mp3_sample == AV_NOPTS_VALUE
+                                               ? ceil(timebase * codec_context->sample_rate) : 0;
+                 int sample_delta = lrint((timecode - buffer_time) * codec_context->sample_rate);
+                 if (sample_delta > sample_error_margin) {
+@@ -4508,11 +4617,13 @@
+     const int requested_frequency = *frequency;
+     const int requested_channels = *channels, requested_samples = *samples;
+     const mlt_audio_format requested_format = *format;
+-    if (self->audio_output_frequency && self->audio_output_frequency != requested_frequency) {
++    if (self->audio_output_frequency && (self->audio_output_frequency != requested_frequency
++                                        || self->audio_output_index != self->audio_index)) {
+         mlt_cache_close(self->audio_cache);
+         self->audio_cache = NULL;
+         self->audio_expected = POSITION_INVALID;
+     }
++    self->audio_output_index = self->audio_index;
+     self->audio_output_frequency = requested_frequency;
+ 
+     int paused = position + 1 == self->audio_expected
+@@ -4553,9 +4664,11 @@
+ 
+     int resample = 0, window_samples = 0, window_hop = 0, output_offset = 0;
+     int output_samples = 0;
++    int64_t native_start = 0;
+     if (self->audio_index >= 0 && self->audio_index < MAX_AUDIO_STREAMS
+         && self->audio_codec[self->audio_index] && requested_frequency > 0 && self->seekable) {
+         const int native_rate = self->audio_codec[self->audio_index]->sample_rate;
++        native_start = mlt_audio_calculate_samples_to_position(fps, native_rate, position);
+         if (native_rate > 0 && native_rate != requested_frequency) {
+             // Align to the conversion's rational phase and include at least 64
+             // native samples of support at either end (default SWR filter: 32).
+@@ -4571,6 +4684,7 @@
+             output_samples = mlt_audio_calculate_frame_samples(fps, requested_frequency, position);
+             output_offset = mlt_audio_calculate_samples_to_position(fps, requested_frequency, position)
+                             - start / period * (requested_frequency / av_gcd(native_rate, requested_frequency));
++            native_start = start;
+             real_timecode = (double) start / native_rate;
+             resample = 1;
+         }
+@@ -4581,6 +4695,10 @@
+ 
+     // Flag for paused (silence)
+     double timecode = real_timecode - 0.25;
++    const int timestamped_pcm = seekable_pcm(self, self->audio_index);
++    const int coarse_clock = timestamped_pcm && coarse_pcm(self, self->audio_index);
++    if (coarse_clock && (!self->pcm_index || self->pcm_index->stream != self->audio_index))
++        self->audio_expected = POSITION_INVALID;
+     paused = seek_audio(self, position, timecode);
+     if (audio_seek_cancelled(self)) {
+         self->audio_expected = POSITION_INVALID;
+@@ -4677,9 +4795,12 @@
+ 
+             if (audio_seek_cancelled(self)) break;
+ 
+-            // Read a packet
++            int64_t packet_sample = AV_NOPTS_VALUE;
+             pthread_mutex_lock(&self->packets_mutex);
+-            if (mlt_deque_count(self->apackets)) {
++            if (self->window.pending.data) {
++                packet_sample = self->window.pending_sample;
++                av_packet_move_ref(&pkt, &self->window.pending);
++            } else if (mlt_deque_count(self->apackets)) {
+                 AVPacket *tmp = (AVPacket *) mlt_deque_pop_front(self->apackets);
+                 av_packet_ref(&pkt, tmp);
+                 av_packet_free(&tmp);
+@@ -4721,7 +4842,40 @@
+                 && (index == self->audio_index
+                     || (self->audio_index == INT_MAX
+                         && context->streams[index]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO))) {
+-                ret = decode_audio(self, &ignore[index], &pkt, *samples, real_timecode, fps);
++                int64_t skip = -1;
++                if (timestamped_pcm && index == self->audio_index) {
++                    AVStream *stream = context->streams[index];
++                    if (packet_sample == AV_NOPTS_VALUE) {
++                        if (coarse_clock)
++                            packet_sample = pcm_packet_sample(self, &pkt);
++                        else if (pkt.pts != AV_NOPTS_VALUE)
++                            packet_sample = av_rescale_q(pkt.pts, stream->time_base,
++                                                        (AVRational){1, stream->codecpar->sample_rate});
++                        if (packet_sample != AV_NOPTS_VALUE)
++                            packet_sample -= pcm_origin(self, stream);
++                    }
++                    if (packet_sample != AV_NOPTS_VALUE) {
++                        int64_t cursor = native_start + self->audio_used[index];
++                        if (packet_sample > cursor) {
++                            int pad = (int) FFMIN(packet_sample - cursor, *samples - self->audio_used[index]);
++                            ret = pad_pcm_gap(self, index, cursor, pad, resample);
++                            if (ret < 0) {
++                                av_packet_unref(&pkt);
++                                self->audio_expected = POSITION_INVALID;
++                                pthread_mutex_unlock(&self->audio_mutex);
++                                return 1;
++                            }
++                            cursor += pad;
++                            if (self->audio_used[index] == *samples) {
++                                self->window.pending_sample = packet_sample;
++                                av_packet_move_ref(&self->window.pending, &pkt);
++                                break;
++                            }
++                        }
++                        skip = FFMAX(0, cursor - packet_sample);
++                    }
++                }
++                ret = decode_audio(self, &ignore[index], &pkt, *samples, real_timecode, fps, skip);
+             }
+ 
+             if (self->seekable || index != self->video_index)
+@@ -4798,6 +4952,10 @@
+                 pthread_mutex_unlock(&self->audio_mutex);
+                 return 1;
+             }
++            if (self->window.count)
++                silence_resampled_gaps(&self->window, *buffer,
++                    mlt_audio_calculate_samples_to_position(fps, *frequency, position),
++                    *samples, *channels, self->audio_codec[index]->sample_rate, *frequency);
+             // Retain overlap for the next sequential frame; seeking clears it.
+             int consumed = FFMIN(window_hop, self->audio_used[index]);
+             self->audio_used[index] -= consumed;
+@@ -5267,6 +5425,7 @@
+     free(self->pcm_index);
+     self->pcm_index = NULL;
+     avcodec_free_context(&self->video_codec);
++    clear_pcm_window(&self->window);
+     // Close the file
+     if (self->is_thread_init) {
+         pthread_mutex_lock(&self->packets_mutex);

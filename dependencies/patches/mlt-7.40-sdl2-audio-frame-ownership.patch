@@ -1,0 +1,44 @@
+diff --git a/src/modules/sdl2/consumer_sdl2_audio.c b/src/modules/sdl2/consumer_sdl2_audio.c
+--- a/src/modules/sdl2/consumer_sdl2_audio.c
++++ b/src/modules/sdl2/consumer_sdl2_audio.c
+@@ -532,8 +532,12 @@
+         mlt_frame_close(next);
+         next = NULL;
+     }
+-    while (mlt_deque_count(self->queue) > 0) {
++    for (;;) {
++        pthread_mutex_lock(&self->video_mutex);
+         next = mlt_deque_pop_front(self->queue);
++        pthread_mutex_unlock(&self->video_mutex);
++        if (!next)
++            break;
+         consumer_play_video(self, next);
+         mlt_frame_close(next);
+         next = NULL;
+@@ -611,15 +615,19 @@
+                 nanosleep(&tm, NULL);
+ 
+             // Push this frame to the back of the queue
+-            if (self->running && speed) {
++            if (speed) {
+                 pthread_mutex_lock(&self->video_mutex);
+-                if (self->is_purge && speed == 1.0) {
+-                    mlt_frame_close(frame);
++                if (self->running) {
++                    if (self->is_purge && speed == 1.0) {
++                        mlt_frame_close(frame);
++                        self->is_purge = 0;
++                    } else {
++                        mlt_deque_push_back(self->queue, frame);
++                        pthread_cond_broadcast(&self->video_cond);
++                    }
++                    // Release local ownership. Shutdown drains the queue and
++                    // separately displays only a frame that was never queued.
+                     frame = NULL;
+-                    self->is_purge = 0;
+-                } else {
+-                    mlt_deque_push_back(self->queue, frame);
+-                    pthread_cond_broadcast(&self->video_cond);
+                 }
+                 pthread_mutex_unlock(&self->video_mutex);
+ 

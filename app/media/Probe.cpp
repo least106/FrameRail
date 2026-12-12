@@ -39,10 +39,15 @@ Asset parseProbe(const QByteArray& data, const QString& path)
         stream.colorSpace=s["color_space"].toString(); stream.transfer=s["color_transfer"].toString(); stream.primaries=s["color_primaries"].toString();
         stream.rate=s["r_frame_rate"].toString(); stream.averageRate=s["avg_frame_rate"].toString(); stream.sourceTimebase=s["time_base"].toString();
         if(stream.video) {
-            require(stream.pixelFormat=="yuv420p" && (stream.transfer=="bt709" || stream.transfer.isEmpty())
-                && (stream.colorSpace=="bt709" || stream.colorSpace.isEmpty()) && (stream.primaries=="bt709" || stream.primaries.isEmpty()),
-                "当前原型仅支持 8-bit yuv420p SDR BT.709；HDR/10-bit/其他色彩需要后续验证，未执行转换。");
-            require(s["color_range"].toString()!="pc", "当前原型尚未验证全范围输入，请勿将其按有限范围转换。");
+            stream.colorRange = s["color_range"].toString();
+            const bool full = *stream.colorRange == "pc";
+            require(stream.colorRange->isEmpty() || *stream.colorRange == "tv" || full, "未支持的视频色彩范围。");
+            require((stream.pixelFormat == "yuv420p" || (full && stream.pixelFormat == "yuvj420p"))
+                    && stream.hasSupportedColorTags(), "仅支持 8-bit 4:2:0 SDR 视频及已验证的矩阵、原色、传递特性组合。");
+            if (stream.needsColorConversion()) {
+                require(!stream.colorRange->isEmpty(), "转换源色彩需要明确的有限或全范围标记。");
+                require(stream.width % 2 == 0 && stream.height % 2 == 0, "视频色彩转换要求素材宽高均为偶数。");
+            }
             require(s["field_order"].toString()=="progressive" || s["field_order"].toString().isEmpty(),"原型尚未支持交错素材。");
             require(s["sample_aspect_ratio"].toString("1:1")=="1:1", "原型尚未验证非方形像素。");
             require(tags["rotate"].toString().toDouble()==0,"原型尚未支持旋转元数据。");
@@ -76,15 +81,15 @@ Probe::~Probe()
     deadline_.stop();process_.disconnect(this);
     if(process_.state()!=QProcess::NotRunning){process_.kill();process_.waitForFinished(1000);}
 }
-void Probe::start()
+void Probe::start(Purpose purpose)
 {
     if(previewTimingEnabled())startedNs_=previewClockNs();
     if(isStillImagePath(path_)) {
         require(!imageJob_,"图片探测不能重复启动。");imageJob_=std::make_shared<ImageJob>();
         const auto job=imageJob_;const auto path=path_;const QPointer<Probe> guard(this);
-        QThreadPool::globalInstance()->start([job,path,guard]{
+        QThreadPool::globalInstance()->start([job,path,guard,purpose]{
             Asset asset;QString error;
-            try {asset=probeStillImage(path,&job->cancelled);}catch(const std::exception& e){error=QString::fromUtf8(e.what());}
+            try {asset=probeStillImage(path,&job->cancelled,purpose==Purpose::Relocate);}catch(const std::exception& e){error=QString::fromUtf8(e.what());}
             job->running.store(false);
             if(job->cancelled.load())return;
             QMetaObject::invokeMethod(QCoreApplication::instance(),[guard,job,asset=std::move(asset),error]{

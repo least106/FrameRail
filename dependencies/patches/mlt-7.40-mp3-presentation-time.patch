@@ -1,0 +1,94 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -3993,6 +3993,13 @@
+     return callback && callback(opaque);
+ }
+ 
++static int is_raw_mp3(AVFormatContext *context, int index)
++{
++    return context && index >= 0 && index < (int) context->nb_streams
++           && context->streams[index]->codecpar->codec_id == AV_CODEC_ID_MP3
++           && !strcmp(context->iformat->name, "mp3");
++}
++
+ static int coarse_pcm(producer_avformat self, int index)
+ {
+     if (index < 0 || index >= MAX_AUDIO_STREAMS || !self->audio_format
+@@ -4148,7 +4155,19 @@
+             // For negative preroll, the default video stream clamps to time zero
+             // and can omit AAC priming: seek the selected audio stream instead.
+             int seek_index = -1;
+-            if (timecode < 0 && self->audio_index >= 0
++            if (is_raw_mp3(context, self->audio_index)) {
++                seek_index = self->audio_index;
++                AVStream *stream = context->streams[seek_index];
++                // Packet zero carries the gapless skip, which can span multiple
++                // MPEG audio frames. stream->start_time is the first audible sample.
++                timestamp = 0;
++                if (timecode > 0) {
++                    timestamp = av_rescale_q(llrint(timecode * AV_TIME_BASE),
++                                             AV_TIME_BASE_Q, stream->time_base);
++                    if (stream->start_time != AV_NOPTS_VALUE)
++                        timestamp += stream->start_time;
++                }
++            } else if (timecode < 0 && self->audio_index >= 0
+                 && self->audio_index < (int) context->nb_streams) {
+                 seek_index = self->audio_index;
+                 timestamp = av_rescale_q(timestamp, AV_TIME_BASE_Q,
+@@ -4244,6 +4263,9 @@
+ #endif
+     int audio_used = self->audio_used[index];
+     int audio_used_at_start = audio_used;
++    AVStream *stream = context->streams[index];
++    const int raw_mp3 = is_raw_mp3(context, index);
++    int64_t mp3_sample = AV_NOPTS_VALUE;
+     int64_t exact_sample = self->pcm_index && self->pcm_index->valid
+                                && coarse_pcm(self, index) ? pcm_packet_sample(self, pkt) : AV_NOPTS_VALUE;
+     int ret = 0;
+@@ -4274,6 +4296,14 @@
+                                     error);
+                 }
+             } else {
++                if (raw_mp3 && discarded && self->audio_frame->pts != AV_NOPTS_VALUE
++                    && stream->start_time != AV_NOPTS_VALUE) {
++                    // FFmpeg has already removed encoder delay from this frame.
++                    // Its adjusted PTS timestamps the first sample actually appended.
++                    mp3_sample = av_rescale_q(self->audio_frame->pts - stream->start_time,
++                                              stream->time_base,
++                                              (AVRational){1, codec_context->sample_rate});
++                }
+                 // Figure out how many samples will be needed after resampling
+                 int convert_samples = self->audio_frame->nb_samples;
+ #if HAVE_FFMPEG_CH_LAYOUT
+@@ -4348,7 +4378,9 @@
+                                 AV_TIME_BASE_Q,
+                                 context->streams[index]->time_base);
+         double buffer_time = timebase * pts;
+-        if (exact_sample != AV_NOPTS_VALUE) {
++        if (mp3_sample != AV_NOPTS_VALUE) {
++            buffer_time = (double) (mp3_sample - audio_used_at_start) / codec_context->sample_rate;
++        } else if (exact_sample != AV_NOPTS_VALUE) {
+             // Apply the same timeline origin without quantizing buffer samples
+             // back into the container's coarse clock.
+             buffer_time = (double) (exact_sample - audio_used_at_start) / codec_context->sample_rate
+@@ -4378,7 +4410,8 @@
+                 // down to a container tick (e.g. Matroska milliseconds) loses
+                 // up to one tick before conversion to audio samples.
+                 // Keep the existing packet timestamp uncertainty margin.
+-                int sample_error_margin = exact_sample == AV_NOPTS_VALUE ? ceil(timebase * codec_context->sample_rate) : 0;
++                int sample_error_margin = exact_sample == AV_NOPTS_VALUE && mp3_sample == AV_NOPTS_VALUE
++                                              ? ceil(timebase * codec_context->sample_rate) : 0;
+                 int sample_delta = lrint((timecode - buffer_time) * codec_context->sample_rate);
+                 if (sample_delta > sample_error_margin) {
+                     *ignore = sample_delta;
+@@ -4899,6 +4932,10 @@
+             return 0;
+         }
+ 
++        // The decoder uses the packet clock to advance PTS past skipped samples.
++        if (is_raw_mp3(self->audio_format, index))
++            codec_context->pkt_timebase = stream->time_base;
++
+         // If we don't have a codec and we can't initialise it, we can't do much more...
+         pthread_mutex_lock(&self->open_mutex);
+         if (codec && avcodec_open2(codec_context, codec, NULL) >= 0) {

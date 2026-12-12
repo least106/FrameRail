@@ -1,4 +1,5 @@
 #include "Editor.h"
+#include "ThemeUpdates.h"
 #include "CheckBox.h"
 #include "NumberBox.h"
 #include <QScrollArea>
@@ -44,11 +45,18 @@ void VideoSurface::paintEvent(QPaintEvent*)
     QSize size=image_.size();size.scale(this->size(),Qt::KeepAspectRatio);QRect area(QPoint((width()-size.width())/2,(height()-size.height())/2),size);
     p.setRenderHint(QPainter::SmoothPixmapTransform);p.drawImage(area,image_);
     if(!pending_.isEmpty()){p.fillRect(QRect(0,0,width(),32),QColor(20,27,38,220));p.setPen(QColor("#f1cf74"));p.drawText(QRect(12,0,width()-24,32),Qt::AlignVCenter,pending_);}
-    p.end();presentedPosition_=position_;targetAwaitingPaint_=false;const int paintedPosition=position_;const auto paintedVersion=version_,paintedSerial=serial_;emit presented(paintedPosition,true);emit framePresented(paintedPosition,paintedVersion,paintedSerial);
+    p.end();presentedPosition_=position_;presentedSerial_=serial_;targetAwaitingPaint_=false;const int paintedPosition=position_;const auto paintedVersion=version_,paintedSerial=serial_;emit presented(paintedPosition,true);emit framePresented(paintedPosition,paintedVersion,paintedSerial);
 }
 Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
 {
+    installThemeUpdates();
     new HoverTip(this);
+    mediaChangeTimer_.setSingleShot(true);
+    mediaChangeTimer_.setInterval(150);
+    connect(&mediaWatcher_, &MediaFileWatcher::changed, this, [this]{ mediaChangeTimer_.start(); });
+    connect(&mediaChangeTimer_, &QTimer::timeout, this, [this] {
+        if (!closing_) rebuild();
+    });
     noticeTimer_.setSingleShot(true);connect(&noticeTimer_,&QTimer::timeout,this,[this]{notice_->clear();notice_->setToolTip({});});
     setWindowTitle("LocalCut · 一阶段原型");resize(1440,900);setAcceptDrops(true);
     setStyleSheet("QMainWindow,QWidget{background:#1b212b;color:#dce5ef;font-family:'Microsoft YaHei UI';font-size:9pt;}"
@@ -258,12 +266,27 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
     notice_=new QLabel;notice_->setObjectName("operationNotice");notice_->setWordWrap(true);statusBar()->addWidget(notice_,1);
     action(file,"取消当前帧截图",{},[this]{capture_.cancel();});
     connect(&capture_,&FrameCapture::done,this,[this](QString path,QString error,QString label,int frame,double ms){if(captureEpoch_==projectEpoch_){report(error.isEmpty()?QString("%1 · 第 %2 帧截图已保存：%3").arg(label).arg(frame).arg(path):error);emit frameCaptured(path,error,label,frame,ms);}syncCapture();});
+    // A delayed timer must not delay fresh video. After each actual paint,
+    // drain the next queued image outside paintEvent, one at a time.
+    connect(&preview_, &Preview::displayReady, this, &Editor::takePreviewFrame, Qt::QueuedConnection);
+    connect(monitor_, &VideoSurface::framePresented, this, &Editor::takePreviewFrame, Qt::QueuedConnection);
+    timer_.setObjectName("previewPoll");
     connectDirectEditing();connect(&timer_,&QTimer::timeout,this,&Editor::tick);timer_.start(16);refresh(false);
 }
 void Editor::report(const QString& text,bool persistent){qInfo().noquote()<<text;noticeTimer_.stop();notice_->setText(text);notice_->setToolTip(text);if(!persistent)noticeTimer_.start(1800);}
+bool Editor::applyEdit(const std::function<void(Project&)>& edit)
+{
+    const auto before=history_.project;
+    const bool applied=history_.apply([&](auto& candidate){
+        edit(candidate);
+        if(before.regions(rangeTarget_)!=candidate.regions(rangeTarget_))candidate.range.reset();
+    });
+    if(applied)changed(before);
+    return applied;
+}
 void Editor::command(const std::function<void(Project&)>& edit)
 {
-    try{const auto before=history_.project;if(history_.apply([&](auto& p){edit(p);if(before.regions(rangeTarget_)!=p.regions(rangeTarget_))p.range.reset();}))changed(before);}catch(const std::exception& e){report(QString::fromUtf8(e.what()));syncTrack();}
+    try{applyEdit(edit);}catch(const std::exception& e){report(QString::fromUtf8(e.what()));syncTrack();}
 }
 void Editor::changed(const Project& before)
 {
@@ -288,7 +311,7 @@ void Editor::changed(const Project& before)
     if(media&&source_){sourcePositions_[currentAsset_]=position_;source_=false;position_=programPosition_;playing_=false;refresh();return;}
     refresh(false);
     if(!media)return;
-    if(before.sameRender(after,true)){const auto p=after;const bool half=half_;preview_.updateAudio(p,[p,half]{return projectGraph(p,half);},position_,playing_);monitor_->pending("正在更新声音…");}
+    if(before.sameRender(after,true)){const auto p=after;const bool half=half_;preview_.updateAudio(p,[p,half]{return projectPreviewGraph(p,half);},position_,playing_);monitor_->pending("正在更新声音…");}
     else rebuild();
 }
 void Editor::monitorMode(bool source)
@@ -402,13 +425,31 @@ void Editor::refresh(bool build)
     setWindowTitle(QString("%1LocalCut · %2").arg(dirty_?"* ":"").arg(projectFile_.isEmpty()?"未命名工程":QFileInfo(projectFile_).fileName()));
     if(build)rebuild();
 }
+void Editor::watchPreviewMedia()
+{
+    const auto& project = history_.project;
+    QSet<AssetId> assetIds;
+    if (source_) {
+        assetIds.insert(currentAsset_);
+    } else {
+        for (const auto& clip : project.clips)
+            if (project.isVideo(clip.track)) assetIds.insert(clip.asset);
+    }
+    QSet<QString> paths;
+    for (const auto& asset : project.assets)
+        if (assetIds.contains(asset.id) && asset.videoIndex() >= 0) paths.insert(asset.path);
+    mediaWatcher_.setPaths(paths);
+}
+
 void Editor::rebuild()
 {
+    mediaChangeTimer_.stop();
     syncSelectionControls();syncSourceTransport();
     // This is called directly by Qt signals (stream, source, quality, history).
     // Model preparation errors must not escape into Qt's event loop or leave
     // the previous source playing under a new selection.
     try {
+        watchPreviewMedia();
         const auto p=history_.project;const bool half=half_;
         if(source_){
             const auto a=p.asset(currentAsset_);const int audio=selectedAudio_.value(a.id,a.audioIndex());
@@ -422,13 +463,15 @@ void Editor::rebuild()
             }else{
                 Project source;source.assets.push_back(a);
                 source.insert(a.id,{0},a.videoIndex()>=0?Track::Video:Track::Original,audio);source.validate();
-                preview_.setGraph([source,half]{return projectGraph(source,half);},position_,playing_);
+                if(singleSourcePreviewEnabled())
+                    preview_.setGraph([a,audio,half]{return sourcePreviewGraph(a,audio,half);},position_,playing_);
+                else preview_.setGraph([source,half]{return projectPreviewGraph(source,half);},position_,playing_);
             }
         }else{
             position_=std::clamp(position_,0,std::max(0,p.length().value-1));programPosition_=position_;
             monitorTitle_->setText("节目监视器");monitorTitle_->setToolTip("编辑后的时间线合成结果");
             if(p.length().value==0){stopPreview("节目时间线为空。\n导入素材并放入时间线后可预览。");return;}
-            preview_.setGraph([p,half]{return projectGraph(p,half);},position_,playing_);
+            preview_.setGraph([p,half]{return projectPreviewGraph(p,half);},position_,playing_);
         }
         previewAvailable_=true;
         monitor_->pending(sourceIsImage()?QString("正在显示图片…"):QString("更新中 · 第 %1 帧").arg(position_));
@@ -451,8 +494,25 @@ void Editor::stopPreview(const QString& message)
 void Editor::tick()
 {
     if(closing_){if(preview_.finished()&&!export_.running()&&!capture_.running()){bool pending=false;for(auto* job:findChildren<Probe*>())pending|=job->running();if(!pending)close();}return;}
-    syncCapture();const auto f=preview_.latest();if(!f.error.isEmpty()){stopPreview("预览失败："+f.error);report(f.error);return;}
-    if(f.image.isNull()||f.serial==frameSerial_)return;frameSerial_=f.serial;position_=f.position;lastPreviewTiming_=f.timing;if(lastPreviewTiming_.request)lastPreviewTiming_.uiTaken=previewClockNs();monitor_->frame(f.image,f.position,f.version,f.serial);
+    syncCapture();
+    takePreviewFrame();
+}
+void Editor::takePreviewFrame()
+{
+    if (closing_) return;
+    // QWidget::update() can coalesce consecutive requests. Leave the image
+    // in place until painted, but never hold up a new seek or hidden window.
+    const bool visible = monitor_->isVisible() && !isMinimized() && monitor_->updatesEnabled();
+    const bool awaiting = visible && monitor_->awaitingPaint(preview_.requestVersion());
+    const auto f = visible && !awaiting ? preview_.nextForDisplay(frameSerial_) : preview_.latest();
+    if(!f.error.isEmpty()){stopPreview("预览失败："+f.error);report(f.error);return;}
+    if (awaiting || f.image.isNull() || f.serial == frameSerial_) return;
+    frameSerial_ = f.serial;
+    position_ = f.position;
+    lastPreviewTiming_ = f.timing;
+    if (lastPreviewTiming_.request) lastPreviewTiming_.uiTaken = previewClockNs();
+    emit frameTaken(f.position,f.version,f.serial);
+    monitor_->frame(f.image,f.position,f.version,f.serial);
     if(!source_){programPosition_=position_;timeline_->setPosition(position_,playing_);}else sourcePositions_[currentAsset_]=position_;
     if(sourceIsImage()){const auto& info=*history_.project.asset(currentAsset_).image;positionLabel_->setText(QString("静态图片 · %1×%2").arg(info.width).arg(info.height));return;}
     positionLabel_->setText(QString("%1:%2:%3  ·  第 %4 / %5 帧").arg(position_/1800,2,10,QChar('0')).arg(position_/30%60,2,10,QChar('0')).arg(position_%30,2,10,QChar('0')).arg(position_).arg(f.length));
@@ -501,7 +561,16 @@ void Editor::syncAssetDetails()
     }
     audio_->addItem("不使用原声",-1);
     QString description=QString("%1\n%2 秒\n").arg(QFileInfo(a->path).fileName()).arg(double(a->duration.ticks)/timebase,0,'f',2);
-    for(const auto& stream:a->streams){if(stream.video)description+=QString("%1×%2 · %3 fps\n%4 · %5 · %6\n").arg(stream.width).arg(stream.height).arg(stream.averageRate).arg(stream.codec).arg(stream.pixelFormat).arg(stream.transfer.isEmpty()?"色彩未标记，按 SDR BT.709":stream.transfer);
+    for(const auto& stream:a->streams){if(stream.video){
+            const auto tag=[](const QString& value){return value.isEmpty()?QStringLiteral("未标记"):value;};
+            const QString color=stream.colorSpace.isEmpty()&&stream.primaries.isEmpty()&&stream.transfer.isEmpty()
+                ? QStringLiteral("色彩未标记，按 SDR BT.709")
+                : QString("矩阵 %1 · 原色 %2 · 传递 %3").arg(tag(stream.colorSpace),tag(stream.primaries),tag(stream.transfer));
+            const auto range = stream.colorRange == QStringLiteral("pc") ? QStringLiteral("全范围")
+                : stream.colorRange == QStringLiteral("tv") ? QStringLiteral("有限范围")
+                : stream.colorRange ? QStringLiteral("范围未标记") : QStringLiteral("旧工程未记录范围");
+            description+=QString("%1×%2 · %3 fps\n%4 · %5 · %6 · %7\n").arg(stream.width).arg(stream.height).arg(stream.averageRate).arg(stream.codec).arg(stream.pixelFormat).arg(color,range);
+        }
         else audio_->addItem(QString("流 %1 · %2 %3 · %4 · %5 Hz").arg(stream.index).arg(stream.language,stream.name,stream.layout).arg(stream.sampleRate),stream.index);}
     const int choice=selectedAudio_.value(a->id,a->audioIndex());const int row=audio_->findData(choice);
     if(row<0){selectedAudio_[a->id]=-1;report("原先选用的音频流已不存在，请重新选择音频流。");}
@@ -511,17 +580,36 @@ void Editor::relocateAsset(const AssetId& id,const QString& path)
 {
     if(auto previous=relocationJobs_.take(id))previous->cancel();
     auto* job=new Probe(path,this);relocationJobs_[id]=job;const auto epoch=projectEpoch_;
-    connect(job,&Probe::ready,this,[this,job,id,epoch](Asset a){
-        if(closing_||epoch!=projectEpoch_||relocationJobs_.value(id)!=job){job->deleteLater();return;}
-        relocationJobs_.remove(id);bool unchanged=false;
-        command([&](auto& p){a.id=id;auto it=std::find_if(p.assets.begin(),p.assets.end(),[&](const auto& old){return old.id==id;});require(it!=p.assets.end(),"素材已移除。");require(it->kind==a.kind,"重定位素材类型必须保持一致。");unchanged=*it==a;*it=a;});
-        // File identity is outside the edit model: restoring a missing file or
-        // replacing its pixels at the same path can leave all metadata equal.
-        // Refresh only the displayed graph's dependency, without a fake undo.
-        const bool displayed=source_?currentAsset_==id:std::any_of(history_.project.clips.begin(),history_.project.clips.end(),[&](const auto& clip){return clip.asset==id;});
-        if(unchanged&&displayed)rebuild();job->deleteLater();
+    const QString name=QFileInfo(path).fileName();
+    const auto failed=[this,name](const QString& reason){
+        report(QString("“%1”重定位失败。%2").arg(name,reason),true);
+    };
+    connect(job,&Probe::ready,this,[this,job,id,epoch,name,failed](Asset replacement){
+        job->deleteLater();
+        if(closing_||epoch!=projectEpoch_||relocationJobs_.value(id)!=job)return;
+        relocationJobs_.remove(id);
+        try{
+            replacement.id=id;
+            const bool applied=applyEdit([&](Project& candidate){
+                auto asset=std::find_if(candidate.assets.begin(),candidate.assets.end(),[&](const auto& old){return old.id==id;});
+                require(asset!=candidate.assets.end(),"素材已移除。");
+                require(asset->kind==replacement.kind,"重定位素材类型必须保持一致。");
+                *asset=replacement;
+            });
+            // Same-path recovery may change only the bytes. Reopen the displayed
+            // dependency even when its metadata did not create an undo entry.
+            const bool displayed=source_?currentAsset_==id:std::any_of(history_.project.clips.begin(),history_.project.clips.end(),[&](const auto& clip){return clip.asset==id;});
+            if(!applied&&displayed)rebuild();
+            report(QString("已重新定位“%1”。").arg(name));
+        }catch(const std::exception& error){failed(QString::fromUtf8(error.what()));}
     });
-    connect(job,&Probe::failed,this,[this,job,id,epoch](const QString& error){if(!closing_&&epoch==projectEpoch_&&relocationJobs_.value(id)==job){relocationJobs_.remove(id);report(error);}job->deleteLater();});job->start();
+    connect(job,&Probe::failed,this,[this,job,id,epoch,failed](const QString& error){
+        job->deleteLater();
+        if(closing_||epoch!=projectEpoch_||relocationJobs_.value(id)!=job)return;
+        relocationJobs_.remove(id);
+        failed(error);
+    });
+    job->start(Probe::Purpose::Relocate);
 }
 void Editor::selectClip(QUuid id,int track){timeline_->setCurrentTrack(track);QSignalBlocker scopeBlock(scope_);scope_->setCurrentIndex(0);effectTracks_={Track(track)};target_->setCurrentIndex(target_->findData(track));changeRangeTarget();syncTrack();const auto& c=history_.project.clip(id);QSignalBlocker block(clipGain_);clipGain_->setValue(decibels(c.gain));}
 void Editor::syncTrackList(){

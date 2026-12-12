@@ -1,0 +1,25 @@
+--- a/src/modules/avformat/filter_swscale.c
++++ b/src/modules/avformat/filter_swscale.c
+@@ -155,11 +155,17 @@
+         const char *dst_color_range = mlt_properties_get(properties, "consumer.color_range");
+         int dst_full_range = mlt_image_full_range(dst_color_range);
+ 
+-        result = mlt_set_luma_transfer(context,
+-                                       src_colorspace,
+-                                       dst_colorspace,
+-                                       src_full_range,
+-                                       dst_full_range);
++        // Packed RGB is already full range. Keep swscale's matching default
++        // coefficients for this RGB-to-RGB resize; a YUV matrix here changes colors.
++        if (*format == mlt_image_rgb || *format == mlt_image_rgba || *format == mlt_image_rgba64) {
++            dst_full_range = 1;
++        } else {
++            result = mlt_set_luma_transfer(context,
++                                           src_colorspace,
++                                           dst_colorspace,
++                                           src_full_range,
++                                           dst_full_range);
++        }
+         if (result < 0) {
+             mlt_log_error(NULL,
+                           "[filter swscale] Setting swscale color options failed with %d (%s)\n",

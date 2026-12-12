@@ -247,8 +247,14 @@ void Project::validate() const
         if (a.isImage()) require(isVideo(c.track) && c.stream == -1 && c.link.isNull(), "图片只能作为无链接的视频片段。");
         else require(a.stream(c.stream).video == isVideo(c.track), "片段轨道与媒体流类型不符。");
         const SourceTime extent = a.isImage() ? SourceTime{timebase * 86400} : a.duration;
-        require(c.sourceIn.ticks >= 0 && c.sourceIn.ticks <= extent.ticks && c.sourceIn.ticks % 3000 == 0
-                && c.sourceIn.ticks <= extent.ticks - frameTime(c.duration).ticks, "修剪超出素材或项目时间范围。");
+        require(c.sourceIn.ticks >= 0 && c.sourceIn.ticks <= timebase * 86400 && c.sourceIn.ticks % 3000 == 0,
+                "片段的源起点无效。");
+        if (c.sourceIn.ticks > extent.ticks - frameTime(c.duration).ticks) {
+            require(!a.isImage(), "图片修剪超出项目时间范围。");
+            const int required = floorFrame(c.sourceIn).value + c.duration.value;
+            require(false, QString("素材时长不足。%1 片段需要源素材至少 %2 帧，当前只有 %3 帧。")
+                    .arg(trackName(c.track)).arg(required).arg(floorFrame(extent).value));
+        }
         checkGain(c.gain);
         require(c.effects.size() <= 100, "单片段效果数量超过原型上限。");
         for (const auto& e : c.effects) {
@@ -583,10 +589,14 @@ QJsonObject Project::json(const QString& directory) const
     QJsonArray aa, cc, tt, mm, rr;
     for (const auto& a : assets) {
         QJsonArray ss;
-        for (const auto& s : a.streams) ss.append(QJsonObject{{"index",s.index},{"video",s.video},{"codec",s.codec},
+        for (const auto& s : a.streams) {
+            QJsonObject stored{{"index",s.index},{"video",s.video},{"codec",s.codec},
             {"language",s.language},{"name",s.name},{"layout",s.layout},{"pixelFormat",s.pixelFormat},
             {"colorSpace",s.colorSpace},{"transfer",s.transfer},{"primaries",s.primaries},{"width",s.width},{"height",s.height},
-            {"channels",s.channels},{"sampleRate",s.sampleRate},{"rate",s.rate},{"averageRate",s.averageRate},{"sourceTimebase",s.sourceTimebase}});
+            {"channels",s.channels},{"sampleRate",s.sampleRate},{"rate",s.rate},{"averageRate",s.averageRate},{"sourceTimebase",s.sourceTimebase}};
+            if (s.colorRange) stored["colorRange"] = *s.colorRange;
+            ss.append(stored);
+        }
         QJsonObject item{{"id",a.id.toString()},{"path",QDir(directory).relativeFilePath(a.path)},
                          {"kind",a.isImage()?"image":"media"},{"durationTicks",a.duration.ticks},{"streams",ss}};
         if (a.image) {
@@ -643,6 +653,11 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
             stream.codec=string(s,"codec"); stream.language=string(s,"language"); stream.name=string(s,"name");
             stream.layout=string(s,"layout"); stream.pixelFormat=string(s,"pixelFormat"); stream.colorSpace=string(s,"colorSpace");
             stream.transfer=string(s,"transfer"); stream.primaries=string(s,"primaries");
+            if (s.contains("colorRange")) {
+                stream.colorRange = string(s,"colorRange");
+                require(stream.colorRange->isEmpty() || *stream.colorRange == "tv" || *stream.colorRange == "pc",
+                        "工程视频色彩范围无效。");
+            }
             stream.width=int(integer(s,"width",0,16384)); stream.height=int(integer(s,"height",0,16384));
             stream.channels=int(integer(s,"channels",0,64)); stream.sampleRate=int(integer(s,"sampleRate",0,384000));
             stream.rate=string(s,"rate"); stream.averageRate=string(s,"averageRate"); stream.sourceTimebase=string(s,"sourceTimebase");

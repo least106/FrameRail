@@ -15,7 +15,8 @@ class Probe final : public QObject {
 public:
     explicit Probe(QString path, QObject* parent = nullptr);
     ~Probe() override;
-    void start();
+    enum class Purpose { Inspect, Relocate };
+    void start(Purpose purpose = Purpose::Inspect);
     void cancel();
     QJsonObject timing()const{return startedNs_?QJsonObject{{"beginNs",startedNs_},{"endNs",readyNs_}}:QJsonObject{};}
     bool running()const{return imageJob_?imageJob_->running.load():process_.state()!=QProcess::NotRunning;}

@@ -1,0 +1,118 @@
+diff --git a/libavformat/matroskadec.c b/libavformat/matroskadec.c
+--- a/libavformat/matroskadec.c
++++ b/libavformat/matroskadec.c
+@@ -66,6 +66,7 @@
+ #include "internal.h"
+ #include "isom.h"
+ #include "matroska.h"
++#include "framerai_block.h"
+ #include "oggdec.h"
+ /* For ff_codec_get_id(). */
+ #include "riff.h"
+@@ -431,6 +432,8 @@
+     int num_level1_elems;
+ 
+     MatroskaCluster current_cluster;
++    FrameRaiMatroskaBlock *header_probe;
++    int64_t header_file_end;
+ 
+     int is_webm;
+ 
+@@ -1084,6 +1087,48 @@
+  * Read the next element as binary data.
+  * 0 is success, < 0 or NEEDS_CHECKING is failure.
+  */
++// The native EBML parser has already checked the element size and its parent.
++// Read the variable track number and fixed block header, then seek over data.
++// Unsupported layouts stop the experiment rather than approximate packet sizes.
++static MatroskaTrack *matroska_find_track_by_num(MatroskaDemuxContext *, uint64_t);
++
++static int framerai_read_block_header(MatroskaDemuxContext *m, int length, int64_t pos)
++{
++    AVIOContext *pb = m->ctx->pb;
++    FrameRaiMatroskaBlock *block = m->header_probe;
++    uint64_t number;
++    int trlen = ebml_read_num(m, pb, 8, &number, 1);
++    if (trlen < 0)
++        return trlen;
++    if (trlen > length - 3 || pos > INT64_MAX - length)
++        return AVERROR_INVALIDDATA;
++    int relative = sign_extend(avio_rb16(pb), 16);
++    int flags = avio_r8(pb);
++    if (pb->eof_reached || pb->error)
++        return pb->error ? pb->error : AVERROR_EOF;
++    MatroskaTrack *track = matroska_find_track_by_num(m, number);
++    if (!track || !track->stream || m->current_cluster.timecode == UINT64_MAX
++        || m->current_cluster.timecode > INT64_MAX - INT16_MAX || track->time_scale != 1.0
++        || track->codec_delay || track->encodings.nb_elem || (flags & 6))
++        return AVERROR(ENOSYS);
++    block->stream   = track->stream->index;
++    block->pts      = (int64_t)m->current_cluster.timecode + relative;
++    block->size     = length - trlen - 3;
++    block->position = pos;
++    block->payload  = pos + trlen + 3;
++    const int64_t end = pos + length;
++    if (end > m->header_file_end)
++        return AVERROR_INVALIDDATA;
++    // Keep already buffered bytes. For everything beyond them force a file
++    // seek; AVIO's ordinary "short seek" would read discarded payload instead.
++    int direct = pb->direct;
++    if (block->size > pb->buf_end - pb->buf_ptr)
++        pb->direct = 1;
++    int64_t next = avio_seek(pb, end, SEEK_SET);
++    pb->direct = direct;
++    return next == end ? 0 : next < 0 ? (int)next : AVERROR(EIO);
++}
++
+ static int ebml_read_binary(AVIOContext *pb, int length,
+                             int64_t pos, EbmlBin *bin)
+ {
+@@ -1493,7 +1538,12 @@
+         res = ebml_read_ascii(pb, length, syntax->def.s, data);
+         break;
+     case EBML_BIN:
+-        res = ebml_read_binary(pb, length, pos_alt, data);
++        if (matroska->header_probe && id == MATROSKA_ID_BLOCK)
++            return AVERROR(ENOSYS);
++        if (matroska->header_probe && id == MATROSKA_ID_SIMPLEBLOCK)
++            res = framerai_read_block_header(matroska, length, pos_alt);
++        else
++            res = ebml_read_binary(pb, length, pos_alt, data);
+         break;
+     case EBML_LEVEL1:
+     case EBML_NEST:
+@@ -4476,6 +4526,34 @@
+     return res;
+ }
+ 
++int av_framerai_matroska_next_header(AVFormatContext *s, FrameRaiMatroskaBlock *block)
++{
++    if (!s || !block || !s->iformat || strcmp(s->iformat->name, "matroska,webm")
++        || !s->pb || !(s->pb->seekable & AVIO_SEEKABLE_NORMAL))
++        return AVERROR(ENOSYS);
++    MatroskaDemuxContext *m = s->priv_data;
++    if (!m->header_file_end) {
++        int64_t size = avio_size(s->pb);
++        if (size <= 0)
++            return AVERROR(ENOSYS);
++        m->header_file_end = size;
++    }
++    if (m->done)
++        return AVERROR_EOF;
++    block->stream = -1;
++    m->header_probe = block;
++    int ret;
++    do {
++        ret = matroska_parse_cluster(m);
++    } while (ret >= 0 && !m->done && block->stream < 0);
++    m->header_probe = NULL;
++    if (ret < 0)
++        return ret;
++    return block->stream >= 0 ? 0 : AVERROR_EOF;
++}
++
++#include "framerai_cluster.inc"
++
+ static int matroska_read_packet(AVFormatContext *s, AVPacket *pkt)
+ {
+     MatroskaDemuxContext *matroska = s->priv_data;

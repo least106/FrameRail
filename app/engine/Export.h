@@ -13,6 +13,7 @@ int renderProject(const QStringList& arguments);
 // Validates MP4 presentation boundaries without treating reorder DTS as presentation time.
 QJsonObject exportMp4TimingEvidence(const QJsonObject& probe, const QJsonArray& headPackets,
                                    const QJsonArray& tailPackets, Frame expectedFrames);
+struct ExportInputs;
 class Export final:public QObject {
     Q_OBJECT
 public:
@@ -34,6 +35,8 @@ signals:
     void done(QString target,QString error);
 private:
     void finish();
+    void commitValidated();
+    void stop(const std::optional<QString>& changedPath);
     void readOutput(bool notify = true);
     void readErrors();
     void beginCleanup(const QString& result);
@@ -42,6 +45,7 @@ private:
     std::unique_ptr<QTemporaryDir> temporary_;
     std::unique_ptr<ProcessJob> job_;
     std::unique_ptr<ExportTrace> trace_;
+    std::unique_ptr<ExportInputs> inputs_;
     QString finalStatus_;
     bool retained_=false;
     QString target_, staged_, finalError_;

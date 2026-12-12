@@ -2,7 +2,13 @@
 #include <algorithm>
 
 namespace cut {
-Preview::Preview(bool captureAudio) : captureAudio_(captureAudio),worker_([this] { work(); }) {}
+// Completed RGB images only, independent of consumer read-ahead. At 30 fps
+// 12 slots cover a 350 ms GUI interruption plus a frame of scheduling slack.
+// Overwrite the oldest on sustained overload instead of delaying audio.
+static constexpr int displayHistory = 12;
+Preview::Preview(bool captureAudio, Delivery delivery)
+    : frames_(delivery == Delivery::Ordered ? displayHistory : 1),
+      captureAudio_(captureAudio), worker_([this] { work(); }) {}
 Preview::~Preview() { shutdown(); worker_.join(); }
 void Preview::setGraph(GraphFactory factory, int position, bool playing)
 {
@@ -13,16 +19,15 @@ void Preview::setGraph(GraphFactory factory, int position, bool playing)
     wanted_.position = position;
     wanted_.playing = playing;
     wanted_.time = std::chrono::steady_clock::now();
-    wantedVersion_.store(++wanted_.version);
-    frame_.image = {};
-    wake_.notify_one();
+    submitLocked();
 }
 void Preview::updateAudio(const Project& project,GraphFactory factory,int position,bool playing)
 {
     std::lock_guard guard(mutex_);
     wanted_.factory=std::move(factory);wanted_.audio=project;
     wanted_.position=position;wanted_.playing=playing;
-    wanted_.time=std::chrono::steady_clock::now();wantedVersion_.store(++wanted_.version);wake_.notify_one();
+    wanted_.time=std::chrono::steady_clock::now();
+    submitLocked();
 }
 void Preview::transport(int position, bool playing)
 {
@@ -30,21 +35,63 @@ void Preview::transport(int position, bool playing)
     wanted_.position = position;
     wanted_.playing = playing;
     wanted_.time = std::chrono::steady_clock::now();
+    submitLocked();
+}
+void Preview::submitLocked()
+{
     wantedVersion_.store(++wanted_.version);
+    for (auto& frame : frames_) frame = {};
+    displayWakePending_ = false;
     wake_.notify_one();
+}
+void Preview::failLocked(quint64 version, const char* message)
+{
+    if (version != wanted_.version) return;
+    auto& frame = frames_[serial_ % frames_.size()];
+    frame = {};
+    frame.version = version;
+    frame.error = QString::fromUtf8(message);
 }
 PreviewFrame Preview::latest()
 {
     std::lock_guard guard(mutex_);
-    if (frame_.version != wanted_.version) return {};
-    return frame_;
+    return frames_[serial_ % frames_.size()];
+}
+PreviewFrame Preview::nextForDisplay(quint64 afterSerial)
+{
+    std::lock_guard guard(mutex_);
+    displayWakePending_ = false;
+    const auto& newest = frames_[serial_ % frames_.size()];
+    if (!newest.error.isEmpty()) return newest;
+    const PreviewFrame* next = nullptr;
+    for (auto& frame : frames_) {
+        // Release consumed images promptly. Keep latest() non-destructive.
+        if (frame.serial && frame.serial <= afterSerial && frame.serial != serial_)
+            frame = {};
+        if (frame.version == wanted_.version && frame.serial > afterSerial
+            && (!next || frame.serial < next->serial))
+            next = &frame;
+    }
+    return next ? *next : PreviewFrame{};
+}
+void Preview::beginPublicationTrace()
+{
+    std::lock_guard guard(mutex_);
+    publications_.clear();
+    publications_.reserve(128);
+    tracing_ = true;
+}
+std::vector<FrameStamp> Preview::endPublicationTrace()
+{
+    std::lock_guard guard(mutex_);
+    tracing_ = false;
+    return std::move(publications_);
 }
 void Preview::shutdown()
 {
     std::lock_guard guard(mutex_);
     stopping_ = true;
-    wantedVersion_.store(++wanted_.version);
-    wake_.notify_one();
+    submitLocked();
 }
 void Preview::showFrame(mlt_properties, void* object, mlt_event_data data) noexcept
 {
@@ -69,17 +116,29 @@ void Preview::showFrame(mlt_properties, void* object, mlt_event_data data) noexc
             const auto* audio=static_cast<float*>(frame.get_audio(audioFormat,rate,channels,samples));
             require(audio&&audioFormat==mlt_audio_f32le&&rate==48000&&channels==2&&samples==1600,"播放 PCM 格式错误。");pcm.assign(audio,audio+channels*samples);
         }
-        std::lock_guard guard(self.mutex_);
+        std::unique_lock guard(self.mutex_);
         if (self.active_.version != self.wanted_.version) return;
+        // Keep a failure visible until the editor replaces this request.
+        if (!self.frames_[self.serial_ % self.frames_.size()].error.isEmpty()) return;
         if(timing.request)timing.published=previewClockNs();
-        self.frame_ = {std::move(owned), frame.get_position(), self.length_,
-                       self.active_.version, self.frame_.serial + 1,
-                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()
-                           - self.active_.time).count(), {},std::move(pcm),std::move(timing)};
+        ++self.serial_;
+        auto& published = self.frames_[self.serial_ % self.frames_.size()];
+        published = {std::move(owned), frame.get_position(), self.length_,
+                     self.active_.version, self.serial_,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()
+                         - self.active_.time).count(), {}, std::move(pcm), std::move(timing)};
+        // Bound diagnostic storage and never allocate it in a media callback.
+        if (self.tracing_ && self.publications_.size() < self.publications_.capacity())
+            self.publications_.push_back({published.position, published.version,
+                                          published.serial, previewClockNs()});
+        if (self.frames_.size() > 1 && !self.displayWakePending_) {
+            self.displayWakePending_ = true;
+            guard.unlock();
+            emit self.displayReady();
+        }
     } catch (const std::exception& error) {
         std::lock_guard guard(self.mutex_);
-        self.frame_.error = QString::fromUtf8(error.what());
-        self.frame_.version = self.active_.version;
+        self.failLocked(self.active_.version, error.what());
     }
 }
 void Preview::work()
@@ -142,6 +201,10 @@ void Preview::work()
             if(timing.request)timing.consumerReady=previewClockNs();
             activeTiming_=std::move(timing);
             active_ = request;
+            graph->setAudioCancellation([](void* context) -> int {
+                const auto* preview=static_cast<Preview*>(context);
+                return preview->wantedVersion_.load()!=preview->active_.version;
+            },this);
             if(previewTimingEnabled())for(const auto& producer:graph->diagnosticVideoProducers)
                 producer->set("localcut.preview.version",qint64(request.version));
             if(request.audio)graph->updateAudio(*request.audio);
@@ -151,6 +214,9 @@ void Preview::work()
             require(graph->root->set_speed(request.playing ? 1.0 : 0.0) == 0, "设置播放速度失败。");
             if (wantedVersion_.load() != request.version) continue;
             if(request.playing){
+                // Hold the first frame until its successor is ready on multi-clip playback.
+                consumer->set("framerai.audio_preroll", graph->audioReaders.size() > 1 &&
+                              request.position < length_ - 1);
                 require(consumer->start() == 0, "启动声音/预览输出失败。");
                 consumer->set("refresh", 1);
             }else{
@@ -164,9 +230,7 @@ void Preview::work()
             if (consumer) consumer->stop();
             listener.reset(); consumer.reset(); if(graph)graph->flushDecodeDiagnostic(); graph.reset(); built=0;
             std::lock_guard guard(mutex_);
-            frame_.image = {};
-            frame_.error = QString::fromUtf8(error.what());
-            frame_.version = request.version;
+            failLocked(request.version, error.what());
         }
     }
     if (consumer) consumer->stop();

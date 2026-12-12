@@ -1,7 +1,13 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include "Export.h"
 #include "Graph.h"
 #include "Validation.h"
 #include "media/Probe.h"
+#include "media/MediaFileWatcher.h"
+#include "media/WindowsPath.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -15,6 +21,32 @@
 
 namespace cut {
 namespace {
+// A commit briefly excludes data writers and renames. During the render every source
+// remains replaceable, and the directory notification can interrupt the worker.
+using FileHandle = std::unique_ptr<void,decltype([](HANDLE file){ CloseHandle(file); })>;
+FileHandle openInput(const QString& path, DWORD share)
+{
+    const auto native = windowsAbsolutePath(path);
+    HANDLE h = CreateFileW(reinterpret_cast<LPCWSTR>(native.utf16()),GENERIC_READ,share,nullptr,
+                           OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    return FileHandle(h == INVALID_HANDLE_VALUE ? nullptr : h);
+}
+
+struct FileVersion {
+    DWORD volume, indexHigh, indexLow, sizeHigh, sizeLow;
+    qint64 changed, written;
+    bool operator==(const FileVersion&) const = default;
+};
+std::optional<FileVersion> fileVersion(HANDLE file)
+{
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO basic{};
+    if (!file || !GetFileInformationByHandle(file,&info)
+        || !GetFileInformationByHandleEx(file,FileBasicInfo,&basic,sizeof(basic))) return std::nullopt;
+    return FileVersion{info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow,
+                       info.nFileSizeHigh,info.nFileSizeLow,basic.ChangeTime.QuadPart,basic.LastWriteTime.QuadPart};
+}
+
 struct ProgressContext{int start=0,length=1,last=-1;};
 void rendered(mlt_properties,void* object,mlt_event_data event) noexcept
 {
@@ -31,6 +63,11 @@ double timestamp(const QJsonValue& value) {
     bool ok=value.isDouble();
     const auto result=ok?value.toDouble():value.toString().toDouble(&ok);
     require(ok&&std::isfinite(result),"MP4 时间戳字段缺失或无效。");return result;
+}
+qint64 timingTicks(const QJsonValue& value) {
+    constexpr qint64 invalid=std::numeric_limits<qint64>::min();
+    const auto ticks=value.toInteger(invalid);
+    require(ticks!=invalid,"MP4 整数时间戳缺失或无效。");return ticks;
 }
 double timeBase(const QString& value) {
     const auto parts=value.split('/');require(parts.size()==2,"MP4 时间基无效。");
@@ -49,6 +86,39 @@ QJsonArray packetWindow(const QString& output,const QString& interval,int limit)
     require(!packets.isEmpty()&&packets.size()<=limit,"MP4 时间戳检查未取得有界数据包。");return packets;
 }
 }
+struct ExportInputs {
+    MediaFileWatcher watcher;
+    std::map<QString,FileVersion> versions;
+
+    ExportInputs(const Project& project, Range range)
+    {
+        QSet<AssetId> referenced;
+        for (const auto& clip : project.clips)
+            if (clip.start < range.end && range.start < clip.end()) referenced.insert(clip.asset);
+        QSet<QString> paths;
+        for (const auto& asset : project.assets)
+            if (referenced.contains(asset.id)) paths.insert(QFileInfo(asset.path).absoluteFilePath());
+        require(watcher.setPaths(paths),"无法监视导出素材所在的目录，请确认素材位置后重新导出。");
+        for (const auto& path : paths) {
+            auto file = openInput(path,FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            const auto version = fileVersion(file.get());
+            require(version.has_value(),"无法确认导出素材的文件版本，请重新定位："+path);
+            versions.emplace(path,*version);
+        }
+    }
+
+    std::optional<QString> lockForCommit(std::vector<FileHandle>& locks)
+    {
+        for (const auto& [path, original] : versions) {
+            auto file = openInput(path,FILE_SHARE_READ);
+            if (fileVersion(file.get()) != original) return path;
+            locks.push_back(std::move(file));
+        }
+        // Include events queued while stageChanged slots or earlier commit checks were running.
+        return watcher.pendingChange();
+    }
+};
+
 QJsonObject exportMp4TimingEvidence(const QJsonObject& probe,const QJsonArray& headPackets,
                                   const QJsonArray& tailPackets,Frame expectedFrames)
 {
@@ -69,10 +139,15 @@ QJsonObject exportMp4TimingEvidence(const QJsonObject& probe,const QJsonArray& h
             video["index"].toInt(-1)>=0&&audio["index"].toInt(-1)>=0&&video["index"]!=audio["index"],"MP4 缺少有效视音频时间信息。");
         const double expected=expectedFrames.value/30.0,videoTick=timeBase(video["time_base"].toString());
         require(videoTick<=1.0/30,"MP4 视频时间基精度不足。");
-        const double videoTolerance=videoTick+0.000001,audioTolerance=1.0/48000+0.000001;
-        const double audioFrame=1024.0/48000; // AAC LC: one coded frame may cover the tail padding.
-        result["expectedDurationSeconds"]=expected;result["videoToleranceSeconds"]=videoTolerance;
-        result["audioTailToleranceSeconds"]=audioFrame;result["audioStartToleranceSeconds"]=audioTolerance;
+        // ffprobe prints decimal seconds to six places. AAC ticks in our MP4 are samples.
+        constexpr double secondsPrecision=0.000001;
+        constexpr qint64 rate=48000, aacFrame=1024;
+        require(timeBase(audio["time_base"].toString())==1.0/rate,"MP4 AAC 时间基不能按采样核对。");
+        const qint64 expectedSamples=qint64(expectedFrames.value)*(rate/30);
+        result["expectedDurationSeconds"]=expected;result["videoToleranceSeconds"]=secondsPrecision;
+        result["audioTailToleranceSeconds"]=0;result["audioStartToleranceSeconds"]=0;
+        const auto audioSamples=timingTicks(audio["duration_ts"]);
+        result["expectedAudioSamples"]=expectedSamples;result["audioStreamDurationSamples"]=audioSamples;
         const double videoStart=timestamp(video["start_time"]),videoDuration=timestamp(video["duration"]);
         const double audioStart=timestamp(audio["start_time"]),audioDuration=timestamp(audio["duration"]);
         const auto format=probe["format"].toObject();
@@ -80,11 +155,12 @@ QJsonObject exportMp4TimingEvidence(const QJsonObject& probe,const QJsonArray& h
         result["videoStartSeconds"]=videoStart;result["videoDurationSeconds"]=videoDuration;
         result["audioStartSeconds"]=audioStart;result["audioDurationSeconds"]=audioDuration;
         result["formatStartSeconds"]=formatStart;result["formatDurationSeconds"]=formatDuration;
-        require(std::abs(videoStart)<=videoTolerance&&std::abs(videoDuration-expected)<=videoTolerance,
+        require(std::abs(videoStart)<=secondsPrecision&&std::abs(videoDuration-expected)<=secondsPrecision,
             "MP4 视频呈现起点或时长不符合导出范围。");
-        require(std::abs(audioStart)<=audioTolerance&&std::abs(audioDuration-expected)<=audioFrame+audioTolerance,
-            "MP4 音频呈现起点或尾部时长不正确。");
-        require(std::abs(formatStart)<=audioTolerance&&std::abs(formatDuration-expected)<=audioFrame+0.001,
+        require(timingTicks(audio["start_pts"])==0&&audioSamples==expectedSamples
+                && std::abs(audioStart)<=secondsPrecision&&std::abs(audioDuration-expected)<=secondsPrecision,
+                "MP4 AAC 音轨呈现范围与所选区间的有效采样数不符。");
+        require(std::abs(formatStart)<=secondsPrecision&&std::abs(formatDuration-expected)<=secondsPrecision,
             "MP4 容器呈现时间不正确。");
         auto packetsFor=[&](const QJsonArray& packets,const QJsonObject& stream) {
             QJsonArray selected;double previousDts=-std::numeric_limits<double>::infinity();
@@ -116,7 +192,7 @@ QJsonObject exportMp4TimingEvidence(const QJsonObject& probe,const QJsonArray& h
         const double videoFirst=timestamp(firstVideo["pts_time"]);
         const double videoEnd=timestamp(lastVideo["pts_time"])+timestamp(lastVideo["duration_time"]);
         result["videoFirstPresentationSeconds"]=videoFirst;result["videoPacketEndSeconds"]=videoEnd;
-        require(std::abs(videoFirst)<=videoTolerance&&std::abs(videoEnd-expected)<=videoTolerance,
+        require(std::abs(videoFirst)<=secondsPrecision&&std::abs(videoEnd-expected)<=secondsPrecision,
             "MP4 首尾视频帧的呈现时间不正确或有界尾部检查未到结尾。");
         auto padding=[](const QJsonObject& packet,const QString& key) {
             qint64 total=0;
@@ -128,18 +204,22 @@ QJsonObject exportMp4TimingEvidence(const QJsonObject& probe,const QJsonArray& h
             return total;
         };
         const auto skip=padding(firstAudio,"skip_samples"),discard=padding(lastAudio,"discard_padding");
-        const double audioFirst=timestamp(firstAudio["pts_time"])+skip/48000.0;
-        const double audioEnd=timestamp(lastAudio["pts_time"])+timestamp(lastAudio["duration_time"]);
+        require(timingTicks(firstAudio["pts"])==-skip,"MP4 AAC 首包的编码延迟未正确裁去。");
+        const auto lastPts=timingTicks(lastAudio["pts"]),lastDuration=timingTicks(lastAudio["duration"]);
+        require(lastPts>=0&&lastPts<expectedSamples,"MP4 AAC 末包未覆盖导出终点。");
+        const auto validTail=expectedSamples-lastPts;
+        // MOV can shorten the last packet AND mark the same samples as discard.
+        // A full coded packet instead needs explicit discard to delimit its valid tail.
+        const bool shortened=lastDuration==validTail;
+        require(validTail<=aacFrame && (shortened || lastDuration==aacFrame)
+                && (discard==aacFrame-validTail || (shortened && discard==0)),
+                "MP4 AAC 末包的有效采样数或尾部填充与导出终点不符。");
         result["audioFirstSkipSamples"]=skip;result["audioLastDiscardPaddingSamples"]=discard;
-        result["audioPresentationStartSeconds"]=audioFirst;result["audioPacketEndSeconds"]=audioEnd;
-        result["audioPacketEndMinusExpectedSamples"]=(audioEnd-expected)*48000;
-        // MP4 may signal the AAC tail through a shortened packet duration, an edit list,
-        // or discard_padding. Record all three; never subtract padding twice or shift PCM.
-        require(std::abs(audioFirst)<=audioTolerance&&std::abs(audioEnd-expected)<=audioFrame+audioTolerance,
-            "MP4 AAC 延迟未正确裁去、尾部不完整或有界尾部检查未到结尾。");
-        require(discard<=1024,"MP4 AAC 尾部填充超过一帧。");
+        result["audioPresentationStartSeconds"]=0;result["audioPacketEndSeconds"]=double(lastPts+lastDuration)/rate;
+        result["audioPacketEndMinusExpectedSamples"]=lastDuration-validTail;
+        result["audioLastValidSamples"]=validTail;
         result["available"]=true;
-        result["definition"]="PTS defines presentation; negative/reordered video DTS is legal. AAC head skip is applied only to the timing check. Tail packet duration/edit-list metadata/discard padding are retained independently; no PCM is shifted. Full frame/decode checks and independent zero-offset PCM comparisons remain separate.";
+        result["definition"]="PTS defines presentation; negative/reordered video DTS is legal. AAC priming and the effective last packet are checked in sample ticks. The audio track and movie must end at the requested duration; a shortened packet and matching discard padding describe the same tail. Full frame/decode checks and independent zero-offset PCM comparisons remain separate.";
     }catch(const std::exception& error){result["reason"]=QString::fromUtf8(error.what());}
     return result;
 }
@@ -188,7 +268,7 @@ static int renderImpl(const QStringList& args)
     const int start=args[4].toInt(&okStart),end=args[5].toInt(&okEnd);
     require(okStart&&okEnd&&start>=0&&end>start&&end<=project.length().value,"导出范围无效。");
     const auto output=args[3];require(!QFileInfo::exists(output),"导出临时目标已存在。");
-    auto graph=projectGraph(project);
+    auto graph=projectGraph(project,false,Range{{start},{end}});
     auto cut=std::unique_ptr<Mlt::Producer>(graph->root->cut(start,end-1));
     require(cut&&cut->is_valid(),"构建范围导出图失败。");
     cut->set_speed(1);cut->set("eof","pause");
@@ -321,27 +401,51 @@ Export::Export(QObject* parent):QObject(parent)
     connect(&process_,&QProcess::readyReadStandardError,this,[this]{readErrors();});
     connect(&process_,&QProcess::errorOccurred,this,[this](QProcess::ProcessError error){
         if(error==QProcess::FailedToStart){
-            finalError_="导出程序无法启动："+process_.errorString();finalStatus_=cancelled_?"cancelled":"failed";
+            if(!cancelled_){finalError_="导出程序无法启动："+process_.errorString();finalStatus_="failed";}
             beginCleanup(finalStatus_);finish();
         }
     });
     connect(&process_,&QProcess::finished,this,[this](int code,QProcess::ExitStatus status){
-        readOutput();readErrors();
-        finalStatus_=cancelled_?"cancelled":"failed";
-        if(cancelled_)finalError_="导出已取消。";
-        else if(code==validationTimeoutExitCode&&status==QProcess::NormalExit){
-            retained_=true;finalStatus_="timeout";
-            finalError_="导出检查超时，未验证文件已保留，尚未提交正式输出："+staged_+"\n"+QString::fromUtf8(errors_);
+        QPointer<Export> guard(this);
+        readOutput();
+        if(!guard)return;
+        readErrors();
+        if(!cancelled_){
+            if(auto path=inputs_->watcher.pendingChange())stop(path);
+            if(!guard)return;
         }
-        else if(code!=0||status!=QProcess::NormalExit)finalError_="导出失败："+QString::fromUtf8(errors_);
-        else {
-            trace_->phase("commit");emit stageChanged("正在提交");
-            if(QFile::rename(staged_,target_))finalStatus_="success";
-            else {retained_=true;finalError_="输出检查通过，但提交正式文件失败（目标可能已存在）；临时文件保留在："+staged_;}
+        if(!cancelled_){
+            if(code==validationTimeoutExitCode&&status==QProcess::NormalExit){
+                retained_=true;finalStatus_="timeout";
+                finalError_="导出检查超时，未验证文件已保留，尚未提交正式输出："+staged_+"\n"+QString::fromUtf8(errors_);
+            }else if(code!=0||status!=QProcess::NormalExit){
+                finalStatus_="failed";finalError_="导出失败："+QString::fromUtf8(errors_);
+            }else{
+                commitValidated();
+                if(!guard)return;
+            }
         }
         trace_->detail("workerExit",QJsonObject{{"code",code},{"crashed",status==QProcess::CrashExit}});
         beginCleanup(finalStatus_=="success"?"complete":finalStatus_);finish();
     });
+}
+void Export::commitValidated()
+{
+    QPointer<Export> guard(this);
+    trace_->phase("commit");
+    emit stageChanged("正在提交");
+    if(!guard||cancelled_)return;
+
+    std::vector<FileHandle> locks;
+    if(auto path=inputs_->lockForCommit(locks)){stop(path);return;}
+    const auto staged=windowsAbsolutePath(staged_), target=windowsAbsolutePath(target_);
+    // Staging is on the target volume. Neither overwrite nor a partial copy fallback is allowed.
+    if(MoveFileExW(reinterpret_cast<LPCWSTR>(staged.utf16()),reinterpret_cast<LPCWSTR>(target.utf16()),0)){
+        finalStatus_="success";
+    }else{
+        retained_=true;finalStatus_="failed";
+        finalError_="输出检查通过，但提交正式文件失败（目标可能已存在）；临时文件保留在："+staged_;
+    }
 }
 void Export::readErrors()
 {
@@ -356,18 +460,30 @@ void Export::readErrors()
 }
 void Export::readOutput(bool notify)
 {
+    if(!process_.isOpen())return;
+    const auto taskPath=diagnosticPath();
+    QPointer<Export> guard(this);
     output_+=process_.readAllStandardOutput();
     while(output_.contains('\n')){
         const auto at=output_.indexOf('\n');const auto line=output_.left(at).trimmed();output_.remove(0,at+1);
         if(!trace_||cancelled_)continue;
-        if(line.startsWith("progress=")){if(notify)emit progress(std::clamp(line.mid(9).toInt(),0,99));continue;}
+        if(line.startsWith("progress=")){
+            if(notify){
+                emit progress(std::clamp(line.mid(9).toInt(),0,99));
+                if(!guard||!busy_||diagnosticPath()!=taskPath)return;
+            }
+            continue;
+        }
         if(!line.startsWith("event="))continue;
         const auto event=QJsonDocument::fromJson(line.mid(6)).object();const auto type=event["type"].toString();
         if(type=="phase"){
             const auto name=event["name"].toString();
             if(name!="encode"&&name!="frame_count"&&name!="decode_check")continue;
             trace_->phase(name,event["clockMs"].toInteger());
-            if(notify)emit stageChanged(name=="encode"?"正在编码":"正在校验");
+            if(notify){
+                emit stageChanged(name=="encode"?"正在编码":"正在校验");
+                if(!guard||!busy_||diagnosticPath()!=taskPath)return;
+            }
         }else if(type=="detail") {
             const auto key=event["key"].toString();
             if(key=="workerStartContext"||key=="workerFirstFrameContext"||key=="workerEncodedContext"||key=="workerConfiguration"||key=="encoderEvidence"||key=="outputProbe"||key=="containerEvidence"||key=="outputTimingEvidence")trace_->detail(key,event["value"]);
@@ -390,6 +506,7 @@ Export::~Export()
 {
     // Disconnect while members still exist, then stop the entire owned process tree.
     cleanup_.stop();
+    if(inputs_)QObject::disconnect(&inputs_->watcher,nullptr,this,nullptr);
     QObject::disconnect(&process_,nullptr,this,nullptr);
     QObject::disconnect(&cleanup_,nullptr,this,nullptr);
     if(busy_&&finalStatus_.isEmpty()){
@@ -425,7 +542,7 @@ void Export::finish()
         finalError_+="\n"+QString::fromUtf8(e.what());finalStatus_="failed";retained_=true;
         if(temporary_)temporary_->setAutoRemove(false);
     }
-    cleanup_.stop();job_.reset();temporary_.reset();
+    cleanup_.stop();inputs_.reset();job_.reset();temporary_.reset();
     trace_->end(finalStatus_,finalError_,retained_);
     // A progress receiver must not replace this task before its done signal.
     QPointer<Export> guard(this);
@@ -452,22 +569,51 @@ void Export::start(const Project& project,const QString& target,Range range,cons
     trace_.reset();
     try {
         trace_=std::make_unique<ExportTrace>(project,target_,staged_,range,settings);
+        inputs_=std::make_unique<ExportInputs>(project,range);
+        connect(&inputs_->watcher,&MediaFileWatcher::changed,this,[this](const QString& path){stop(path);});
         project.save(snapshot);job_=std::make_unique<ProcessJob>();
         process_.setProgram(QCoreApplication::applicationFilePath());
         QStringList arguments{"--render",snapshot,staged_,QString::number(range.start.value),QString::number(range.end.value),codec,"--managed-worker"};
         arguments<<"--resolved-config"<<QString::fromUtf8(QJsonDocument(settings.json()).toJson(QJsonDocument::Compact));
         process_.setArguments(arguments);
-        busy_=true;emit progress(0);emit stageChanged("正在准备");process_.start();
+        busy_=true;
+        QPointer<Export> guard(this);
+        emit progress(0);
+        if(!guard)return;
+        if(!cancelled_)emit stageChanged("正在准备");
+        if(!guard)return;
+        if(cancelled_){finish();return;}
+        process_.start();
     }catch(const std::exception& error){
-        beginCleanup("failed");job_.reset();temporary_.reset();
+        beginCleanup("failed");inputs_.reset();job_.reset();temporary_.reset();
         busy_=false;if(trace_)trace_->end("failed",QString::fromUtf8(error.what()),false);throw;
     }
 }
 void Export::cancel()
 {
-    if(!busy_||cancelled_||finalStatus_=="success")return;
-    readOutput();cancelled_=true;beginCleanup("cancelled");emit stageChanged("正在取消");
+    stop(std::nullopt);
+}
+void Export::stop(const std::optional<QString>& changedPath)
+{
+    if(!busy_||cancelled_||!finalStatus_.isEmpty())return;
+    readOutput(false);
+    cancelled_=true;
+    if(changedPath){
+        finalStatus_="source_changed";
+        finalError_=changedPath->isEmpty()
+            ? QStringLiteral("无法确认导出素材仍为原文件，已停止导出。请检查并重新定位素材后重试。")
+            : QStringLiteral("导出素材已变化或正在写入，已停止导出。请重新定位素材后重试：")+*changedPath;
+        trace_->detail("sourceChangedPath",*changedPath);
+    }else{
+        finalStatus_="cancelled";finalError_="导出已取消。";
+    }
+    beginCleanup(finalStatus_);
+    const auto taskPath=diagnosticPath();
+    QPointer<Export> guard(this);
     try{if(job_)job_->terminate();}catch(const std::exception& e){errors_+=e.what();}
     if(process_.state()!=QProcess::NotRunning)process_.kill();
+    // A slot can pump events, retry from done(), or destroy the exporter.
+    if(guard&&busy_&&diagnosticPath()==taskPath)
+        emit stageChanged(changedPath?finalError_:QStringLiteral("正在取消"));
 }
 }

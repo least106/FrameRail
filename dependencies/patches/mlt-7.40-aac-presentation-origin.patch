@@ -1,0 +1,20 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -2040,6 +2040,17 @@
+     av_init_packet(&pkt);
+ 
+     if (video_index == -1 && self->audio_index >= 0) {
++        if (self->audio_index < (int) context->nb_streams) {
++            const AVStream *stream = context->streams[self->audio_index];
++            if (stream->codecpar->codec_id == AV_CODEC_ID_AAC
++                && stream->codecpar->initial_padding > 0 && stream->start_time != AV_NOPTS_VALUE) {
++                // The presentation origin is known. Leave the priming packets
++                // queued for a first read at frame zero. Scanning and seeking
++                // back to zero would skip the decoder's overlap history.
++                self->first_pts = stream->start_time;
++                return;
++            }
++        }
+         // Special case for audio only files.
+         while (ret >= 0 && pkt_countdown-- > 0 && (self->first_pts == AV_NOPTS_VALUE)) {
+             ret = av_read_frame(context, &pkt);

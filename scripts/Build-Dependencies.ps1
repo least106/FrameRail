@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory)][string]$FfmpegSource,
     [Parameter(Mandatory)][string]$MltSource,
     [switch]$SkipPackages
@@ -31,6 +31,7 @@ Copy-Item -LiteralPath $VcpkgExe -Destination "$env:VCPKG_ROOT\vcpkg.exe" -Force
 $env:FFMPEG_SOURCE_ARCHIVE = "$DepsRoot\sources\ffmpeg-9.0.1.tar"
 Invoke-Checked tar @('-cf', $env:FFMPEG_SOURCE_ARCHIVE, '-C', $FfmpegSource, '.')
 $env:FFMPEG_SOURCE_SHA512 = (Get-FileHash -LiteralPath $env:FFMPEG_SOURCE_ARCHIVE -Algorithm SHA512).Hash.ToLowerInvariant()
+$pcmSources = Join-Path $ProjectRoot 'dependencies/matroska-pcm'
 foreach ($taskPort in @('ffmpeg', 'ffmpeg-bin2c')) {
     $taskOverlayPort = "$DepsRoot\overlay\$taskPort"
     New-Item -ItemType Directory -Path $taskOverlayPort -Force | Out-Null
@@ -39,6 +40,18 @@ foreach ($taskPort in @('ffmpeg', 'ffmpeg-bin2c')) {
     $taskRecipe = $taskRecipe.Replace('vcpkg_from_github(', 'vcpkg_extract_source_archive(SOURCE_PATH')
     $taskRecipe = [regex]::Replace($taskRecipe, '(?m)^\s*(OUT_SOURCE_PATH SOURCE_PATH|REPO ffmpeg/ffmpeg|REF "n\$\{VERSION\}"|SHA512 [a-f0-9]+|HEAD_REF master)\s*\r?\n', '')
     $taskRecipe = $taskRecipe.Replace('vcpkg_extract_source_archive(SOURCE_PATH', 'vcpkg_extract_source_archive(SOURCE_PATH' + "`n" + '    ARCHIVE "$ENV{FFMPEG_SOURCE_ARCHIVE}"' + "`n" + '    NO_REMOVE_ONE_LEVEL')
+    if ($taskPort -eq 'ffmpeg') {
+        foreach ($name in @('ffmpeg-9.0.1-block-headers.patch','framerai_block.h','framerai_cluster.inc')) {
+            Copy-Item -LiteralPath (Join-Path $pcmSources $name) -Destination $taskOverlayPort -Force
+        }
+        $firstPatch = '        0003-fix-windowsinclude.patch'
+        $afterExtract = 'if(SOURCE_PATH MATCHES " ")'
+        if (!$taskRecipe.Contains($firstPatch) -or !$taskRecipe.Contains($afterExtract)) { throw 'Pinned FFmpeg port layout changed' }
+        $taskRecipe = $taskRecipe.Replace($firstPatch, "        ffmpeg-9.0.1-block-headers.patch`n" + $firstPatch)
+        $copyHeaders = 'foreach(header IN ITEMS framerai_block.h framerai_cluster.inc)' + "`n" +
+            '    configure_file("${CMAKE_CURRENT_LIST_DIR}/${header}" "${SOURCE_PATH}/libavformat/${header}" COPYONLY)' + "`nendforeach()`n"
+        $taskRecipe = $taskRecipe.Replace($afterExtract, $copyHeaders + $afterExtract)
+    }
     Set-Content -LiteralPath "$taskOverlayPort\portfile.cmake" -Value $taskRecipe -Encoding utf8
 }
 $taskLocalConfig = @{ FfmpegSource = $FfmpegSource; MltSource = $MltSource; FfmpegSourceSha512 = $env:FFMPEG_SOURCE_SHA512; VcpkgCommit = $taskBaseline }
@@ -49,10 +62,17 @@ if (-not $SkipPackages) {
 $taskMltBuildSource = "$DepsRoot\sources\mlt"
 New-Item -ItemType Directory -Path $taskMltBuildSource -Force | Out-Null
 Copy-Item -Path "$MltSource\*" -Destination $taskMltBuildSource -Recurse -Force
-foreach ($taskMltPatchName in @('mlt-7.40-ffmpeg9-msvc.patch', 'mlt-7.40-aac-planar-tail.patch', 'mlt-7.40-decode-diagnostic.patch', 'mlt-7.40-preview-startup.patch', 'mlt-7.40-cuda-primary-context.patch')) {
-    $taskMltPatch = "$ProjectRoot\dependencies\patches\$taskMltPatchName"
-    Invoke-Checked git @('-C', $taskMltBuildSource, 'apply', '--check', $taskMltPatch)
-    Invoke-Checked git @('-C', $taskMltBuildSource, 'apply', $taskMltPatch)
+# Running git apply from a nested, ignored source directory silently skips
+# repository-relative patches. Target the copied tree explicitly from the root.
+$taskMltApply = @('-C', $ProjectRoot, 'apply', '--no-index', '--directory=.deps/sources/mlt')
+$taskMltPatches = @(foreach ($name in @('mlt-7.40-ffmpeg9-msvc.patch', 'mlt-7.40-aac-planar-tail.patch', 'mlt-7.40-decode-diagnostic.patch', 'mlt-7.40-preview-startup.patch', 'mlt-7.40-cuda-primary-context.patch', 'mlt-7.40-audio-seek-timebase.patch', 'mlt-7.40-audio-resample-window.patch', 'mlt-7.40-mp3-presentation-time.patch', 'mlt-7.40-pcm-timestamp-gaps.patch', 'mlt-7.40-sdl2-audio-frame-ownership.patch', 'mlt-7.40-sdl2-playback-preroll.patch', 'mlt-7.40-rgb-rescale.patch', 'mlt-7.40-stream-color-tags.patch', 'mlt-7.40-aac-presentation-origin.patch', 'mlt-7.40-mp4-aac-presentation-tail.patch')) { Join-Path "$ProjectRoot/dependencies/patches" $name })
+$taskMltPatches += Join-Path $pcmSources 'mlt-header-preview.patch'
+foreach ($patch in $taskMltPatches) {
+    Invoke-Checked git ($taskMltApply + @('--check', $patch))
+    Invoke-Checked git ($taskMltApply + @($patch))
+}
+foreach ($header in @('preview_pcm.h','framerai_block.h')) {
+    Copy-Item -LiteralPath (Join-Path $pcmSources $header) -Destination "$taskMltBuildSource/src/modules/avformat" -Force
 }
 $taskModules = @('DECKLINK','FREI0R','GDK','GLAXNIMATE_QT6','JACKRACK','MOVIT','NDI','OLDFILM','OPENCV','OPENFX','PLUSGPL','RTAUDIO','RUBBERBAND','RNNOISE','SDL1','SOX','SPATIALAUDIO','VIDSTAB','VORBIS','XINE')
 $taskMltArgs = @('-S', $taskMltBuildSource, '-B', "$DepsRoot\build\mlt-local", '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_INSTALL_PREFIX=$MltPrefix", "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake", '-DVCPKG_MANIFEST_MODE=OFF', "-DVCPKG_INSTALLED_DIR=$DepsRoot\installed", "-DVCPKG_TARGET_TRIPLET=$DepsTriplet", "-DVCPKG_HOST_TRIPLET=$DepsTriplet", "-DVCPKG_OVERLAY_TRIPLETS=$ProjectRoot\dependencies\triplets", '-DWINDOWS_DEPLOY=OFF', '-DBUILD_TESTING=OFF', '-DBUILD_DOCS=OFF', '-DCLANG_FORMAT=OFF', '-DUSE_AVDEVICE=OFF', '-DMOD_AVFORMAT=ON', '-DMOD_QT6=ON', '-DMOD_XML=ON', '-DMOD_SDL2=ON', '-DMOD_RESAMPLE=ON', '-DMOD_PLUS=ON', '-DMOD_NORMALIZE=ON')

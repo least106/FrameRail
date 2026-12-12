@@ -1,0 +1,82 @@
+diff --git a/src/modules/avformat/producer_avformat.c b/src/modules/avformat/producer_avformat.c
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -95,6 +95,9 @@
+     int64_t next, spacing, last_pos;
+     pcm_anchor anchors[PCM_ANCHORS];
+ } pcm_seek_index;
++
++struct header_reader;
++static void close_header_reader(struct header_reader **);
+ 
+ struct producer_avformat_s
+ {
+@@ -134,6 +137,8 @@
+     mlt_cache audio_cache;
+     int audio_output_frequency;
+     pcm_seek_index *pcm_index;
++    struct header_reader *header_reader;
++    int header_disabled;
+     mlt_colorspace yuv_colorspace;
+     mlt_color_primaries color_primaries;
+     mlt_color_trc color_trc;
+@@ -1932,6 +1937,8 @@
+         self->decode_buffer[i] = NULL;
+         avcodec_free_context(&self->audio_codec[i]);
+     }
++    close_header_reader(&self->header_reader);
++    self->header_disabled = 0;
+     free(self->pcm_index);
+     self->pcm_index = NULL;
+     avcodec_free_context(&self->video_codec);
+@@ -4488,6 +4495,8 @@
+     return error;
+ }
+ 
++#include "preview_pcm.h"
++
+ /** Get the audio from a frame.
+ */
+ static int producer_get_audio(mlt_frame frame,
+@@ -4550,6 +4559,24 @@
+     double fps = mlt_producer_get_fps(self->parent);
+     if (mlt_properties_get(MLT_FRAME_PROPERTIES(frame), "producer_consumer_fps"))
+         fps = mlt_properties_get_double(MLT_FRAME_PROPERTIES(frame), "producer_consumer_fps");
++
++    if (!paused && supports_header_pcm(self, requested_frequency)) {
++        int ret = get_header_audio(self, frame, position, fps, requested_frequency, buffer,
++                                   format, channels, samples);
++        if (ret == 0) {
++            *frequency = requested_frequency;
++            goto cache_audio;
++        }
++        if (ret == AVERROR_EXIT) {
++            self->audio_expected = POSITION_INVALID;
++            pthread_mutex_unlock(&self->audio_mutex);
++            return mlt_frame_get_audio(frame, buffer, format, frequency, channels, samples);
++        }
++        av_log(self->audio_format, AV_LOG_INFO, "framerai_header fallback error=%d\n", ret);
++        close_header_reader(&self->header_reader);
++        self->header_disabled = 1;
++        self->audio_expected = POSITION_INVALID;
++    }
+ 
+     int resample = 0, window_samples = 0, window_hop = 0, output_offset = 0;
+     int output_samples = 0;
+@@ -4865,6 +4892,7 @@
+             }
+         }
+ 
++    cache_audio:
+         // The enclosing frame callback sets these only after we return, but
+         // the deep audio-cache copy is made here. Cache the delivered format.
+         mlt_properties_set_int(MLT_FRAME_PROPERTIES(frame), "audio_frequency", *frequency);
+@@ -5264,6 +5292,8 @@
+         av_free(self->decode_buffer[i]);
+         avcodec_free_context(&self->audio_codec[i]);
+     }
++    close_header_reader(&self->header_reader);
++    self->header_disabled = 0;
+     free(self->pcm_index);
+     self->pcm_index = NULL;
+     avcodec_free_context(&self->video_codec);

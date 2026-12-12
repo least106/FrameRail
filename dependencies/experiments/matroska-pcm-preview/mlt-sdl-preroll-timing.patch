@@ -1,0 +1,36 @@
+--- a/src/modules/sdl2/consumer_sdl2_audio.c
++++ b/src/modules/sdl2/consumer_sdl2_audio.c
+@@ -590,6 +590,8 @@
+     int init_video = 1;
+     mlt_frame frame = NULL;
+     mlt_frame next_audio_frame = NULL;
++    void (*observe_start)(int, int64_t) =
++        (void *)GetProcAddress(GetModuleHandleW(NULL), "framerai_sdl_start_frame");
+     mlt_properties properties = NULL;
+     int64_t duration = 0;
+     int64_t playtime = mlt_properties_get_int(consumer_props, "video_delay") * 1000;
+@@ -603,8 +605,12 @@
+     // Loop until told not to
+     while (self->running) {
+         // Get a frame from the attached producer
++        if (init_video && observe_start)
++            observe_start(0, -1);
+         frame = next_audio_frame ? next_audio_frame : mlt_consumer_rt_frame(consumer);
+         next_audio_frame = NULL;
++        if (init_video && frame && observe_start)
++            observe_start(1, mlt_frame_get_position(frame));
+ 
+         // Ensure that we have a frame
+         if (frame) {
+@@ -619,7 +625,11 @@
+             // either the sound device or its synchronized video thread.
+             if (init_video && speed == 1.0
+                 && mlt_properties_get_int(consumer_props, "framerai.audio_preroll")) {
++                if (observe_start)
++                    observe_start(2, -1);
+                 next_audio_frame = mlt_consumer_rt_frame(consumer);
++                if (next_audio_frame && observe_start)
++                    observe_start(3, mlt_frame_get_position(next_audio_frame));
+                 if (!self->running) {
+                     mlt_frame_close(frame);
+                     frame = NULL;

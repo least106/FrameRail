@@ -19,7 +19,13 @@
 namespace cut {
 namespace {
 struct Header { int width=0,height=0,orientation=1; bool alpha=false,tagged=false; QByteArray format; };
-struct CacheItem { QString key; std::shared_ptr<const StillImage> value; };
+struct ImageKey {
+    QString path;
+    qint64 size, modified;
+    QSize canvas;
+    bool operator==(const ImageKey&) const = default;
+};
+struct CacheItem { ImageKey key; std::shared_ptr<const StillImage> value; };
 std::mutex cacheMutex;
 std::list<CacheItem> cache;
 qint64 cacheBytes=0;
@@ -151,12 +157,12 @@ QImage orientImage(QImage image,int orientation)
     if(orientation==8)image=image.transformed(QTransform().rotate(270));
     return image;
 }
-QString keyFor(const QString& path)
+ImageKey keyFor(const QString& path)
 {
     const QFileInfo file(path);require(file.exists()&&file.isFile(),"图片丢失，请重定位："+path);require(file.size()>0&&file.size()<=stillImageFileLimit,"图片文件超过 128 MiB 或为空。");
-    return file.absoluteFilePath()+"|"+QString::number(file.size())+"|"+QString::number(file.lastModified().toMSecsSinceEpoch());
+    return {file.absoluteFilePath(),file.size(),file.lastModified().toMSecsSinceEpoch(),{}};
 }
-std::shared_ptr<const StillImage> find(const QString& key)
+std::shared_ptr<const StillImage> find(const ImageKey& key)
 {
     auto it=std::find_if(cache.begin(),cache.end(),[&](const auto& item){return item.key==key;});if(it==cache.end())return{};auto result=it->value;cache.splice(cache.begin(),cache,it);return result;
 }
@@ -193,14 +199,37 @@ bool isStillImagePath(const QString& path) { const auto suffix=QFileInfo(path).s
 std::shared_ptr<const StillImage> decodedStillImage(const QString& path,const std::atomic_bool* cancelled) {std::lock_guard lock(cacheMutex);return decodeLocked(path,cancelled);}
 std::shared_ptr<const StillImage> fittedStillImage(const QString& path,QSize canvas)
 {
-    dimensions(canvas.width(),canvas.height());std::lock_guard lock(cacheMutex);const auto key=keyFor(path)+QString("|canvas:%1x%2").arg(canvas.width()).arg(canvas.height());if(auto found=find(key))return found;
+    dimensions(canvas.width(),canvas.height());
+    std::lock_guard lock(cacheMutex);
+    auto key=keyFor(path);
+    key.canvas=canvas;
+    if(auto found=find(key))return found;
     auto source=decodeLocked(path,nullptr);if(source->pixels.size()==canvas)return source;
     makeRoom(qint64(canvas.width())*canvas.height()*4);
     QImage image(canvas,QImage::Format_RGBA8888_Premultiplied);require(!image.isNull(),"图片画布内存不足。");image.fill(Qt::transparent);image.setColorSpace(bt709ImageColorSpace());
     const auto size=source->pixels.size().scaled(canvas,Qt::KeepAspectRatio);{QPainter painter(&image);painter.setRenderHint(QPainter::SmoothPixmapTransform);painter.drawImage(QRect(QPoint((canvas.width()-size.width())/2,(canvas.height()-size.height())/2),size),source->pixels);}
     image.convertTo(QImage::Format_RGBA8888);auto value=std::make_shared<StillImage>(StillImage{std::move(image),source->info});cacheBytes+=value->pixels.sizeInBytes();cache.push_front({key,value});return value;
 }
-Asset probeStillImage(const QString& path,const std::atomic_bool* cancelled) {auto image=decodedStillImage(path,cancelled);Asset a;a.kind=AssetKind::Image;a.path=QFileInfo(path).absoluteFilePath();a.image=image->info;return a;}
+Asset probeStillImage(const QString& path,const std::atomic_bool* cancelled,bool reload)
+{
+    const auto absolutePath=QFileInfo(path).absoluteFilePath();
+    std::lock_guard lock(cacheMutex);
+    checkCancel(cancelled);
+    if(reload) {
+        // Relocation can replace pixels without changing the file size or timestamp.
+        // Retire raw and fitted entries together. Live graphs keep their pins and budget.
+        cache.remove_if([&](CacheItem& item) {
+            if(item.key.path.compare(absolutePath,Qt::CaseInsensitive)!=0)return false;
+            item.key.path.clear();
+            if(item.value.use_count()>1)return false;
+            cacheBytes-=item.value->pixels.sizeInBytes();
+            return true;
+        });
+    }
+    auto image=decodeLocked(absolutePath,cancelled);
+    Asset asset;asset.kind=AssetKind::Image;asset.path=absolutePath;asset.image=image->info;
+    return asset;
+}
 StillImageCacheStats stillImageCacheStats(){std::lock_guard lock(cacheMutex);return{cacheBytes,decodeCount};}
 void clearUnusedStillImages(){std::lock_guard lock(cacheMutex);for(auto it=cache.begin();it!=cache.end();)if(it->value.use_count()==1){cacheBytes-=it->value->pixels.sizeInBytes();it=cache.erase(it);}else ++it;}
 }

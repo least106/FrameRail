@@ -14,7 +14,7 @@ struct StillImage { QImage pixels; ImageInfo info; };
 // cannot be evicted to conceal memory use. Decode/conversion is single-flight.
 std::shared_ptr<const StillImage> decodedStillImage(const QString& path, const std::atomic_bool* cancelled = nullptr);
 std::shared_ptr<const StillImage> fittedStillImage(const QString& path, QSize canvas);
-Asset probeStillImage(const QString& path, const std::atomic_bool* cancelled = nullptr);
+Asset probeStillImage(const QString& path, const std::atomic_bool* cancelled = nullptr, bool reload = false);
 bool isStillImagePath(const QString& path);
 QColorSpace bt709ImageColorSpace();
 struct StillImageCacheStats { qint64 bytes = 0; quint64 decodes = 0; };

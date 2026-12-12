@@ -1,0 +1,137 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -3961,9 +3961,12 @@ static void producer_set_up_video(producer_avformat self, mlt_frame frame)
+         pthread_mutex_unlock(&self->video_mutex);
+ }
+ 
++static int audio_codec_init(producer_avformat self, int index, mlt_properties properties);
++
+ static int seek_audio(producer_avformat self, mlt_position position, double timecode)
+ {
+     int paused = 0;
++    int reset_decoders = 0;
+ 
+     pthread_mutex_lock(&self->packets_mutex);
+ 
+@@ -3981,17 +3984,34 @@ static int seek_audio(producer_avformat self, mlt_position position, double time
+             && mlt_properties_get_int(MLT_PRODUCER_PROPERTIES(self->parent), "mute_on_pause")) {
+             // We're paused - silence required
+             paused = 1;
+-        } else if (position < self->audio_expected || position - self->audio_expected >= 12) {
++        } else if (position != self->audio_expected) {
+             AVFormatContext *context = self->audio_format;
+             int64_t timestamp = llrint(timecode * AV_TIME_BASE);
+             if (context->start_time != AV_NOPTS_VALUE)
+                 timestamp += context->start_time;
+-            if (timestamp < 0)
+-                timestamp = 0;
+-
+-            // Set to the real timecode
+-            if (av_seek_frame(context, -1, timestamp, AVSEEK_FLAG_BACKWARD) != 0)
++            // Retain the established demux seek anchors away from the start.
++            // For negative preroll, the default video stream clamps to time zero
++            // and can omit AAC priming: seek the selected audio stream instead.
++            int seek_index = -1;
++            if (timecode < 0 && self->audio_index >= 0
++                && self->audio_index < (int) context->nb_streams) {
++                seek_index = self->audio_index;
++                timestamp = av_rescale_q(timestamp, AV_TIME_BASE_Q,
++                                         context->streams[seek_index]->time_base);
++            }
++            int seek_result = av_seek_frame(context, seek_index, timestamp, AVSEEK_FLAG_BACKWARD);
++            if (seek_result < 0 && timecode < 0) {
++                // Some demuxers (notably MP3 generic seek) reject targets before
++                // their first index entry. Retry at the valid start only after
++                // negative preroll fails; successful AAC priming is untouched.
++                const int64_t start = context->start_time == AV_NOPTS_VALUE
++                                          ? 0 : FFMAX(context->start_time, 0);
++                seek_result = av_seek_frame(context, -1, start, AVSEEK_FLAG_BACKWARD);
++            }
++            if (seek_result < 0)
+                 paused = 1;
++            else
++                reset_decoders = 1;
+ 
+             // Clear the usage in the audio buffer
+             int i = MAX_AUDIO_STREAMS + 1;
+@@ -4000,6 +4020,25 @@ static int seek_audio(producer_avformat self, mlt_position position, double time
+         }
+     }
+     pthread_mutex_unlock(&self->packets_mutex);
++    if (reset_decoders) {
++        // The caller holds audio_mutex. Reopen outside packets_mutex, since
++        // audio_codec_init also acquires open_mutex.
++        const int selected = self->audio_index;
++        for (int i = 0; i < MAX_AUDIO_STREAMS; ++i) {
++            if (!self->audio_codec[i])
++                continue;
++            if (timecode < 0 && self->audio_codec[i]->codec_id == AV_CODEC_ID_AAC) {
++                // At the beginning restore initial decoder state as well as
++                // overlap: FFmpeg AAC flush does not reset its PNS random state.
++                avcodec_free_context(&self->audio_codec[i]);
++                if (!audio_codec_init(self, i, MLT_PRODUCER_PROPERTIES(self->parent)))
++                    paused = 1;
++            } else {
++                avcodec_flush_buffers(self->audio_codec[i]);
++            }
++        }
++        self->audio_index = selected;
++    }
+     return paused;
+ }
+ 
+@@ -4149,7 +4188,6 @@ static int decode_audio(producer_avformat self,
+                                 context->streams[index]->time_base);
+         int64_t int_position = llrint(timebase * pts * fps);
+         int64_t req_position = llrint(timecode * fps);
+-        int64_t req_pts = floor(timecode / timebase);
+ 
+         mlt_log_debug(MLT_PRODUCER_SERVICE(self->parent),
+                       "A pkt.pts %" PRId64 " pkt->dts %" PRId64 " req_pos %" PRId64
+@@ -4167,10 +4205,13 @@ static int decode_audio(producer_avformat self,
+                 ahead_threshold = 4;
+             }
+ 
+-            if (req_pts > pts) {
+-                // We are behind, so skip some
++            if (timecode > timebase * pts) {
++                // Preserve the requested sample position. Rounding the request
++                // down to a container tick (e.g. Matroska milliseconds) loses
++                // up to one tick before conversion to audio samples.
++                // Keep the existing packet timestamp uncertainty margin.
+                 int sample_error_margin = ceil(timebase * codec_context->sample_rate);
+-                int sample_delta = lrint(timebase * (req_pts - pts) * codec_context->sample_rate);
++                int sample_delta = lrint((timecode - timebase * pts) * codec_context->sample_rate);
+                 if (sample_delta > sample_error_margin) {
+                     *ignore = sample_delta;
+                 }
+@@ -4232,7 +4273,10 @@ static int producer_get_audio(mlt_frame frame,
+                 mlt_properties_pass_property(MLT_FRAME_PROPERTIES(frame),
+                                              MLT_FRAME_PROPERTIES(original),
+                                              "channel_layout");
+-                goto done_get_audio;
++                // Cached PCM does not advance the decoder or its sample buffer.
++                // Preserve the actual decode position for the next uncached frame.
++                pthread_mutex_unlock(&self->audio_mutex);
++                return 0;
+             }
+         }
+     }
+@@ -4249,7 +4293,7 @@ static int producer_get_audio(mlt_frame frame,
+     int ignore[MAX_AUDIO_STREAMS] = {0};
+ 
+     // Flag for paused (silence)
+-    double timecode = self->audio_expected > 0 ? real_timecode : FFMAX(real_timecode - 0.25, 0.0);
++    double timecode = real_timecode - 0.25;
+     paused = seek_audio(self, position, timecode);
+ 
+     // Initialize ignore for all streams from the seek return value
+@@ -4503,8 +4547,6 @@ static int producer_get_audio(mlt_frame frame,
+         mlt_frame_get_audio(frame, buffer, format, frequency, channels, samples);
+     }
+ 
+-done_get_audio:
+-
+     // Regardless of speed (other than paused), we expect to get the next frame
+     if (!paused)
+         self->audio_expected = position + 1;

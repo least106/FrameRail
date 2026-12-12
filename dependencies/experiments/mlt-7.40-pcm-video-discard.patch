@@ -1,0 +1,28 @@
+diff --git a/src/modules/avformat/producer_avformat.c b/src/modules/avformat/producer_avformat.c
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -380,6 +380,7 @@
+ static void apply_properties(void *obj, mlt_properties properties, int flags);
+ static int video_codec_init(producer_avformat self, int index, mlt_properties properties);
+ static void get_audio_streams_info(producer_avformat self);
++static int coarse_pcm(producer_avformat self, int index);
+ static mlt_audio_format pick_audio_format(int sample_fmt);
+ static int pick_av_pixel_format(int *pix_fmt, int full_range);
+ static void property_changed(mlt_service owner, producer_avformat self, char *name);
+@@ -1868,6 +1869,16 @@
+                                              properties,
+                                              AV_OPT_FLAG_DECODING_PARAM);
+                         avformat_find_stream_info(self->audio_format, NULL);
++                        // A Matroska PCM index walks the audio packets in order. The
++                        // separate audio reader never supplies pictures to the video decoder.
++                        if (coarse_pcm(self, self->audio_index)
++                            && av_match_name("matroska", self->audio_format->iformat->name)) {
++                            for (unsigned i = 0; i < self->audio_format->nb_streams; ++i) {
++                                AVStream *stream = self->audio_format->streams[i];
++                                if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
++                                    stream->discard = AVDISCARD_ALL;
++                            }
++                        }
+                         startup_emit(self, "audio_format_and_info", audio_begin, 0);
+                     } else {
+                         self->audio_format = self->video_format;

@@ -17,10 +17,20 @@
 #include <set>
 using namespace cut;
 namespace {
-QImage image(Graph& graph,int at)
+QImage image(Graph& graph,int at,Mlt::Filter* exportColor=nullptr)
 {
     graph.root->seek(at);auto f=std::unique_ptr<Mlt::Frame>(graph.root->get_frame());require(f&&f->is_valid(),"输出比较读帧失败。");
-    auto format=mlt_image_rgb;int w=1920,h=1080;auto* pixels=f->get_image(format,w,h);
+    int w=graph.profile.width(),h=graph.profile.height();
+    if(exportColor){
+        // Match the avformat consumer's input before comparing its encoded output in RGB.
+        f->set("consumer.rescale","bilinear");
+        f->set("consumer.color_range","tv");
+        auto intermediate=mlt_image_yuv422;
+        require(f->get_image(intermediate,w,h)&&intermediate==mlt_image_yuv422,"读取编码前的 YUV 参考帧失败。");
+        // An empty picture track supplies a color frame with no YUV-to-RGB callback.
+        exportColor->process(*f);
+    }
+    auto format=mlt_image_rgb;auto* pixels=f->get_image(format,w,h);
     require(pixels&&format==mlt_image_rgb&&w==1920&&h==1080,"对照帧规格不正确。");return QImage(pixels,w,h,w*3,QImage::Format_RGB888).copy();
 }
 using Stereo=std::array<std::vector<float>,2>;
@@ -119,13 +129,14 @@ int main(int argc,char** argv)
     QApplication app(argc,argv);
     try{
         Runtime runtime;const auto args=app.arguments();
-        require(args.size()>=6,"用法：verify-export <工程> <输出> <起点> <终点> <结果.json> [--frames-dir <新目录>] [--sparse-pictures] [--strict-audio] [--sample-audio] [--audio-evidence-dir <新目录>]");
-        QString framesDir,audioEvidenceDir;bool sparsePictures=false,strict=false,sampledAudio=false;QStringList options;
+        require(args.size()>=6,"用法：verify-export <工程> <输出> <起点> <终点> <结果.json> [--frames-dir <新目录>] [--sparse-pictures] [--encoder-input-reference] [--strict-audio] [--sample-audio] [--audio-evidence-dir <新目录>]");
+        QString framesDir,audioEvidenceDir;bool sparsePictures=false,strict=false,sampledAudio=false,encoderInput=false;QStringList options;
         for(int i=6;i<args.size();++i){
             const auto option=args[i];require(!options.contains(option),"重复的画面对照选项。");options.append(option);
             if(option=="--frames-dir"){require(i+1<args.size(),"缺少截图目录。");framesDir=args[++i];require(!framesDir.isEmpty(),"截图目录为空。");}
             else if(option=="--audio-evidence-dir"){require(i+1<args.size(),"缺少 PCM 证据目录。");audioEvidenceDir=args[++i];require(!audioEvidenceDir.isEmpty(),"PCM 证据目录为空。");}
             else if(option=="--sparse-pictures")sparsePictures=true;
+            else if(option=="--encoder-input-reference")encoderInput=true;
             else if(option=="--strict-audio")strict=true;
             else if(option=="--sample-audio"){sampledAudio=true;strict=true;}
             else require(false,"未知的画面对照选项："+option);
@@ -157,8 +168,13 @@ int main(int argc,char** argv)
         // Strict MP4 acceptance keeps exact gap and zoom boundaries for manual review as well as numeric comparison.
         if(strict&&!sparsePictures)for(int at:{119,120,239,240,269,270,359,360})if(at>=begin&&at<end)snapshots.insert(at);
         for(int at:snapshots)points.insert(at);
+        std::unique_ptr<Mlt::Filter> exportColor;
+        if(encoderInput){
+            exportColor=std::make_unique<Mlt::Filter>(reference->profile,"avcolor_space");
+            require(exportColor->is_valid(),"无法创建参考帧颜色转换器。");
+        }
         QJsonArray frames;double worst=0,totalSquared=0;int worstFrame=begin;
-        for(int at:points){auto a=image(*reference,at),b=image(*output,at-begin);double sum=0;int count=0;
+        for(int at:points){auto a=image(*reference,at,exportColor.get()),b=image(*output,at-begin);double sum=0;int count=0;
             for(int y=0;y<a.height();y+=4)for(int x=0;x<a.width()*3;x+=4){const auto delta=double(a.constScanLine(y)[x])-b.constScanLine(y)[x];sum+=delta*delta;++count;}
             const double mse=sum/count,rmse=std::sqrt(mse);totalSquared+=mse;
             const bool newWorst=at==begin||rmse>worst;if(newWorst){worst=rmse;worstFrame=at;}
@@ -172,7 +188,7 @@ int main(int argc,char** argv)
             }
         }
         const double sampledMse=totalSquared/frames.size();
-        QJsonObject pictureReport{{"frames",frames},{"worstRgbRmse",worst},{"worstFrame",worstFrame},
+        QJsonObject pictureReport{{"pictureReference",encoderInput?"encoder-input-yuv422":"direct-project-rgb"},{"frames",frames},{"worstRgbRmse",worst},{"worstFrame",worstFrame},
             {"sampledRgbRmse",std::sqrt(sampledMse)},
             {"sampledRgbPsnrDb",sampledMse>0?QJsonValue(10*std::log10(255.*255./sampledMse)):QJsonValue()},
             {"framesDirectory",framesDir},{"audioCompared",false},{"pictureTolerancePassed",worst<8},

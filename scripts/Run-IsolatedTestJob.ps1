@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory=$true)][string]$TestRoot)
+param([Parameter(Mandatory=$true)][string]$TestRoot)
 $ErrorActionPreference='Stop'
 $taskRoot=[IO.Path]::GetFullPath($TestRoot)
 $taskPointer=Get-Content -LiteralPath "$taskRoot\.jobs\request.json" -Raw | ConvertFrom-Json
@@ -47,11 +47,32 @@ public static class FrameRaiProbeDesktop {
  } else {
   $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Run-IsolatedTestSuite.ps1",'-TestRoot',$taskRoot)
   switch($taskMode){
-   {$_ -in @('DecodeCorrectness','DecodeShort','DecodeFull','DecodeRegression','DecodeFallback','DecodeStartupLegacy','DecodeStartupDiagnostic','DecodeStartupBefore','DecodeStartupAfter','DecodeStartupDiagnosticAfter','DecodeStartupCorrectness','DecodeStartupFallback','DecodeStartupRegression')} {
+   {$_ -in @('DecodeCorrectness','DecodeShort','DecodeFull','DecodeRegression','DecodeFallback','DecodeSourcePerformance','DecodeSourceDiagnostic','DecodeSourceCorrectness','DecodeSourcePcm','DecodeSourceLongPcm','DecodeSourceHeadSeek','DecodeStartupLegacy','DecodeStartupDiagnostic','DecodeStartupBefore','DecodeStartupAfter','DecodeStartupDiagnosticAfter','DecodeStartupCorrectness','DecodeStartupFallback','DecodeStartupRegression')} {
     $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-DecodeComparison.ps1",'-Mode',$taskMode.Substring(6))
    }
    {$_ -in @('StillImages','StillRegression','StillAcceptance')} {
     $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-StillImages.ps1",'-Mode',$taskMode.Substring(5))
+   }
+   'CompressedAudioPrepare' {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-MixedTimeline.ps1",'-CompressedAudioBoundary','-PrepareOnly','-TestRoot',$taskRoot)
+   }
+   {$_ -in @('MixedAssetChange','InvalidRelocation','CompressedAudioBoundary','ReimportMp4','ReimportMonitor')} {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-MixedTimeline.ps1",('-'+$taskMode),'-TestRoot',$taskRoot)
+   }
+   'ExportSourceChange' {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-MixedTimeline.ps1",'-ExportSourceChange','-TestRoot',$taskRoot)
+   }
+   'Bt601Color' {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-MixedTimeline.ps1",'-Bt601Color','-TestRoot',$taskRoot)
+   }
+   'PreviewColor' {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-MixedTimeline.ps1",'-PreviewColor','-TestRoot',$taskRoot)
+   }
+   'MixedTimeline' {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-MixedTimeline.ps1",'-TestRoot',$taskRoot)
+   }
+   'PreviewPcmIndex' {
+    $taskArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\Test-PreviewPcmIndex.ps1",'-TestRoot',$taskRoot)
    }
    'Smoke' {}
    'Full' {$taskArgs+='-Full'}

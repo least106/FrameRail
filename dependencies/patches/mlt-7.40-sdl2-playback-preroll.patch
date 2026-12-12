@@ -1,0 +1,50 @@
+--- a/src/modules/sdl2/consumer_sdl2_audio.c
++++ b/src/modules/sdl2/consumer_sdl2_audio.c
+@@ -568,6 +568,7 @@ static void *consumer_thread(void *arg)
+     int init_audio = 1;
+     int init_video = 1;
+     mlt_frame frame = NULL;
++    mlt_frame next_audio_frame = NULL;
+     mlt_properties properties = NULL;
+     int64_t duration = 0;
+     int64_t playtime = mlt_properties_get_int(consumer_props, "video_delay") * 1000;
+@@ -582,7 +583,8 @@ static void *consumer_thread(void *arg)
+     // Loop until told not to
+     while (self->running) {
+         // Get a frame from the attached producer
+-        frame = mlt_consumer_rt_frame(consumer);
++        frame = next_audio_frame ? next_audio_frame : mlt_consumer_rt_frame(consumer);
++        next_audio_frame = NULL;
+ 
+         // Ensure that we have a frame
+         if (frame) {
+@@ -591,6 +593,19 @@ static void *consumer_thread(void *arg)
+ 
+             // Get the speed of the frame
+             double speed = mlt_properties_get_double(properties, "_speed");
++
++            // On a cold cut, the second source may still be opening when the
++            // device exhausts frame one. Have frame two ready before starting
++            // either the sound device or its synchronized video thread.
++            if (init_video && speed == 1.0
++                && mlt_properties_get_int(consumer_props, "framerai.audio_preroll")) {
++                next_audio_frame = mlt_consumer_rt_frame(consumer);
++                if (!self->running) {
++                    mlt_frame_close(frame);
++                    frame = NULL;
++                    break;
++                }
++            }
+ 
+             // Clear refresh
+             mlt_events_block(consumer_props, consumer_props);
+@@ -658,6 +673,9 @@ static void *consumer_thread(void *arg)
+         }
+     }
+ 
++    if (next_audio_frame)
++        mlt_frame_close(next_audio_frame);
++
+     // Kill the video thread
+     if (init_video == 0) {
+         pthread_mutex_lock(&self->video_mutex);

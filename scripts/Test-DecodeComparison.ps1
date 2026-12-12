@@ -1,4 +1,4 @@
-﻿param([ValidateSet('Correctness','Short','Full','Regression','Fallback','StartupLegacy','StartupDiagnostic','StartupBefore','StartupAfter','StartupDiagnosticAfter','StartupCorrectness','StartupFallback','StartupRegression')][string]$Mode='Correctness')
+﻿param([ValidateSet('Correctness','Short','Full','Regression','Fallback','SourcePerformance','SourceDiagnostic','SourceCorrectness','SourcePcm','SourceLongPcm','SourceHeadSeek','StartupLegacy','StartupDiagnostic','StartupBefore','StartupAfter','StartupDiagnosticAfter','StartupCorrectness','StartupFallback','StartupRegression')][string]$Mode='Correctness')
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot\Test-Session.ps1"
 $taskSession=Assert-IsolatedTestSession
@@ -11,7 +11,7 @@ if(Test-Path -LiteralPath $taskDirectory){throw 'Decode experiment directory alr
 New-Item -ItemType Directory -Path $taskDirectory | Out-Null
 $taskProcesses=@();$taskTrials=@();$taskFailures=@();$taskFailure=$null
 $taskOldDirectory=Get-Location;$taskSaved=@{}
-foreach($taskKey in @('SDL_AUDIODRIVER','MLT_AVFORMAT_HWACCEL','MLT_AVFORMAT_HWACCEL_DEVICE','LOCALCUT_DECODE_DIAGNOSTIC','MLT_AVFORMAT_HWACCEL_PPS','LOCALCUT_STILL_DIR','LOCALCUT_PREVIEW_TIMING','LOCALCUT_CUDA_PRIMARY_CONTEXT')){$taskSaved[$taskKey]=[Environment]::GetEnvironmentVariable($taskKey,'Process')}
+foreach($taskKey in @('MLT_REPOSITORY','SDL_AUDIODRIVER','MLT_AVFORMAT_HWACCEL','MLT_AVFORMAT_HWACCEL_DEVICE','LOCALCUT_DECODE_DIAGNOSTIC','MLT_AVFORMAT_HWACCEL_PPS','LOCALCUT_STILL_DIR','LOCALCUT_PREVIEW_TIMING','LOCALCUT_CUDA_PRIMARY_CONTEXT','LOCALCUT_SOURCE_SINGLE_PRODUCER','LOCALCUT_MP3_ENCODER')){$taskSaved[$taskKey]=[Environment]::GetEnvironmentVariable($taskKey,'Process')}
 function Save-DecodeJson([string]$Path,$Value){$Value | ConvertTo-Json -Depth 60 | Set-Content -LiteralPath $Path -Encoding UTF8}
 function Assert-DecodeSnapshot {
  if(-not $taskBinding.files -or @($taskBinding.files).Count -eq 0){throw 'Empty experiment binding'}
@@ -44,7 +44,7 @@ function Invoke-DecodeProcess([string]$Name,[string]$Exe,[string[]]$Arguments,[i
  $taskProcess=$null;$taskCode=1;$taskError=$null;$taskWatch=[Diagnostics.Stopwatch]::StartNew();$taskSamples=@();$taskPrevious=[DecodeLoad]::Read()
  try{
   $taskStart=@{FilePath=$Exe;WorkingDirectory=$ProjectRoot;WindowStyle='Hidden';PassThru=$true;RedirectStandardOutput="$taskLogs\stdout.txt";RedirectStandardError="$taskLogs\stderr.txt"}
-  if($Exe.StartsWith($taskBin+'\',[StringComparison]::OrdinalIgnoreCase)){$taskStart.Remove('WindowStyle');$taskStart.NoNewWindow=$true}
+  if($Exe.StartsWith($taskBin+'\',[StringComparison]::OrdinalIgnoreCase) -or $Exe.StartsWith((Join-Path $ProjectRoot '.deps\build\source-preview-baseline\'),[StringComparison]::OrdinalIgnoreCase)){$taskStart.Remove('WindowStyle');$taskStart.NoNewWindow=$true}
   if($taskArgs.Count){$taskStart.ArgumentList=$taskArgs}
   $taskProcess=Start-Process @taskStart;[void]$taskProcess.Handle
   while(-not $taskProcess.WaitForExit(1000)){
@@ -66,7 +66,7 @@ function Invoke-DecodeProcess([string]$Name,[string]$Exe,[string[]]$Arguments,[i
    }}catch{$taskCode=1;$taskError=$_.Exception.Message}finally{$taskProcess.Dispose()}
   }
   $taskWatch.Stop()
-  $taskRecord=[pscustomobject]@{name=$Name;exe=$Exe;arguments=$Arguments;exitCode=$taskCode;error=$taskError;seconds=$taskWatch.Elapsed.TotalSeconds;session=$taskSession.Id;account=$taskSession.Account;decode=$env:MLT_AVFORMAT_HWACCEL;device=$env:MLT_AVFORMAT_HWACCEL_DEVICE;primaryContext=$env:LOCALCUT_CUDA_PRIMARY_CONTEXT;previewTiming=$env:LOCALCUT_PREVIEW_TIMING;decodeDiagnostic=$env:LOCALCUT_DECODE_DIAGNOSTIC;logs=$taskLogs;load=$taskSamples}
+  $taskRecord=[pscustomobject]@{name=$Name;exe=$Exe;arguments=$Arguments;exitCode=$taskCode;error=$taskError;seconds=$taskWatch.Elapsed.TotalSeconds;session=$taskSession.Id;account=$taskSession.Account;decode=$env:MLT_AVFORMAT_HWACCEL;device=$env:MLT_AVFORMAT_HWACCEL_DEVICE;primaryContext=$env:LOCALCUT_CUDA_PRIMARY_CONTEXT;sourceSingleProducer=$env:LOCALCUT_SOURCE_SINGLE_PRODUCER;previewTiming=$env:LOCALCUT_PREVIEW_TIMING;decodeDiagnostic=$env:LOCALCUT_DECODE_DIAGNOSTIC;logs=$taskLogs;load=$taskSamples}
   $script:taskProcesses+=$taskRecord;Save-DecodeJson "$taskLogs\result.json" $taskRecord
  }
  Write-Host "$Name : exit $taskCode"
@@ -132,11 +132,38 @@ function Invoke-DecodeExport([string]$Name,[string]$Project,[string]$Decode,[swi
 try{
  $env:LOCALCUT_CUDA_PRIMARY_CONTEXT=if($Mode -in @('StartupAfter','StartupDiagnosticAfter','StartupCorrectness','StartupFallback','StartupRegression')){'1'}else{$null}
  $env:LOCALCUT_PREVIEW_TIMING=$null
+ $env:LOCALCUT_SOURCE_SINGLE_PRODUCER=$null
  Set-Location -LiteralPath $ProjectRoot;$env:SDL_AUDIODRIVER='dummy';$env:LOCALCUT_STILL_DIR=Join-Path $taskDirectory 'fixtures'
  Assert-DecodeSnapshot
+ # A test deployment can share its base MLT installation with the editor through
+ # a junction. Load a candidate from the separately fingerprinted module directory.
+ if($taskBinding.conditions.mltRepository){
+  $taskRepository=(Resolve-Path -LiteralPath $taskBinding.conditions.mltRepository).Path
+  $taskBoundPaths=@($taskBinding.files | ForEach-Object {$_.path})
+  $taskAvformat=Join-Path $taskRepository 'mltavformat.dll'
+  if($taskAvformat -notin $taskBoundPaths){throw 'Candidate avformat module is missing from deployment binding'}
+  foreach($taskModule in Get-ChildItem -LiteralPath $taskRepository -File -Filter '*.dll'){
+   if($taskModule.FullName -notin $taskBoundPaths){throw "Unbound MLT module: $($taskModule.FullName)"}
+  }
+  $env:MLT_REPOSITORY=$taskRepository
+ }
  Copy-Item -LiteralPath "$ProjectRoot\.deps\decode-deployment.json" -Destination "$taskDirectory\deployment.json"
  Copy-Item -LiteralPath "$ProjectRoot\.deps\decode-config.json" -Destination "$taskDirectory\config.json"
- Save-DecodeJson "$taskDirectory\plan.json" ([pscustomobject]@{mode=$Mode;primaryContext=$env:LOCALCUT_CUDA_PRIMARY_CONTEXT;job=$env:FRAMERAI_TEST_JOB_ID;account=$taskSession.Account;sid=$taskSession.UserSid;session=$taskSession.Id;rgbRmseLimit=1;exportRgbLimit=8;audioNormalizedLimit=.12;silenceAbsoluteLimit=.00001;identifiableLag=0;preview='960x540, distinct request version/serial at paint completion';encoding='h264_nvenc p5 CQ20 MP4 AAC320k';improvementThreshold=.10;baselineVariation='range of three software rounds';cache='OS cache not flushed; first process and warmup separate; never called cold';timing='program presentation excludes RDP transport and physical scanout';affinity='unchanged, auxiliary load recorded';order=@('warmup:software,cuda','round1:software,cuda','round2:cuda,software','round3:software,cuda')})
+ if($Mode -eq 'SourceLongPcm'){
+  Save-DecodeJson "$taskDirectory\plan.json" ([pscustomobject]@{
+   mode=$Mode;job=$env:FRAMERAI_TEST_JOB_ID;account=$taskSession.Account;session=$taskSession.Id
+   durationSeconds=960;nativeRate=44100;outputRate=48000;timeBase='1/1000';channels=2;packetSamples=@(997,1531)
+   inputs=@('PCM audio only','same PCM packets with copied real video','same video with a gap in PCM packets');decoder='software';sdl='dummy'
+   order=@('warmup','round1','round2','round3','separate packet trace','sparse cancellation trace');cache='system cache retained; fresh process per pass'
+   endpoints=@('reader PCM','matching SDL frame','Qt ruler release and resume, audio on then video-only control')
+   directMaxError=.0001;sdlMaxError=.001;identifiableLagSamples=0;reference='independent sequential FFmpeg decode'
+  })
+ }else{
+  Save-DecodeJson "$taskDirectory\plan.json" ([pscustomobject]@{mode=$Mode;primaryContext=$env:LOCALCUT_CUDA_PRIMARY_CONTEXT;job=$env:FRAMERAI_TEST_JOB_ID;account=$taskSession.Account;sid=$taskSession.UserSid;session=$taskSession.Id;rgbRmseLimit=1;exportRgbLimit=8;audioNormalizedLimit=.12;silenceAbsoluteLimit=.00001;identifiableLag=0;preview='960x540, distinct request version/serial at paint completion';encoding='h264_nvenc p5 CQ20 MP4 AAC320k';improvementThreshold=.10;baselineVariation='range of three software rounds';cache='OS cache not flushed; first process and warmup separate; never called cold';timing='program presentation excludes RDP transport and physical scanout';affinity='unchanged, auxiliary load recorded';order=@('warmup:software,cuda','round1:software,cuda','round2:cuda,software','round3:software,cuda')})
+ }
+ if($Mode -like 'Source*' -and $Mode -ne 'SourceLongPcm'){
+  Save-DecodeJson "$taskDirectory\source-plan.json" ([pscustomobject]@{mode=$Mode;baselineCommit='706bba3150a1a6068850ebf252f96953645e3b01';baselineDirectory='.deps/build/source-preview-baseline';candidate='LOCALCUT_SOURCE_SINGLE_PRODUCER=1';softwareOnlyTiming=$true;defaultAdoption=$true;absolutePcmGate='Decided from current strict PCM reports; never inferred from performance or comparative equality';order=@('warmup:baseline,candidate','round1:baseline,candidate','round2:candidate,baseline','round3:baseline,candidate');sourceImportFraction=.10;absoluteImprovement='exceeds baseline three-round range';regression='all three candidate values worse and median delta exceeds baseline range';diagnosticTiming='separate job; disabled in SourcePerformance'})
+ }
  Set-DecodeMode 'software'
  Invoke-DecodeProcess 'ffmpeg-version' (Join-Path $env:LOCALCUT_FFMPEG_BIN 'ffmpeg.exe') @('-version') 15
  $taskNvidia=(Get-Command nvidia-smi.exe -ErrorAction Stop).Source
@@ -230,6 +257,84 @@ try{
     Invoke-DecodeProcess $taskCompareName "$taskBin\decode-correctness.exe" @('compare-preview',"$taskDirectory\preview-$taskScene-r$taskRound-software.json","$taskDirectory\preview-$taskScene-r$taskRound-cuda.json","$taskDirectory\$taskCompareName.json") 120
    }
   }
+ }elseif($Mode -in @('SourcePerformance','SourceDiagnostic')){
+  $taskBaseline=Join-Path $ProjectRoot '.deps\build\source-preview-baseline'
+  foreach($taskRound in 0..3){
+   $taskOrder=@('baseline','candidate');if($taskRound -eq 2){$taskOrder=@('candidate','baseline')}
+   $taskScenes=if($Mode -eq 'SourceDiagnostic'){@('motion')}else{@('motion','mixed')}
+   foreach($taskScene in $taskScenes){foreach($taskVariant in $taskOrder){
+    Set-DecodeMode 'software'
+    $env:LOCALCUT_PREVIEW_TIMING=if($Mode -eq 'SourceDiagnostic'){'1'}else{$null}
+    if($Mode -eq 'SourcePerformance'){$env:LOCALCUT_DECODE_DIAGNOSTIC=$null}
+    $env:LOCALCUT_SOURCE_SINGLE_PRODUCER=if($taskVariant -eq 'candidate'){'1'}else{$null}
+    $taskName="source-$taskScene-r$taskRound-$taskVariant"
+    $taskExecutable=if($taskVariant -eq 'baseline'){"$taskBaseline\decode-preview-benchmark.exe"}else{"$taskBin\decode-preview-benchmark.exe"}
+    $taskArguments=@($taskConfig.source,$taskConfig.$taskScene,"$taskDirectory\$taskName.json")
+    if($Mode -eq 'SourceDiagnostic'){$taskArguments+='--startup-only'}
+    Invoke-DecodeProcess $taskName $taskExecutable $taskArguments 240
+    $taskEvidence=$null;if($Mode -eq 'SourceDiagnostic'){$taskEvidence=Read-DecodeEvidence $taskName 'software'}
+    $taskTrials+=[pscustomobject]@{kind='source-preview';variant=$taskVariant;round=$taskRound;scene=$taskScene;report="$taskDirectory\$taskName.json";evidence=$taskEvidence}
+   }
+    if($Mode -eq 'SourcePerformance'){Invoke-DecodeProcess "source-$taskScene-r$taskRound-compare" "$taskBin\decode-correctness.exe" @('compare-source-preview',"$taskDirectory\source-$taskScene-r$taskRound-baseline.json","$taskDirectory\source-$taskScene-r$taskRound-candidate.json","$taskDirectory\source-$taskScene-r$taskRound-compare.json") 120}
+   }
+  }
+ }elseif($Mode -eq 'SourceLongPcm'){
+  Set-DecodeMode 'software'
+  $env:LOCALCUT_DECODE_DIAGNOSTIC=$null
+  $taskFixtures=Join-Path $taskDirectory 'long-pcm'
+  $taskShell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  Invoke-DecodeProcess 'prepare-long-pcm' $taskShell @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\New-LongPcmFixture.ps1",'-Video',$taskConfig.source,'-Directory',$taskFixtures) 300
+  foreach($taskPass in @('warmup','round1','round2','round3','index-trace')){
+   $taskKind=if($taskPass -eq 'index-trace'){'trace'}else{'timing'}
+   $taskReport=Join-Path $taskDirectory ("long-pcm-$taskPass.json")
+   Invoke-DecodeProcess ("long-pcm-$taskPass") "$taskBin\long-pcm-benchmark.exe" @($taskFixtures,$taskReport,$taskKind) 300
+   if((Get-Content -LiteralPath $taskReport -Raw -Encoding UTF8|ConvertFrom-Json).status -ne 'success'){throw "Incomplete long PCM report: $taskPass"}
+  }
+  $taskSparse=Join-Path $taskFixtures 'sparse.mkv'
+  $taskGapReport=Join-Path $taskDirectory 'long-pcm-gap-trace.json'
+  Invoke-DecodeProcess 'prepare-pcm-gap' (Join-Path $env:LOCALCUT_FFMPEG_BIN 'ffmpeg.exe') @('-nostdin','-hide_banner','-v','error','-n','-i',(Join-Path $taskFixtures 'video-pcm.mkv'),'-map','0:v:0','-map','0:a:0','-c','copy','-bsf:a',"noise=amount=0:drop='between(pts,3008,954999)'",$taskSparse) 300
+  Invoke-DecodeProcess 'long-pcm-gap-trace' "$taskBin\long-pcm-benchmark.exe" @($taskFixtures,$taskGapReport,'gap-trace',$taskSparse) 300
+  $taskTimedReports=@(1..3|ForEach-Object {Join-Path $taskDirectory "long-pcm-round$_.json"})
+  & "$PSScriptRoot\Measure-LongPcmResults.ps1" -TimingReports $taskTimedReports -TraceReport (Join-Path $taskDirectory 'long-pcm-index-trace.json') -GapTraceReport $taskGapReport -OutputPath (Join-Path $taskDirectory 'long-pcm-summary.json')
+ }elseif($Mode -in @('SourcePcm','SourceHeadSeek')){
+  Save-DecodeJson "$taskDirectory\pcm-plan.json" ([pscustomobject]@{reference='Independent FFmpeg sequential decode';signal='Nonperiodic stereo chirps and asymmetric transients; WAV 48k/44.1k, tagged CBR MP3 48k, VBR MP3 44.1k, MPEG-2 MP3 24k, untagged MP3 48k, dual-stream MKV, AAC MP4 and real source';graphs=@('original','single-producer');directPcmLimit=.0001;sdlPcmLimit=.001;identifiableLagSamples=0;alignment='In place; best lag is diagnostic only, never used to shift';mp3Audibility='Non-silent fixture peak >0.01; does not establish alignment';focusedSelection='MP3 audibility, strict MP3 and AAC direct/SDL seeks, and a trimmed MP3 program export';native44='Separately measured to distinguish timestamp precision from resampling';defaultSourceGraph='single-producer';mltRepository=$env:MLT_REPOSITORY})
+  Set-DecodeMode 'software'
+  $env:LOCALCUT_DECODE_DIAGNOSTIC=$null
+  if($taskConfig.mp3Encoder -ne $taskBinding.conditions.mp3Encoder){throw 'MP3 fixture encoder differs from frozen binding'}
+  $env:LOCALCUT_MP3_ENCODER=[string]$taskConfig.mp3Encoder
+  if(-not $env:LOCALCUT_MP3_ENCODER -or -not (Test-Path -LiteralPath $env:LOCALCUT_MP3_ENCODER)){throw 'Configure mp3Encoder for the test-only libmp3lame fixture encoder'}
+  $taskPcmArgs=@('-o',"$taskDirectory\source-pcm.txt,txt")
+  if($Mode -eq 'SourceHeadSeek'){$taskPcmArgs+=@('mp3ReturnsAudio','headSeek','trimmedProgram:mp3')}
+  Invoke-DecodeProcess 'source-pcm' "$taskBin\source-pcm-tests.exe" $taskPcmArgs 300
+ }elseif($Mode -eq 'SourceCorrectness'){
+  $env:LOCALCUT_SOURCE_SINGLE_PRODUCER='1'
+  foreach($taskDecode in @('software','cuda','invalid-device')){
+   Set-DecodeMode $taskDecode
+   try {
+    Invoke-DecodeProcess "source-tests-$taskDecode" "$taskBin\source-preview-tests.exe" @('-o',"$taskDirectory\source-tests-$taskDecode.txt,txt") 300
+    if([IO.File]::ReadAllText("$taskDirectory\source-tests-$taskDecode.txt") -notmatch 'Totals:\s+\d+ passed, 0 failed, 0 skipped'){throw "Source suite failed: $taskDecode"}
+   }catch{$taskFailures+=$_.Exception.Message}
+  }
+  # Test the shipping editor default and its rollback on the same two-stream input.
+  Set-DecodeMode 'software'
+  $env:LOCALCUT_DECODE_DIAGNOSTIC=$null
+  $env:LOCALCUT_PREVIEW_TIMING='1'
+  foreach($taskSetting in @('default','rollback')){
+   $taskName="source-graph-$taskSetting"
+   $taskSingle=$taskSetting -eq 'default'
+   $env:LOCALCUT_SOURCE_SINGLE_PRODUCER=if($taskSingle){$null}else{'0'}
+   $taskExpected=if($taskSingle){1}else{2}
+   try {
+    $taskPath=Join-Path $taskDirectory ($taskName+'.json')
+    Invoke-DecodeProcess $taskName "$taskBin\decode-preview-benchmark.exe" @($taskConfig.source,$taskConfig.motion,$taskPath,'--startup-only') 120
+    $taskReport=Get-Content -LiteralPath $taskPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if($taskReport.status -ne 'success' -or $taskReport.sourceSingleProducerEnabled -ne $taskSingle -or @($taskReport.knownSourceOpens).Count -ne 3){throw "Source graph selection failed: $taskSetting"}
+    foreach($taskOpen in (@($taskReport.sourceFirstOpen)+@($taskReport.knownSourceOpens))){
+     $taskConstructed=$taskOpen.pipeline.producerConstruction
+     if(-not $taskConstructed -or @($taskConstructed).Count -ne $taskExpected){throw "Expected $taskExpected source producers: $taskName"}
+    }
+   }catch{$taskFailures+=$_.Exception.Message}
+  }
  }elseif($Mode -eq 'StartupLegacy'){
   foreach($taskDecode in @('software','cuda')){
    Set-DecodeMode $taskDecode
@@ -302,6 +407,7 @@ try{
   }
   if($taskFailures.Count){throw ($taskFailures -join [Environment]::NewLine)}
  }
+ if($taskFailures.Count){throw ($taskFailures -join [Environment]::NewLine)}
  Assert-DecodeSnapshot
 }catch{$taskFailure=$_.Exception.Message;Write-Host $taskFailure}
 finally{

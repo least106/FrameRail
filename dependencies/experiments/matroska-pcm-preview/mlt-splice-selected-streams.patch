@@ -1,0 +1,108 @@
+--- a/src/modules/avformat/producer_avformat.c
++++ b/src/modules/avformat/producer_avformat.c
+@@ -1129,7 +1129,45 @@
+     return current_format;
+ }
+ 
+-static int get_basic_info(producer_avformat self, mlt_profile profile, const char *filename)
++// Experiment for FrameRai's fixed, single-purpose playlist producers only.
++// Never infer a disabled track from an absent (or relative) stream selector.
++enum track_use { BOTH_TRACKS, VIDEO_TRACK, AUDIO_TRACK };
++
++static enum track_use selected_mp4_track(producer_avformat self, const char *filename)
++{
++    AVFormatContext *ctx = self->video_format;
++    mlt_properties props = MLT_PRODUCER_PROPERTIES(self->parent);
++    const char *protocol = avio_find_protocol_name(filename);
++    if (!protocol || strcmp(protocol, "file") || !av_match_ext(filename, "mp4")
++        || !ctx->iformat || ctx->iformat != av_find_input_format("mov")
++        || !ctx->pb || !(ctx->pb->seekable & AVIO_SEEKABLE_NORMAL)
++        || ctx->nb_streams != 2 || ctx->start_time != 0 || self->video_index < 0
++        || self->audio_index < 0 || self->audio_format)
++        return BOTH_TRACKS;
++
++    const AVStream *v = ctx->streams[self->video_index];
++    const AVStream *a = ctx->streams[self->audio_index];
++    if (v->codecpar->codec_id != AV_CODEC_ID_H264 || v->start_time != 0
++        || a->codecpar->codec_id != AV_CODEC_ID_AAC || a->start_time != 0
++        || (v->disposition & AV_DISPOSITION_ATTACHED_PIC)
++        || mlt_properties_get(props, "vstream") || mlt_properties_get(props, "astream")
++        || !mlt_properties_get(props, "video_index") || !mlt_properties_get(props, "audio_index")
++        || !strcmp(mlt_properties_get(props, "audio_index"), "all"))
++        return BOTH_TRACKS;
++
++    int video = mlt_properties_get_int(props, "video_index");
++    int audio = mlt_properties_get_int(props, "audio_index");
++    int hide_image = mlt_properties_get_int(props, "set.test_image");
++    int hide_audio = mlt_properties_get_int(props, "set.test_audio");
++    if (video == self->video_index && audio == -1 && hide_audio && !hide_image)
++        return VIDEO_TRACK;
++    if (audio == self->audio_index && video == -1 && hide_image && !hide_audio)
++        return AUDIO_TRACK;
++    return BOTH_TRACKS;
++}
++
++static int get_basic_info(producer_avformat self, mlt_profile profile, const char *filename,
++                          enum track_use use)
+ {
+     int error = 0;
+ 
+@@ -1180,15 +1218,22 @@
+             self->seekable = av_seek_frame(format, -1, format->start_time, AVSEEK_FLAG_BACKWARD)
+                              >= 0;
+         mlt_properties_set_int(properties, "seekable", self->seekable);
+-        self->dummy_context = format;
+-        self->video_format = NULL;
+-        splice_event("formatOpenBegin", -1, self, NULL);
+-        avformat_open_input(&self->video_format, filename, NULL, NULL);
+-        splice_event("formatOpenEnd", -1, self, NULL);
+-        splice_event("streamInfoBegin", -1, self, NULL);
+-        avformat_find_stream_info(self->video_format, NULL);
+-        splice_event("streamInfoEnd", -1, self, NULL);
+-        format = self->video_format;
++        if (use == AUDIO_TRACK && self->seekable) {
++            // find_first_pts still needs a video clock. Keep the successfully
++            // rewound probe context for that scan, leaving AAC priming in a
++            // separate, freshly opened audio context.
++            splice_event("reuseVideoClock", -1, self, NULL);
++        } else {
++            self->dummy_context = format;
++            self->video_format = NULL;
++            splice_event("formatOpenBegin", -1, self, NULL);
++            avformat_open_input(&self->video_format, filename, NULL, NULL);
++            splice_event("formatOpenEnd", -1, self, NULL);
++            splice_event("streamInfoBegin", -1, self, NULL);
++            avformat_find_stream_info(self->video_format, NULL);
++            splice_event("streamInfoEnd", -1, self, NULL);
++            format = self->video_format;
++        }
+     }
+     self->video_seekable = self->seekable;
+ 
+@@ -1811,7 +1856,8 @@
+             // Find default audio and video streams
+             find_default_streams(self);
+             splice_event("basicInfoBegin", -1, self, NULL);
+-            error = get_basic_info(self, profile, filename);
++            enum track_use use = test_open ? BOTH_TRACKS : selected_mp4_track(self, filename);
++            error = get_basic_info(self, profile, filename, use);
+             splice_event("basicInfoEnd", -1, self, NULL);
+ 
+             // Initialize position info
+@@ -1905,7 +1951,15 @@
+                 // to support independent seeking of audio from video.
+                 // TODO: Is this really necessary?
+                 if (self->audio_index != -1 && self->video_index != -1) {
+-                    if (self->seekable) {
++                    if (self->seekable && use == VIDEO_TRACK) {
++                        // Mirror producer_set_up_audio's discard policy without
++                        // opening an audio demuxer for this video-only producer.
++                        pthread_mutex_lock(&self->open_mutex);
++                        self->audio_index = -1;
++                        set_up_discard(self, -1, self->video_index);
++                        pthread_mutex_unlock(&self->open_mutex);
++                        splice_event("skipAudioOpen", -1, self, NULL);
++                    } else if (self->seekable) {
+                         // And open again for our audio context
+                         const int64_t audio_begin = startup_begin();
+                         splice_event("formatOpenBegin", -1, self, NULL);

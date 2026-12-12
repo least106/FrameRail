@@ -1,0 +1,54 @@
+--- a/src/modules/avformat/consumer_avformat.c
++++ b/src/modules/avformat/consumer_avformat.c
+@@ -1358,12 +1358,14 @@
+         memset(ctx->audio_buf_1, 0, AUDIO_ENCODE_BUFFER_SIZE);
+     }
+ 
+-    // AAC always receives a full codec frame below. Pad the interleaved tail
+-    // before planar conversion so every channel uses the same full-frame stride.
+-    // Otherwise a 640-sample tail is packed at stride 640 but read at stride 1024.
++    // Keep a full-frame layout for each plane, including the final channel.
++    // For MP4, tell the AAC encoder how much of that buffer is presentation audio.
++    int submitted_samples = FFMAX(samples, ctx->audio_input_frame_size);
+     if (ctx->audio_codec_id == AV_CODEC_ID_AAC && samples > 0
+         && samples < ctx->audio_input_frame_size) {
+         const int valid_bytes = samples * ctx->sample_bytes * ctx->channels;
++        if (!strcmp(ctx->oc->oformat->name, "mp4"))
++            submitted_samples = samples;
+         memset(ctx->audio_buf_1 + valid_bytes, 0, frame_length - valid_bytes);
+         samples = ctx->audio_input_frame_size;
+     }
+@@ -1391,7 +1393,7 @@
+                 p = interleaved_to_planar(samples, ctx->channels, p, sizeof(uint8_t));
+             ctx->audio_avframe->nb_samples = FFMAX(samples, ctx->audio_input_frame_size);
+             ctx->audio_avframe->pts = ctx->sample_count[i];
+-            ctx->sample_count[i] += ctx->audio_avframe->nb_samples;
++            ctx->sample_count[i] += submitted_samples;
+             avcodec_fill_audio_frame(ctx->audio_avframe,
+ #if HAVE_FFMPEG_CH_LAYOUT
+                                      codec->ch_layout.nb_channels,
+@@ -1402,6 +1404,7 @@
+                                      (const uint8_t *) p,
+                                      AUDIO_ENCODE_BUFFER_SIZE,
+                                      0);
++            ctx->audio_avframe->nb_samples = submitted_samples;
+             int ret = avcodec_send_frame(codec, samples ? ctx->audio_avframe : NULL);
+             if (ret < 0) {
+                 pkt.size = ret;
+@@ -1471,7 +1474,7 @@
+             }
+             ctx->audio_avframe->nb_samples = FFMAX(samples, ctx->audio_input_frame_size);
+             ctx->audio_avframe->pts = ctx->sample_count[i];
+-            ctx->sample_count[i] += ctx->audio_avframe->nb_samples;
++            ctx->sample_count[i] += submitted_samples;
+             avcodec_fill_audio_frame(ctx->audio_avframe,
+ #if HAVE_FFMPEG_CH_LAYOUT
+                                      codec->ch_layout.nb_channels,
+@@ -1482,6 +1485,7 @@
+                                      (const uint8_t *) ctx->audio_buf_2,
+                                      AUDIO_ENCODE_BUFFER_SIZE,
+                                      0);
++            ctx->audio_avframe->nb_samples = submitted_samples;
+             int ret = avcodec_send_frame(codec, samples ? ctx->audio_avframe : NULL);
+             if (ret < 0) {
+                 pkt.size = ret;

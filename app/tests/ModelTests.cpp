@@ -111,6 +111,19 @@ private slots:
         auto duplicate=reopened.assets.front();duplicate.id=QUuid::createUuid();duplicate.path=dir.filePath("other/missing-relocated.png");reopened.assets.push_back(duplicate);
         const auto labels=assetLabels(reopened.assets);QCOMPARE(labels[asset].name,labels[duplicate.id].name);QVERIFY(labels[asset].context!=labels[duplicate.id].context);
     }
+    void videoColorRangeRoundTrip(){
+        const auto directory=QDir::currentPath();
+        auto p=fixture();
+        auto& video=p.assets.front().streams.front();
+        const auto legacy=p.json(directory);
+        QVERIFY(!Project::fromJson(legacy,directory).assets.front().streams.front().colorRange.has_value());
+        for(const auto& range:{QString(),QStringLiteral("tv"),QStringLiteral("pc")}){
+            video.colorRange=range;
+            QCOMPARE(Project::fromJson(p.json(directory),directory),p);
+        }
+        video.colorRange=QStringLiteral("invalid");
+        QVERIFY_EXCEPTION_THROWN(Project::fromJson(p.json(directory),directory),std::runtime_error);
+    }
     void existingV5IsReadWithoutOverwriting(){
         QTemporaryDir dir(QDir::current().filePath(".deps/prototype/v5-model-XXXXXX"));QVERIFY(dir.isValid());
         const auto original=fixture();auto json=original.json(dir.path());json["version"]=5;auto assets=json["assets"].toArray();
