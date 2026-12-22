@@ -52,6 +52,7 @@ def compare(root, rounds):
                 f"{name}: invalid reference")
         references[name]=pcm
     tiles = [src[2] for src in sources]
+    colors=(Path(__file__).parent/"fixture/monitor-color-modes.txt").exists()
     evidence = [json.loads(line) for line in (root/"loop.jsonl").read_text().splitlines()]
     require(len(evidence)==2*rounds, "Incomplete loop")
     rgb, issues = {}, []
@@ -72,6 +73,7 @@ def compare(root, rounds):
             require((previous["nextPause"],previous["nextPausedNs"])==(r["pausedVersion"],r["pausedNs"])
                     and previous["endNs"]<r["seekNs"],tag+": disjoint playback rounds")
         last_version=version
+        require(r.get("displayMode")==((i%rounds)%3 if colors else None),tag+": wrong monitor mode")
         a=r["audio"]
         pcm = (root/name/f"round-{i%rounds}.s16le").read_bytes()
         require(a["path"]==f"{name}/round-{i%rounds}.s16le" and a["first"]==start*SPF and a["valid"]

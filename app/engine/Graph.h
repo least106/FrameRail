@@ -38,6 +38,7 @@ std::unique_ptr<Graph> stillImageGraph(const Asset& asset, int width, int height
 std::unique_ptr<Graph> stillSourceGraph(const Asset& asset, bool half = false);
 bool singleSourcePreviewEnabled();
 std::unique_ptr<Graph> sourcePreviewGraph(const Asset& asset, int audioStream, bool half = false);
+std::unique_ptr<Graph> sourceTimelinePreviewGraph(const Project& source, bool half);
 std::unique_ptr<Graph> projectPreviewGraph(const Project& project, bool half = false);
 std::unique_ptr<Graph> projectGraph(const Project& project, bool half = false, std::optional<Range> renderRange = {});
 }

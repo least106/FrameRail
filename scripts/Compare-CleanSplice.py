@@ -48,6 +48,45 @@ def opens(record, mode, reader):
     return counts
 
 
+def check_seek(project, run, row, previous):
+    """Reconstruct rolling seeks from the measurements at ruler press."""
+    cut, length = PROJECTS[project]
+    label, target = run["name"], run["startFrame"]
+    clock = run["clockNs"]
+    tag = f"{project}/{label}"
+    require((target, run["endFrame"]) == (row["firstFrame"], row["endFrameExclusive"])
+            and run["pausedFrame"] == target
+            and run["playVersion"] > run["pausedVersion"] > run["previousPlayingVersion"] == previous,
+            f"{tag}: wrong seek target or playback generation")
+    for key in ("frameAtSeekPress", "lastAudioSampleAtSeekPress",
+                "pullSamplesWhileSeeking", "pullSamplesAfterPausedPaint"):
+        require(row[key] == run[key], f"{tag}: inconsistent {key}")
+    old = clock["lastOldAudio"]
+    require(row["responseMs"]["pausedPaintAfterSeek"] == (clock["pausedPaint"]-clock["seekPress"])/1e6
+            and row["responseMs"]["lastOldAfterSeek"] ==
+            (None if old is None else (old-clock["seekPress"])/1e6), f"{tag}: incorrect seek timing")
+    if not previous:
+        require(row["seekDirection"] is None and run["lastAudioSampleAtSeekPress"] is None
+                and old is None and not run["pullSamplesWhileSeeking"],
+                f"{tag}: old playback on fresh start")
+        return None
+
+    frame, sample = run["frameAtSeekPress"], run["lastAudioSampleAtSeekPress"]
+    require(0 <= frame < length and sample is not None and 0 <= sample < length*1600
+            and old is not None and 0 < old <= clock["pausedPaint"]
+            and (old >= clock["seekPress"]) == (run["pullSamplesWhileSeeking"] > 0),
+            f"{tag}: invalid old playback observations")
+    audio_frame = sample // 1600
+    if label == "jump-after":
+        require(max(frame, audio_frame) < cut <= target, f"{tag}: invalid forward crossing")
+        direction = "forward"
+    else:
+        require(target < min(frame, audio_frame), f"{tag}: invalid backward seek")
+        direction = "backward"
+    require(direction == row["seekDirection"], f"{tag}: incorrect seek direction")
+    return direction
+
+
 def check_window(root, project, run, row, program, images, counts):
     label, a, b = run["name"], run["startFrame"], run["endFrame"]
     tag = f"{root.name}/{project}/{label}"
@@ -55,6 +94,8 @@ def check_window(root, project, run, row, program, images, counts):
     device = run["deviceRequests"]
     require(len(pcm) == (b-a)*6400 and pcm == program[a*6400:b*6400] and row["sameProgramS16"]
             and run["contiguous"] and run["firstSample"] == device["firstSample"] == a*1600
+            and run["samples"] == device["samples"] == (b-a)*1600
+            and run["callbacks"] > 0 and device["callbacks"] > 0
             and run["channels"] == 2 and device["validFormat"] and not run["pullSamplesAfterPausedPaint"]
             and not any(device[k] for k in ("startupEmptySamples","underflowSamples","underflows")),
             f"{tag}: PCM, zero fill or seek residue")
@@ -96,16 +137,19 @@ def check_window(root, project, run, row, program, images, counts):
     require(timeline[2][0] <= clocks["firstVideo"]
             and all(pressed <= pub <= taken <= drawn for pub,taken,drawn in zip(*timeline))
             and all(x <= y for x,y in zip(timeline[2],timeline[1][1:])), f"{tag}: paint order")
+    # Two shorter hand-offs can still add up to a stalled picture. Keep
+    # previously recorded missing-frame failures reportable as missing frames.
+    require(skipped or all(drawn-pub < 300_000_000 for pub,drawn in zip(timeline[0],timeline[2])),
+            f"{tag}: publish to paint stalled for at least 300 ms")
     for i,image in enumerate(run["paints"]):
-        key = (project, label, i == 0, image["position"])
+        # A paused seek, fresh start and rolling replay must show the same pixels.
+        key = (project, image["position"])
         require(image["version"] == run["playVersion" if i else "pausedVersion"]
                 and images.setdefault(key, image["rgb"]) == image["rgb"], f"{tag}: RGB mismatch")
     counts.update(windows=1, playing=len(played), published=b-a, missed=len(skipped),
                   missedCuts=int(any(x in skipped for x in [PROJECTS[project][0]-1,PROJECTS[project][0]])),
                   paused=1, samplesPerChannel=len(pcm)//4,
                   crossings=int(a < PROJECTS[project][0] < b))
-    if row["seekDirection"]:
-        counts[row["seekDirection"]] += 1
     times = {key:(clocks[key]-pressed)/1e6 for key in METRICS[:2]}
     times["secondRead"] = (stages[3]["ns"]-stages[2]["ns"])/1e6
     require(all(times[k] == row["responseMs"][k] for k in METRICS[:2])
@@ -215,8 +259,17 @@ def compare(folders):
                     expected = WINDOWS if order == "forward" else WINDOWS[3:]+WINDOWS[2::-1]
                     require(tuple(r["name"] for r in runs) == expected and len(pcm) == length*6400,
                             f"Wrong windows: {project}")
+                    previous = 0
                     for run in runs:
                         row = result["projects"][project]["runs"][run["name"]]
+                        # cold-after and the five following seeks share an editor
+                        # even in reverse order. The other three starts are fresh.
+                        if run["name"] in WINDOWS[:4]:
+                            previous = 0
+                        direction = check_seek(project, run, row, previous)
+                        previous = run["playVersion"]
+                        if direction:
+                            counts[direction] += 1
                         t = check_window(root,project,run,row,pcm,images[mode],counts)
                         skipped = row["display"]["missing"]["notTaken"]
                         if skipped:

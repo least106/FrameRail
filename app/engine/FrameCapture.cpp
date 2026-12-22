@@ -69,7 +69,7 @@ void FrameCapture::start(CaptureRequest request,const QString& requestedFile)
         const double ms=clock.nsecsElapsed()/1.0e6;
         // The queued receiver owns UI lifetime; the worker is joined before
         // this QObject is destroyed. A request stays busy until completion.
-        emit done(path,error,request.label,request.frame.value,ms);running_.store(false);
+        emit done(path,error,request.label,request.frame.value,ms,request.projectEpoch);running_.store(false);
     });}catch(...){running_.store(false);throw;}
 }
 }

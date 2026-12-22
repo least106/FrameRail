@@ -57,8 +57,12 @@ void ffmpegLog(void* object, int level, const char* format, va_list args)
     long long pts;
     const char* fields = header ? "framerai_header stream=%d, pts=%lld, size=%d"
                                 : "read_frame_internal stream=%d, pts=%lld, dts=%*[^,], size=%d";
-    if (std::sscanf(line, fields,
-                    &stream, &pts, &size) != 3 || size <= 0) return;
+#ifdef _MSC_VER
+    const int parsed = ::sscanf_s(line, fields, &stream, &pts, &size);
+#else
+    const int parsed = std::sscanf(line, fields, &stream, &pts, &size);
+#endif
+    if (parsed != 3 || size <= 0) return;
     if (current && !current->decoding) {
         auto* context = static_cast<AVFormatContext*>(object);
         if (current->packets == 0 && context && context->pb) {

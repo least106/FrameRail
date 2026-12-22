@@ -38,7 +38,7 @@ int mp3Priming(const QString &path) {
 }
 std::unique_ptr<Graph> graph(const Asset& a,int stream,bool single) {
     if(single)return sourcePreviewGraph(a,stream,true);
-    Project p;p.assets.push_back(a);p.insert(a.id,{0},a.videoIndex()<0?Track::Original:Track::Video,stream);return projectPreviewGraph(p,true);
+    Project p;p.assets.push_back(a);p.insert(a.id,{0},a.videoIndex()<0?Track::Original:Track::Video,stream);return sourceTimelinePreviewGraph(p,true);
 }
 std::vector<float> audio(Mlt::Frame& frame,int targetRate=48000) {
     auto format=mlt_audio_f32le;int rate=targetRate,channels=2,n=targetRate/30;

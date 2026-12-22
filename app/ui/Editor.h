@@ -26,10 +26,12 @@ namespace cut {
 class VideoSurface final:public QWidget {
     Q_OBJECT
 public:
+    enum class DisplayMode { Original, MatchPng, Split };
     explicit VideoSurface(QWidget* parent=nullptr);
-    void frame(const QImage& image,int position=-1,quint64 version=0,quint64 serial=0){image_=image;position_=position;version_=version;serial_=serial;targetAwaitingPaint_|=!pending_.isEmpty();pending_.clear();update();}
+    void setDisplayMode(DisplayMode mode);
+    void frame(const QImage& image,int position=-1,quint64 version=0,quint64 serial=0){matched_={};image_=image;position_=position;version_=version;serial_=serial;targetAwaitingPaint_|=!pending_.isEmpty();pending_.clear();update();}
     void pending(const QString& text){pending_=text;update();}
-    void clear(const QString& message){image_={};version_=serial_=presentedSerial_=0;position_=presentedPosition_=-1;targetAwaitingPaint_=false;pending_.clear();emptyMessage_=message;update();}
+    void clear(const QString& message){matched_={};image_={};version_=serial_=presentedSerial_=0;position_=presentedPosition_=-1;targetAwaitingPaint_=false;pending_.clear();emptyMessage_=message;update();}
     bool updating()const{return !pending_.isEmpty()||targetAwaitingPaint_;}
     bool awaitingPaint(quint64 version)const{return version_==version && serial_!=presentedSerial_;}
     int presentedPosition()const{return presentedPosition_;}
@@ -38,8 +40,20 @@ public:
 signals:
     void presented(int position,bool hasImage);
     void framePresented(int position,quint64 version,quint64 serial);
-protected:void paintEvent(QPaintEvent*)override;
-private:QImage image_;quint64 version_=0,serial_=0,presentedSerial_=0;int position_=-1,presentedPosition_=-1;bool targetAwaitingPaint_=false;QString pending_;QString emptyMessage_="导入素材并拖到时间线\n\n节目监视器显示编辑后的结果";
+protected:
+    void paintEvent(QPaintEvent*) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+private:
+    QRect pictureRect() const;
+    void moveDivider(qreal x);
+    DisplayMode displayMode_ = DisplayMode::Original;
+    qreal split_ = 0.5;
+    bool draggingDivider_ = false;
+    QImage matched_;
+    QImage image_;quint64 version_=0,serial_=0,presentedSerial_=0;int position_=-1,presentedPosition_=-1;bool targetAwaitingPaint_=false;QString pending_;QString emptyMessage_="导入素材并拖到时间线\n\n节目监视器显示编辑后的结果";
 };
 class Editor final:public QMainWindow {
     Q_OBJECT
@@ -90,6 +104,7 @@ private:
     void takePreviewFrame();
     void seek(int frame);
     void nextImport();
+    void recordImportFailure(const QString& path,const QString& reason);
     void cancelImports();
     void selectAsset(AssetList* list);
     void syncSelectionControls();
@@ -109,7 +124,8 @@ private:
     void syncSavedRanges();
 
     void syncCapture();
-    void cancelCapture();
+    void cancelProjectTasks();
+    void replaceProject(Project project,const QString& file,bool legacy);
     History history_;
     Preview preview_{false, Preview::Delivery::Ordered};
     Export export_;
@@ -119,6 +135,8 @@ private:
     QTimer mediaChangeTimer_;
     QPointer<Probe> probe_;
     QStringList pendingImports_;
+    QStringList importErrors_;
+    int importFailures_=0;
     bool arrange_=false,playing_=false,source_=false,closing_=false,dirty_=false,half_=true;
     bool previewAvailable_=false;
     int position_=0;
@@ -134,7 +152,7 @@ private:
     bool saveAsRequired_=false;
     AssetList *assets_=nullptr,*audioAssets_=nullptr,*imageAssets_=nullptr;
     QTabWidget* assetTabs_=nullptr;
-    QAction* linkAction_=nullptr;
+    QAction *linkAction_=nullptr,*selectAction_=nullptr;
     RangeTarget rangeTarget_;
     std::vector<Track> effectTracks_{Track::Video};
     std::vector<QAction*> effectTrackActions_;
@@ -151,7 +169,8 @@ private:
     QLineEdit* exportPath_=nullptr;
     QComboBox *quality_=nullptr,*format_=nullptr;
     QHash<QString,H264Quality> exportQualities_;
-    quint64 projectEpoch_=0,captureEpoch_=0;
+    quint64 projectEpoch_=0,exportEpoch_=0;
+    QPushButton* exportStart_=nullptr;
     QString captureDirectory_;
     QPushButton* captureButton_=nullptr;
     QPushButton *previousFrame_=nullptr,*playPause_=nullptr,*nextFrame_=nullptr;

@@ -67,6 +67,7 @@ Copy-Item -Path "$MltSource\*" -Destination $taskMltBuildSource -Recurse -Force
 $taskMltApply = @('-C', $ProjectRoot, 'apply', '--no-index', '--directory=.deps/sources/mlt')
 $taskMltPatches = @(foreach ($name in @('mlt-7.40-ffmpeg9-msvc.patch', 'mlt-7.40-aac-planar-tail.patch', 'mlt-7.40-decode-diagnostic.patch', 'mlt-7.40-preview-startup.patch', 'mlt-7.40-cuda-primary-context.patch', 'mlt-7.40-audio-seek-timebase.patch', 'mlt-7.40-audio-resample-window.patch', 'mlt-7.40-mp3-presentation-time.patch', 'mlt-7.40-pcm-timestamp-gaps.patch', 'mlt-7.40-sdl2-audio-frame-ownership.patch', 'mlt-7.40-sdl2-playback-preroll.patch', 'mlt-7.40-rgb-rescale.patch', 'mlt-7.40-stream-color-tags.patch', 'mlt-7.40-aac-presentation-origin.patch', 'mlt-7.40-mp4-aac-presentation-tail.patch')) { Join-Path "$ProjectRoot/dependencies/patches" $name })
 $taskMltPatches += Join-Path $pcmSources 'mlt-header-preview.patch'
+$taskMltPatches += Join-Path "$ProjectRoot/dependencies/patches" 'mlt-7.40-program-streams.patch'
 foreach ($patch in $taskMltPatches) {
     Invoke-Checked git ($taskMltApply + @('--check', $patch))
     Invoke-Checked git ($taskMltApply + @($patch))

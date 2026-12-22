@@ -124,14 +124,102 @@ private slots:
         video.colorRange=QStringLiteral("invalid");
         QVERIFY_EXCEPTION_THROWN(Project::fromJson(p.json(directory),directory),std::runtime_error);
     }
+    void protectSaveDestination_data(){
+        QTest::addColumn<QString>("name");
+        QTest::addColumn<QByteArray>("content");
+        QTest::newRow("source") << "video.mp4" << QByteArray("source bytes");
+        QTest::newRow("unplaced") << "image.png" << QByteArray("original image");
+        QTest::newRow("missing") << "offline.wav" << QByteArray();
+        QTest::newRow("unrelated") << "notes.json" << QByteArray(R"({"version":6,"notes":"keep me"})");
+        QTest::newRow("future") << "newer.json" << QByteArray(R"({"version":7})");
+        QTest::newRow("broken") << "broken.json" << QByteArray("{");
+    }
+    void protectSaveDestination(){
+        QFETCH(QString,name); QFETCH(QByteArray,content);
+        QTemporaryDir dir; QVERIFY(dir.isValid());
+        auto p=fixture();
+        p.assets[0].path=dir.filePath("video.mp4");
+        auto image=imageFixture().assets.front();
+        image.path=dir.filePath("image.png");
+        p.assets.push_back(image);
+        auto offline=p.assets[0]; offline.id=QUuid::createUuid(); offline.path=dir.filePath("offline.wav");
+        p.assets.push_back(offline);
+        QFile file(dir.filePath(name));
+        if(!content.isEmpty()){
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(content),content.size()); file.close();
+        }
+        const auto target=dir.filePath("./"+name);
+        QVERIFY_EXCEPTION_THROWN(p.save(target),std::runtime_error);
+        if(content.isEmpty()){
+            QVERIFY(!file.exists());
+#ifdef Q_OS_WIN
+            QVERIFY_EXCEPTION_THROWN(p.save(dir.filePath("OFFLINE.WAV")),std::runtime_error);
+#endif
+        }else{
+            QVERIFY(file.open(QIODevice::ReadOnly)); QCOMPARE(file.readAll(),content);
+        }
+    }
+    void saveAndOpenUseSameSizeLimit(){
+        QTemporaryDir dir; QVERIFY(dir.isValid());
+        const auto path=dir.filePath("工程.json");
+        auto p=fixture();
+        const auto room=16*1024*1024-QJsonDocument(p.json(dir.path())).toJson().size();
+        QVERIFY(room>0);
+        auto& name=p.assets.front().streams.front().name;
+        name=QString(room,QLatin1Char('x'));
+        p.save(path);
+        QCOMPARE(QFileInfo(path).size(),16*1024*1024);
+        QCOMPARE(Project::load(path),p);
+        name+=QLatin1Char('y');
+        QVERIFY_EXCEPTION_THROWN(p.save(path),std::runtime_error);
+        name.chop(1); QCOMPARE(Project::load(path),p);
+        name.clear(); p.save(path); QCOMPARE(Project::load(path),p);
+    }
+    void streamValidationMatchesProjectReader(){
+        const auto good=fixture();
+        auto reject=[&](auto change){
+            History history; history.reset(good);
+            QVERIFY_EXCEPTION_THROWN(history.apply([&](Project& p){change(p.assets.front().streams);}),std::runtime_error);
+            QCOMPARE(history.project,good); QVERIFY(!history.undo());
+        };
+        reject([](auto& streams){streams[1].sampleRate=384001;});
+        reject([](auto& streams){streams[0].width=16385;});
+        reject([](auto& streams){streams[0].height=-1;});
+        reject([](auto& streams){streams[1].channels=65;});
+        reject([](auto& streams){streams[0].colorRange="invalid";});
+        reject([](auto& streams){auto s=streams.front();s.index=10001;streams.push_back(s);});
+    }
+    void malformedAssetPathRejectedBeforeResolution(){
+        const auto dir=QDir::currentPath();
+        auto json=fixture().json(dir);
+        auto assets=json["assets"].toArray();
+        auto asset=assets.first().toObject();
+        for(const auto& path:{QString(),QString("file")+QChar::Null+"suffix"}){
+            asset["path"]=path; assets[0]=asset; json["assets"]=assets;
+            QVERIFY_EXCEPTION_THROWN(Project::fromJson(json,dir),std::runtime_error);
+        }
+    }
+    void linkedGroupsNeedExactlyOnePair(){
+        auto p=fixture();
+        p.insert(p.assets.front().id,{120},Track::Video,1);
+        QCOMPARE(p.clips.size(),size_t(4));
+        p.validate();
+        const auto valid=p;
+        p.clips.pop_back(); QVERIFY_EXCEPTION_THROWN(p.validate(),std::runtime_error);
+        p=valid;
+        for(auto& c:p.clips)c.link=p.clips.front().link;
+        QVERIFY_EXCEPTION_THROWN(p.validate(),std::runtime_error);
+        p=valid; p.clips[0].duration={119}; QVERIFY_EXCEPTION_THROWN(p.validate(),std::runtime_error);
+    }
     void existingV5IsReadWithoutOverwriting(){
         QTemporaryDir dir(QDir::current().filePath(".deps/prototype/v5-model-XXXXXX"));QVERIFY(dir.isValid());
         const auto original=fixture();auto json=original.json(dir.path());json["version"]=5;auto assets=json["assets"].toArray();
         for(qsizetype i=0;i<assets.size();++i){auto asset=assets[i].toObject();asset.remove("kind");assets[i]=asset;}json["assets"]=assets;
         const auto path=dir.filePath("原工程-v5.json");const auto bytes=QJsonDocument(json).toJson();QFile file(path);QVERIFY(file.open(QIODevice::WriteOnly));QCOMPARE(file.write(bytes),qint64(bytes.size()));file.close();
-        auto loaded=Project::load(path);QCOMPARE(loaded,original);QCOMPARE(loaded.json(dir.path())["version"].toInt(),6);
+        int version=0; auto loaded=Project::load(path,&version); QCOMPARE(version,5); QCOMPARE(loaded,original);QCOMPARE(loaded.json(dir.path())["version"].toInt(),6);
         QVERIFY_EXCEPTION_THROWN(loaded.save(path),std::runtime_error);QVERIFY(file.open(QIODevice::ReadOnly));QCOMPARE(file.readAll(),bytes);file.close();
-        const auto converted=dir.filePath("新工程-v6.json");loaded.save(converted);QCOMPARE(Project::load(converted),original);
+        const auto converted=dir.filePath("新工程-v6.json");loaded.save(converted);QCOMPARE(Project::load(converted,&version),original);QCOMPARE(version,6);
         QVERIFY(file.open(QIODevice::ReadOnly));QCOMPARE(file.readAll(),bytes);
     }
     void audioTracksCreatedOnPlacement(){

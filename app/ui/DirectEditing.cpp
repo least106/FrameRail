@@ -34,7 +34,12 @@ void Editor::connectDirectEditing(){
         {QSignalBlocker a(target_),b(scope_);target_->setCurrentIndex(target_->findData(t));scope_->setCurrentIndex(1);}if(clip)effectTracks_={Track(t)};timeline_->setCurrentTrack(t);changeRangeTarget();syncTrack();});
 }
 void Editor::showExport(std::optional<Range> span){
-    try{require(history_.project.length().value>0,"时间线为空。");if(export_.running()){exportDialog_->show();exportDialog_->raise();return;}
+    if(closing_)return;
+    if(export_.running()){exportDialog_->show();exportDialog_->raise();return;}
+    try{
+        require(history_.project.length().value>0,"时间线为空。");
+        exportDialog_->setWindowTitle("导出节目");
+        exportStart_->setEnabled(true);
         exportRange_=span?span:history_.project.range;
         if(exportRange_)require(exportRange_->valid()&&exportRange_->end<=history_.project.length(),"导出范围超出当前节目。");
         rangeExport_->setEnabled(exportRange_.has_value());rangeExport_->setChecked(span.has_value());

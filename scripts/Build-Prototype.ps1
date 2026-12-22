@@ -3,8 +3,8 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Enter-Dev.ps1"
 # Combine first: Windows PowerShell 5.1 lacks GetFullPath(path, basePath).
 $taskBuildDir = [IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$BuildDirectory))
-# Only discard CMake's location-bound configuration after a move; ordinary
-# builds retain their cache and object files for incremental compilation.
+# CMake caches absolute paths. A project move or a Build Tools upgrade
+# can remove them even though the current developer shell is usable.
 $taskFreshArgs = @()
 $taskCache = Join-Path $taskBuildDir 'CMakeCache.txt'
 if (Test-Path -LiteralPath $taskCache) {
@@ -16,6 +16,17 @@ if (Test-Path -LiteralPath $taskCache) {
         $taskCachedSource.Replace('\','/').TrimEnd('/') -ine $taskSourceDir.Replace('\','/').TrimEnd('/')) {
         Write-Host 'Project/build directory moved; regenerating CMake configuration.'
         $taskFreshArgs = @('--fresh')
+    } else {
+        $taskToolPattern = '(?m)^CMAKE_(?:C_COMPILER|CXX_COMPILER|LINKER|MT|RC_COMPILER|MAKE_PROGRAM):FILEPATH=([^\r\n]+)'
+        foreach ($taskMatch in [regex]::Matches($taskCacheText,$taskToolPattern)) {
+            $taskCachedTool = $taskMatch.Groups[1].Value
+            if ([IO.Path]::IsPathRooted($taskCachedTool) -and
+                -not (Test-Path -LiteralPath $taskCachedTool -PathType Leaf)) {
+                Write-Host "Cached build tool is missing ($taskCachedTool). Regenerating CMake configuration."
+                $taskFreshArgs = @('--fresh')
+                break
+            }
+        }
     }
 }
 & "$PSScriptRoot\Set-RelocatableMlt.ps1" -Prefix $MltPrefix

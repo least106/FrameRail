@@ -17,10 +17,10 @@ function Assert-Image([string]$File, [scriptblock]$Check) {
 }
 function Confirm-DropdownReport([string]$JobId) {
     $qt = Read-Report 'output\controls.json'
-    $controls = 'previewQuality','sourceAudio','insertPlacement','audioTarget','rangeScope','targetTrack','effectChoice','exportFormat','exportCodec','exportQuality'
+    $controls = 'previewQuality','sourceAudio','insertPlacement','audioTarget','rangeScope','targetTrack','effectChoice','monitorColorMode','exportFormat','exportCodec','exportQuality'
     $states = 'closed','hover','focus','open','disabled'
     if ($qt.jobId -cne $JobId -or $qt.arrows.Count -ne $controls.Count * $states.Count) {
-        throw 'Expected this job to report all 50 dropdown observations.'
+        throw "Expected this job to report all $($controls.Count * $states.Count) dropdown observations."
     }
     foreach ($control in $controls) {
         foreach ($state in $states) {
@@ -41,7 +41,7 @@ function Confirm-DropdownReport([string]$JobId) {
             }
         }
     }
-    Assert-Image 'output\controls.png' { param($image) $image.Width -eq 1500 -and $image.Height -eq 1030 }
+    Assert-Image 'output\controls.png' { param($image) $image.Width -eq 1500 -and $image.Height -eq ($controls.Count * 90 + 130) }
     Assert-Image 'output\controls-window.png' { param($image) $image.Width -gt 100 -and $image.Height -gt 100 }
 }
 $result = Read-Report 'result.json'

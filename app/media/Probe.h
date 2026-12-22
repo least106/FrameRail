@@ -2,6 +2,7 @@
 #include "model/Project.h"
 #include <QObject>
 #include <QProcess>
+#include <QFutureWatcher>
 #include <QTimer>
 #include <atomic>
 #include <memory>
@@ -19,12 +20,18 @@ public:
     void start(Purpose purpose = Purpose::Inspect);
     void cancel();
     QJsonObject timing()const{return startedNs_?QJsonObject{{"beginNs",startedNs_},{"endNs",readyNs_}}:QJsonObject{};}
-    bool running()const{return imageJob_?imageJob_->running.load():process_.state()!=QProcess::NotRunning;}
+    bool running()const{return imageJob_?imageJob_->running:process_.state()!=QProcess::NotRunning;}
 signals:
     void ready(cut::Asset asset);
     void failed(QString error);
 private:
-    struct ImageJob { std::atomic_bool cancelled=false, running=true; };
+    struct ImageJob {
+        std::atomic_bool cancelled=false;
+        bool running=true; // Updated on the owning thread after the worker exits.
+        Asset asset;
+        QString error;
+    };
+    QFutureWatcher<void> imageFinished_;
     std::shared_ptr<ImageJob> imageJob_;
     QString path_;
     QProcess process_;

@@ -190,7 +190,7 @@ struct Project {
     void effect(const RangeTarget& target, EffectKind kind, double first, double last);
     void splitRange(const RangeTarget& target);
     void save(const QString& file) const;
-    static Project load(const QString& file);
+    static Project load(const QString& file, int* loadedVersion = nullptr);
     QJsonObject json(const QString& directory) const;
     static Project fromJson(const QJsonObject& json, const QString& directory);
 private:

@@ -115,6 +115,21 @@ void openLog(void* context, int level, const char* format, va_list args)
     entry.probes += before;
     entry.completed += after;
 }
+void beginOpenCounts()
+{
+    std::lock_guard guard(traceLock);
+    openCounts.clear();
+    countOpens = true;
+}
+QJsonObject finishOpenCounts()
+{
+    std::lock_guard guard(traceLock);
+    countOpens = false;
+    QJsonObject counts;
+    for (auto it = openCounts.cbegin(); it != openCounts.cend(); ++it)
+        counts[it.key()] = QJsonObject{{"opens",it->opens},{"probes",it->probes},{"completed",it->completed}};
+    return counts;
+}
 void readerLog(void* context, int level, const char* format, va_list args)
 {
     if (std::strstr(format, "framerai_header stream=")) {
@@ -443,23 +458,33 @@ void waitForPicture(VideoSurface& surface, int frame)
     until([&] { return surface.presentedPosition() == frame && !surface.updating() && !surface.frameImage().isNull(); },
           QString("monitor frame %1").arg(frame));
 }
-void saveColorPictures(Editor& editor, VideoSurface& surface, const QDir& out, const QString& monitor,
-                       int projectFrame, int monitorFrame, int expectedCode, QSize captureSize)
+QImage monitorWindow(Editor& editor, VideoSurface& surface, int expectedCode)
 {
-    waitForPicture(surface, monitorFrame);
     const auto image = surface.frameImage();
-    require(image.size() == QSize(960,540) && frameCode(image) == expectedCode, "Wrong monitor image or source frame");
-    const auto stem = out.filePath(QString("%1-%2").arg(monitor).arg(projectFrame));
-    require(image.save(stem + ".png"), "Could not save painted monitor image");
     // Grab just the displayed video rectangle from the real RDP window after Qt has painted it.
     const QSize display = image.size().scaled(surface.size(),Qt::KeepAspectRatio);
     const QPoint corner = surface.mapTo(&editor,QPoint{(surface.width()-display.width())/2,(surface.height()-display.height())/2});
     QImage screenImage;
     until([&] {
         screenImage=editor.screen()->grabWindow(editor.winId(),corner.x(),corner.y(),display.width(),display.height()).toImage();
-        return frameCode(screenImage)==expectedCode;
+        return !screenImage.isNull() && (expectedCode < 0 || frameCode(screenImage)==expectedCode);
     },"RDP window displayed the requested source frame",5000);
-    require(screenImage.save(stem+"-screen.png"),"Could not save the RDP monitor pixels");
+    return screenImage;
+}
+void saveMonitorPixels(Editor& editor, VideoSurface& surface, const QString& stem, int expectedCode, QSize size)
+{
+    const auto image = surface.frameImage();
+    require(image.size() == size && (expectedCode < 0 || frameCode(image) == expectedCode),
+            "Wrong monitor image or source frame");
+    require(image.save(stem + ".png"), "Could not save painted monitor image");
+    require(monitorWindow(editor,surface,expectedCode).save(stem+"-screen.png"),"Could not save the RDP monitor pixels");
+}
+void saveColorPictures(Editor& editor, VideoSurface& surface, const QDir& out, const QString& monitor,
+                       int projectFrame, int monitorFrame, int expectedCode, QSize captureSize)
+{
+    waitForPicture(surface, monitorFrame);
+    const auto stem = out.filePath(QString("%1-%2").arg(monitor).arg(projectFrame));
+    saveMonitorPixels(editor,surface,stem,expectedCode,{960,540});
     QSignalSpy captured(&editor, &Editor::frameCaptured);
     const auto path = stem + "-capture.png";
     editor.captureCurrentFrame(path);
@@ -468,7 +493,8 @@ void saveColorPictures(Editor& editor, VideoSurface& surface, const QDir& out, c
     require(event[1].toString().isEmpty() && QFileInfo(event[0].toString()) == QFileInfo(path)
             && event[3].toInt() == monitorFrame, "Screenshot failed or used the wrong frame: " + event[1].toString());
     const QImage png(path);
-    require(png.size() == captureSize && png.colorSpace() == bt709ImageColorSpace() && frameCode(png) == expectedCode,
+    require(png.size() == captureSize && png.colorSpace() == bt709ImageColorSpace()
+            && (expectedCode < 0 || frameCode(png) == expectedCode),
             "Wrong screenshot size, color profile or source frame");
 }
 QJsonObject rgbScalerControl()
@@ -1600,11 +1626,7 @@ QJsonObject captureSpliceMonitor(Editor& editor, VideoSurface& surface, const QD
         device.armed = false;
         requests.armed = false;
     });
-    if (checkOpens) {
-        std::lock_guard guard(traceLock);
-        openCounts.clear();
-        countOpens = true;
-    }
+    if (checkOpens) beginOpenCounts();
     PlaybackTrace ui;
     if (paints && !checkOpens) ui.begin();
     if (paints) editor.beginPublicationTrace();
@@ -1646,13 +1668,7 @@ QJsonObject captureSpliceMonitor(Editor& editor, VideoSurface& surface, const QD
     }, "SDL playback window " + QString::fromLatin1(window.name));
 
     ui.finish();
-    QJsonObject counts;
-    if (checkOpens) {
-        std::lock_guard guard(traceLock);
-        countOpens = false;
-        for (auto it = openCounts.cbegin(); it != openCounts.cend(); ++it)
-            counts[it.key()] = QJsonObject{{"opens",it->opens},{"probes",it->probes},{"completed",it->completed}};
-    }
+    const auto counts = checkOpens ? finishOpenCounts() : QJsonObject{};
     const auto relative = projectName + "/monitor-" + QString::fromLatin1(window.name) + ".s16le";
     QJsonObject result{{"name", window.name}, {"startFrame", window.start}, {"endFrame", window.end},
                        {"previousPlayingVersion", previousPlay}, {"pausedVersion", pauseVersion},
@@ -1866,8 +1882,177 @@ QJsonObject checkSpliceMonitorStop(const QDir& dir, const QString& name, int cut
     return {{"finishedFromFrames", ends}, {"lastFrame", last}, {"closedDuringRestart", true}};
 }
 
+#include "StreamScope.h"
+
+// Check A, B, the draggable wipe and its reset without touching the preview graph.
+void checkMonitorModes(Editor& editor, VideoSurface& surface, const QString& stem, int code)
+{
+    using Mode = VideoSurface::DisplayMode;
+    auto* mode = control<QComboBox>(editor,"monitorColorMode");
+    require(mode->currentData().toInt()==int(Mode::Original),"Expected original monitor mode");
+    const auto original = monitorWindow(editor,surface,code);
+    require(original.save(stem+"-screen.png"),"Cannot save original window");
+    const auto version = editor.previewRequestVersion(), builds = editor.graphBuildCount();
+    const int frame = surface.presentedPosition();
+    const auto pixels = surface.frameImage();
+    const auto project = editor.project();
+    const auto title = editor.windowTitle();
+    auto repaint = [&](auto change) {
+        QSignalSpy painted(&surface,&VideoSurface::framePresented);
+        change();
+        until([&]{return !painted.isEmpty();},"paint color comparison");
+        require(editor.graphBuildCount()==builds && editor.previewRequestVersion()==version
+                && surface.presentedPosition()==frame && !surface.updating()
+                && pixels.cacheKey()==surface.frameImage().cacheKey()
+                && editor.project()==project && editor.windowTitle()==title,
+                "Color comparison changed the frame, graph, project or transport");
+        return monitorWindow(editor,surface,code);
+    };
+    auto choose = [&](Mode next) {
+        return repaint([&]{ mode->setCurrentIndex(mode->findData(int(next))); });
+    };
+    auto shortcut = [&] {
+        QTest::keyClick(&editor,Qt::Key_P,Qt::ControlModifier | Qt::ShiftModifier);
+    };
+    const auto matched = repaint(shortcut);
+    require(mode->currentData().toInt()==int(Mode::MatchPng) && matched!=original
+            && matched.save(stem+"-match-screen.png"),"PNG comparison was not displayed");
+    auto split = [&](const QImage& result,double fraction) {
+        require(result.size()==original.size() && matched.size()==original.size(),"Wipe changed geometry");
+        const int x = qRound(fraction*result.width());
+        const QRect left(0,0,x-5,result.height()), right(x+5,0,result.width()-x-5,result.height());
+        if (result.copy(left)!=original.copy(left) || result.copy(right)!=matched.copy(right)) {
+            result.save(stem+"-mismatch.png");
+            throw std::runtime_error(QString("Wipe did not match A and B at %1").arg(fraction).toStdString());
+        }
+    };
+    const auto center = choose(Mode::Split);
+    split(center,.5);
+    const auto size = pixels.size().scaled(surface.size(),Qt::KeepAspectRatio);
+    const QPoint middle(surface.width()/2,surface.height()/2);
+    const QPoint end = middle+QPoint(size.width()/4,0);
+    const auto dragged = repaint([&] {
+        QTest::mousePress(&surface,Qt::LeftButton,Qt::NoModifier,middle);
+        QTest::mouseMove(&surface,end);
+        QTest::mouseRelease(&surface,Qt::LeftButton,Qt::NoModifier,end);
+    });
+    split(dragged,.75);
+    require(dragged.save(stem+"-wipe.png"),"Cannot save comparison");
+    require(repaint([&]{QTest::mouseDClick(&surface,Qt::LeftButton,Qt::NoModifier,end);})==center,
+            "Wipe failed to recenter");
+    require(choose(Mode::MatchPng)==matched && repaint(shortcut)==original,
+            "Returning to original display changed pixels");
+    require(choose(Mode::MatchPng)==matched,"Repeat PNG display changed pixels");
+}
+
+// The chart uses the same nine-bit source codes as the mixed timeline.
+// The optional unmodified recording is checked independently against its decoded frames.
+void checkSdrDisplay(const QDir& dir, QJsonObject& report)
+{
+    const auto media = probeColorFixture(dir.filePath("input.mp4"));
+    const auto& video = media.stream(media.videoIndex());
+    constexpr int frame = 17;
+    constexpr Range span{{14},{20}};
+    const int code = dir.dirName() == "recording" ? -1 : 256 + frame;
+    Project project;
+    project.assets.push_back(media);
+    project.insert(media.id,{0},Track::Video,-1);
+    const RangeTarget all{RangeScope::Sequence,Track::Video,{},{}};
+    project.selectRange(span,all);
+    project.saveRange(all,"Display sample");
+    project.range.reset();
+    const auto path = dir.filePath("project.json");
+    project.save(path);
+
+    Editor editor;
+    editor.showMaximized();
+    editor.raise();
+    require(QTest::qWaitForWindowExposed(&editor,10000),"Display editor not exposed");
+    editor.openProject(path);
+    auto* surface = editor.findChild<VideoSurface*>();
+    require(surface,"Missing video surface");
+    waitForPicture(*surface,0);
+    auto* quality = control<QComboBox>(editor,"previewQuality");
+    using Mode = VideoSurface::DisplayMode;
+    auto* mode = control<QComboBox>(editor,"monitorColorMode");
+    require(mode->currentData().toInt()==int(Mode::Original),"Expected original display by default");
+    // The screenshot notice wraps at small window sizes and temporarily
+    // resizes the viewport. Compare both modes with the same settled layout.
+    auto settled = [&] {
+        auto* notice = control<QLabel>(editor,"operationNotice");
+        until([&]{return notice->text().isEmpty() && !surface->updating();},"wait for capture notice",5000);
+        QCoreApplication::processEvents();
+    };
+    auto check = [&](const QString& name, QSize nativeSize) {
+        const auto stem = dir.filePath(name+"-"+QString::number(frame));
+        saveColorPictures(editor,*surface,dir,name,frame,frame,code,nativeSize);
+        const QImage capture(stem+"-capture.png");
+        const auto managed = capture.convertedToColorSpace(QColorSpace::SRgb,QImage::Format_RGB888);
+        require(managed.save(stem+"-srgb.png"),"Could not render PNG ICC reference");
+        settled();
+        waitForPicture(*surface,frame);
+        checkMonitorModes(editor,*surface,stem,code);
+        saveColorPictures(editor,*surface,dir,name+"-match",frame,frame,code,nativeSize);
+        settled();
+        require(QImage(dir.filePath(name+"-match-17-capture.png"))==capture,
+                "Preview-only transform leaked into the PNG");
+        const auto before = editor.previewRequestVersion();
+        quality->setCurrentIndex(1);
+        until([&]{return editor.previewRequestVersion()>before && !surface->updating()
+                    && surface->presentedPosition()==frame && surface->frameImage().size()==QSize(1920,1080);},
+              "full resolution preview");
+        const auto fullMatched = monitorWindow(editor,*surface,code);
+        auto original = [&] {
+            require(mode->currentData().toInt()==int(Mode::MatchPng),"PNG mode did not follow monitor");
+            QSignalSpy painted(surface,&VideoSurface::framePresented);
+            mode->setCurrentIndex(mode->findData(int(Mode::Original)));
+            until([&]{return !painted.isEmpty();},"restore original display");
+        };
+        original();
+        saveMonitorPixels(editor,*surface,stem+"-full",code,{1920,1080});
+        checkMonitorModes(editor,*surface,stem+"-full",code);
+        require(monitorWindow(editor,*surface,code)==fullMatched,"Wrong PNG mode after quality change");
+        quality->setCurrentIndex(0);
+        until([&]{return !surface->updating() && surface->presentedPosition()==frame
+                    && surface->frameImage().size()==QSize(960,540);},"restore half preview");
+    };
+    seek(editor,*surface,frame);
+    check("program",{1920,1080});
+    exportRange(editor,dir.filePath("range.mp4"),span);
+    auto* bin = control<QListWidget>(editor,"videoAssets");
+    require(bin->count()==1,"Wrong display project");
+    bin->setCurrentRow(0);
+    control<QPushButton>(editor,"sourceMonitor")->click();
+    waitForPicture(*surface,0);
+    for(int i=1;i<=frame;++i) {
+        control<QPushButton>(editor,"nextFrame")->click();
+        waitForPicture(*surface,i);
+    }
+    require(mode->currentData().toInt()==int(Mode::MatchPng),"Source did not retain PNG display");
+    settled();
+    const auto firstSourceMatch = monitorWindow(editor,*surface,code);
+    QSignalSpy painted(surface,&VideoSurface::framePresented);
+    mode->setCurrentIndex(mode->findData(int(Mode::Original)));
+    until([&]{return !painted.isEmpty();},"return to original source");
+    check("source",{video.width,video.height});
+    require(monitorWindow(editor,*surface,code)==firstSourceMatch,"Source comparison retained stale pixels");
+    report["frame"]=frame;
+    report["screenScale"]=editor.screen()->devicePixelRatio();
+    report["processContext"]=exportProcessContext();
+    editor.close();
+    until([&]{return !editor.isVisible();},"close display editor");
+}
+
 void run(const QDir& dir, const QString& phase, QJsonObject& report)
 {
+    if (phase == "sdr-display") {
+        checkSdrDisplay(dir,report);
+        return;
+    }
+    if (phase == "splice-scope") {
+        checkStreamScope(dir,report);
+        return;
+    }
     if (phase == "splice-motion-prepare") {
         prepareMotionProjects(dir);
         return;
@@ -1966,7 +2151,12 @@ int main(int argc, char** argv)
     const auto args = app.arguments();
     if (args.contains("--render")) {
         qputenv("MLT_REPOSITORY", qgetenv("FRAMERAI_MIXED_PRODUCTION_MLT"));
-        try { Runtime runtime; return renderProject(args); }
+        try {
+            Runtime runtime;
+            const auto evidence = QString::fromUtf8(qgetenv("FRAMERAI_SCOPE_EXPORT"));
+            if (!evidence.isEmpty()) return scopeExportWorker(args,evidence);
+            return renderProject(args);
+        }
         catch (const std::exception& e) { std::fprintf(stderr,"%s\n",e.what()); return 1; }
     }
     const bool color = args.size() == 4 && args[2] == "color";
@@ -1980,6 +2170,8 @@ int main(int argc, char** argv)
         if (phase == "splice-open-check") {
             av_log_set_callback(openLog);
             av_log_set_level(AV_LOG_DEBUG);
+            report["logMode"] = "format-counts";
+        } else if (phase == "splice-scope") {
             report["logMode"] = "format-counts";
         } else if (phase == "splice-loop" || dir.exists("monitor-clean.txt")) {
             report["logMode"] = "default";

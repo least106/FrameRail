@@ -1,9 +1,12 @@
 param(
  [Parameter(Mandatory)][string]$TestRoot,
  [switch]$Stage,
+ [switch]$CheckManifest,
  [switch]$ExportRegression,
  [switch]$PreviewColor,
  [switch]$Bt601Color,
+ [switch]$SdrDisplay,
+ [string]$DisplaySample,
  [switch]$ExportSourceChange,
  [switch]$MixedAssetChange,
  [switch]$InvalidRelocation,
@@ -11,6 +14,7 @@ param(
  [switch]$ReimportMp4,
  [switch]$ReimportMonitor,
  [switch]$MonitorStages,
+ [switch]$MonitorStreamScope,
  [ValidateRange(0,12)][int]$CleanStreamPairs=0,
  [switch]$MonitorStall,
  [switch]$MonitorUiDelays,
@@ -18,6 +22,7 @@ param(
  [string]$LoopQtPlugin,
  [string]$LoopQtCore,
  [switch]$MonitorThemeReplay,
+ [switch]$MonitorColorModes,
  [switch]$MonitorLifecycle,
  [string]$QueueObserverRoot,
  [ValidateSet('zero','trim','fallback')][string]$MonitorMotion,
@@ -37,17 +42,40 @@ param(
 )
 $ErrorActionPreference='Stop'
 function Get-Sha([string]$path){(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash}
+function Read-MixedManifest([string]$Path) {
+ # Parse exactly the bytes that supply manifestHash, even if the active configuration is replaced later.
+ $stream=[IO.File]::OpenRead($Path)
+ try {
+  $hash=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+  $stream.Position=0
+  $reader=New-Object IO.StreamReader($stream)
+  try {$config=$reader.ReadToEnd()|ConvertFrom-Json}finally{$reader.Dispose()}
+ }finally{$stream.Dispose()}
+ $directory=(Resolve-Path -LiteralPath $config.snapshot).Path
+ if((Get-Sha "$directory/snapshot.json") -ne $hash){throw 'Active mixed timeline configuration does not match its snapshot.'}
+ [pscustomobject]@{config=$config;hash=$hash;directory=$directory}
+}
 $colorSuite=$PreviewColor -or $Bt601Color
 $mixedAssets=$MixedAssetChange -or $InvalidRelocation
 $exportChange=$ExportSourceChange -or $mixedAssets -or $CompressedAudioBoundary
 $exportChecks=$exportChange -or $ReimportMp4
+if($SdrDisplay -and !($Stage -and $Bt601Color -and !$CandidateModule -and !$BaselineModule -and !$ColorProject -and !$ExportRegression)){
+ throw 'Use -Stage -Bt601Color -SdrDisplay with the daily plugin'
+}
+if($DisplaySample -and !$SdrDisplay){throw 'DisplaySample requires -SdrDisplay'}
 if($MonitorLifecycle -and !($Stage -and $ReimportMonitor)){throw 'MonitorLifecycle requires -Stage -ReimportMonitor'}
 if($MonitorUiDelays -and !$CleanStreamPairs){throw 'MonitorUiDelays requires CleanStreamPairs'}
 if($MonitorStall -and !$MonitorMotion){throw 'MonitorStall requires a motion snapshot'}
+if($MonitorColorModes -and ($MonitorLoops -lt 3 -or $MonitorThemeReplay)){throw 'Display comparison requires at least three ordinary loops'}
 if($MonitorThemeReplay -and $MonitorLoops -lt 3){throw 'MonitorThemeReplay requires at least 3 loops'}
 if($LoopQtCore -and !$LoopQtPlugin){throw 'LoopQtCore requires LoopQtPlugin'}
 if($LoopQtPlugin -and !$MonitorLoops){throw 'LoopQtPlugin requires MonitorLoops'}
-if($MonitorLoops){
+if($MonitorStreamScope){
+ if(!($Stage -and $ReimportMonitor -and $MonitorStages -and $MonitorMotion -eq 'trim' -and $SdlObserver -and $CandidateModule) -or
+    $CleanStreamPairs -or $MonitorLoops -or $MonitorStreams -or $MonitorReference -or $MonitorStall -or $QueueObserverRoot){
+  throw 'Stream scope requires separate trim projects, a candidate reader and an SDL observer'
+ }
+}elseif($MonitorLoops){
  if(!($Stage -and $ReimportMonitor -and $MonitorMotion -eq 'trim' -and $MonitorStages -and $SdlObserver) -or
     $CleanStreamPairs -or $MonitorUiDelays -or $MonitorReference -or $MonitorStreams -or $CandidateModule -or $MonitorStall -or $QueueObserverRoot){
   throw 'Loop requires fresh trim projects, daily reader and SDL observer'
@@ -70,6 +98,11 @@ $useSdlObserver=$mixedTimeline -or $ReimportMonitor
 $needsMp3Encoder=$useSdlObserver -or $CompressedAudioBoundary -or $ReimportMp4
 $suite=if($ReimportMonitor){'reimport-monitor'}elseif($ReimportMp4){'reimport-mp4'}elseif($CompressedAudioBoundary){'compressed-audio-boundary'}elseif($InvalidRelocation){'invalid-relocation'}elseif($MixedAssetChange){'mixed-asset-change'}elseif($ExportSourceChange){'export-source-change'}elseif($Bt601Color){'bt601-color'}elseif($PreviewColor){'preview-color'}else{'mixed-timeline'}
 $configPath=Join-Path $TestRoot ".deps/$suite.json"
+if($CheckManifest){
+ if($Stage){throw 'Choose either staging or manifest verification.'}
+ (Read-MixedManifest $configPath).hash
+ return
+}
 if($Stage){
  . "$PSScriptRoot/Enter-Dev.ps1"
  $build=[IO.Path]::GetFullPath([IO.Path]::Combine($ProjectRoot,$BuildDirectory))
@@ -118,6 +151,7 @@ if($Stage){
    $marker=Join-Path $snapshot 'fixture/monitor-motion.txt'
    Set-Content -LiteralPath $marker -Value $MonitorMotion -Encoding ASCII
    $files['fixture/monitor-motion.txt']=Get-Sha $marker
+   if($MonitorStreamScope){Copy-Bound "$PSScriptRoot/Test-StreamScope.py" 'scope.py'}
    if($CleanStreamPairs){
     $clean=Join-Path $snapshot 'fixture/monitor-clean.txt'
     Set-Content -LiteralPath $clean -Value $CleanStreamPairs -Encoding ASCII
@@ -133,6 +167,11 @@ if($Stage){
     Set-Content -LiteralPath $loops -Value $MonitorLoops -Encoding ASCII
     $files['fixture/monitor-loops.txt']=Get-Sha $loops
     Copy-Bound "$PSScriptRoot/Test-SpliceLoop.py" 'loop.py'
+    if($MonitorColorModes){
+     $marker=Join-Path $snapshot 'fixture/monitor-color-modes.txt'
+     Set-Content -LiteralPath $marker -Value 'original, png, split' -Encoding ASCII
+     $files['fixture/monitor-color-modes.txt']=Get-Sha $marker
+    }
     if($MonitorThemeReplay){
      $marker=Join-Path $snapshot 'fixture/monitor-theme-replay.txt'
      Set-Content -LiteralPath $marker -Value 'replay' -Encoding ASCII
@@ -209,7 +248,20 @@ if($Stage){
    Copy-Bound (Join-Path $reference $relative) "audio-tail-baseline/$relative"
   }
  }
- if($colorSuite){
+ if($SdrDisplay){
+  Copy-Bound "$PSScriptRoot/Test-SdrDisplay.py" 'sdr-display.py'
+  if($DisplaySample){
+   $sample=Get-Item -LiteralPath $DisplaySample -ErrorAction Stop
+   if($sample.PSIsContainer -or $sample.Extension -ne '.mp4'){throw 'The display sample must be a local MP4'}
+   # Only remux the opening seconds in the isolated session. Bind the selection
+   # to this snapshot without duplicating a long private recording.
+   $binding=Join-Path $snapshot 'sample.json'
+   @{path=$sample.FullName;length=$sample.Length;mtime=$sample.LastWriteTimeUtc.Ticks.ToString()} |
+     ConvertTo-Json |Set-Content -LiteralPath $binding -Encoding utf8
+   $files['sample.json']=Get-Sha $binding
+  }
+  foreach($exe in @('capture-tests','source-preview-tests')){Copy-Bound "$build/$exe.exe" "bin/$exe.exe"}
+ }elseif($colorSuite){
   $project=(Resolve-Path -LiteralPath $ColorProject).Path
   $fixture=Split-Path -Parent $project
   foreach($name in @('pcm.mkv','aac.mp4','bed.mp3')){Copy-Bound "$fixture/media/$name" "fixture/media/$name"}
@@ -241,16 +293,19 @@ if($Stage){
    }
   }else{
    $useCandidate=($Bt601Color -or $CompressedAudioBoundary) -and $CandidateModule -and $dll.Name -eq 'mltavformat.dll'
-   $module=if($useCandidate){$CandidateModule}else{$dll.FullName}
+   $useBaseline=$CleanStreamPairs -and $BaselineModule -and $dll.Name -eq 'mltavformat.dll'
+   $module=if($useCandidate){$CandidateModule}elseif($useBaseline){$BaselineModule}else{$dll.FullName}
    Copy-Bound $module "production/$($dll.Name)"
    if($Bt601Color -and $BaselineModule){
     $legacy=if($dll.Name -eq 'mltavformat.dll'){$BaselineModule}else{$dll.FullName}
     Copy-Bound $legacy "legacy/$($dll.Name)"
    }
    if($useSdlObserver -and $dll.Name -ne 'mltsdl2.dll'){
-    $observed=if($QueueObserverRoot -and $dll.Name -eq 'mltavformat.dll'){"$QueueObserverRoot/lib/mlt/mltavformat.dll"}else{$dll.FullName}
+    $observed=if($QueueObserverRoot -and $dll.Name -eq 'mltavformat.dll'){"$QueueObserverRoot/lib/mlt/mltavformat.dll"}
+              elseif($MonitorStreamScope -and $BaselineModule -and $dll.Name -eq 'mltavformat.dll'){$BaselineModule}
+              elseif($CleanStreamPairs){$module}else{$dll.FullName}
     Copy-Bound $observed "observed/$($dll.Name)"
-    if($CleanStreamPairs){
+    if($CleanStreamPairs -or $MonitorStreamScope){
      $selected=if($dll.Name -eq 'mltavformat.dll'){$CandidateModule}else{$dll.FullName}
      Copy-Bound $selected "selected/$($dll.Name)"
     }
@@ -263,7 +318,7 @@ if($Stage){
   if($files['legacy/mltavformat.dll'] -eq $files['production/mltavformat.dll']){throw 'Missing metadata test requires a distinct legacy plugin'}
  }elseif($useSdlObserver){
   Copy-Bound (Resolve-Path -LiteralPath $SdlObserver).Path 'observed/mltsdl2.dll'
-  if($CleanStreamPairs){
+  if($CleanStreamPairs -or $MonitorStreamScope){
    Copy-Bound (Resolve-Path -LiteralPath $SdlObserver).Path 'selected/mltsdl2.dll'
    if($files['selected/mltavformat.dll'] -eq $files['observed/mltavformat.dll']){throw 'Identical clean readers'}
   }
@@ -297,10 +352,11 @@ if($Stage){
 }
 . "$PSScriptRoot/Test-Session.ps1"
 $session=Assert-IsolatedTestSession
-$cfg=Get-Content -LiteralPath $configPath -Raw -Encoding UTF8|ConvertFrom-Json
-$s=(Resolve-Path -LiteralPath $cfg.snapshot).Path
+$manifest=Read-MixedManifest $configPath
+$cfg=$manifest.config
+$s=$manifest.directory
 $out=(New-Item -ItemType Directory -Path (Join-Path $TestRoot ".deps/$suite-results/$env:FRAMERAI_TEST_JOB_ID")).FullName
-$summary=[ordered]@{job=$env:FRAMERAI_TEST_JOB_ID;session=$session.Id;sid=$session.UserSid;protocol=$session.Protocol;snapshot=$s;manifestHash=(Get-Sha "$s/snapshot.json");status='running';steps=@()}
+$summary=[ordered]@{job=$env:FRAMERAI_TEST_JOB_ID;session=$session.Id;sid=$session.UserSid;protocol=$session.Protocol;snapshot=$s;manifestHash=$manifest.hash;status='running';steps=@()}
 function Save-Result {$summary|ConvertTo-Json -Depth 6|Set-Content -LiteralPath "$out/job.json" -Encoding UTF8}
 function Run([string]$name,[string]$exe,[string[]]$values,[switch]$KeepResult,[string]$WorkingDirectory=$out,[int]$TimeoutSeconds=180){
  $null=Assert-IsolatedTestSession
@@ -315,6 +371,50 @@ function Run([string]$name,[string]$exe,[string[]]$values,[switch]$KeepResult,[s
  Save-Result
  if($exitCode -ne 0 -and !$KeepResult){throw "$name exited $exitCode. See $out/$name.err"}
  Write-Output "$name exited $exitCode"
+}
+function Invoke-StreamScope([string]$fixture){
+ $evidence=@{}
+ try{
+  foreach($variant in @('baseline','off','on')){
+   $repo=if($variant -eq 'baseline'){'observed'}else{'selected'}
+   $env:MLT_REPOSITORY="$s/$repo"
+   $env:FRAMERAI_MIXED_PRODUCTION_MLT=$env:MLT_REPOSITORY
+   [Environment]::SetEnvironmentVariable('LOCALCUT_PROGRAM_STREAMS',$null,'Process')
+   if($variant -eq 'off'){$env:LOCALCUT_PROGRAM_STREAMS='0'}
+   $dir=Join-Path $out "scope-$variant"
+   Copy-Item -LiteralPath $fixture -Destination $dir -Recurse
+   Run "scope-$variant" "$s/bin/mixed-timeline-check.exe" @($dir,'splice-scope')
+   $test=Get-Content "$dir/splice-scope.json" -Raw -Encoding UTF8|ConvertFrom-Json
+   $worker=Get-Content "$dir/scope-worker.json" -Raw -Encoding UTF8|ConvertFrom-Json
+   foreach($proc in @($test,$worker)){
+    if($proc.processContext.session -ne $session.Id -or !$proc.processContext.pid -or
+       (Resolve-Path $proc.reader).Path -ne (Resolve-Path "$s/$repo/mltavformat.dll").Path){throw "Wrong scope module or session in $variant"}
+   }
+   if($test.status -ne 'passed' -or $worker.rc -ne 0 -or $worker.processContext.pid -eq $test.processContext.pid -or
+      $test.disabled -ne ($variant -eq 'off') -or $test.logMode -ne 'format-counts'){throw "Wrong scope settings in $variant"}
+   $expected=if($variant -eq 'on'){4}else{6}
+   foreach($path in @('program','gain')){
+    $row=$test.$path.'right.mp4'
+    if($row.opens -ne $expected -or $row.probes -ne $expected -or $row.completed -ne $expected){throw "$variant $path expected $expected probes"}
+   }
+   foreach($path in @('source','sourceMuted','compat','compatMuted','sourceCapture','programCapture','export')){
+    $counts=if($path -eq 'export'){$worker.fileOpens}else{$test.$path}
+    $inputs=if($path -eq 'export'){@('left.mp4','right.mp4')}else{'right.mp4'}
+    foreach($file in $inputs){
+     $row=$counts.$file
+     $key="$path/$file"
+     if(!$row.opens -or $row.opens -ne $row.probes -or $row.probes -ne $row.completed){throw "Incomplete $variant $key trace"}
+     if($variant -eq 'baseline'){$evidence[$key]=$row.opens}
+     elseif($row.opens -ne $evidence[$key]){throw "$variant changed offline/source behavior in $key"}
+    }
+   }
+  }
+ }finally{
+  $env:MLT_REPOSITORY="$s/production"
+  $env:FRAMERAI_MIXED_PRODUCTION_MLT=$env:MLT_REPOSITORY
+  [Environment]::SetEnvironmentVariable('LOCALCUT_PROGRAM_STREAMS',$null,'Process')
+ }
+ Run 'scope-compare' $cfg.python @('-B',"$s/scope.py",$out)
 }
 function Invoke-CleanStreamPairs([string]$fixture){
  $pairs=[int](Get-Content -LiteralPath "$fixture/monitor-clean.txt" -Raw)
@@ -375,7 +475,7 @@ try{
  if($needsMp3Encoder){$env:LOCALCUT_MP3_ENCODER=$cfg.mp3Encoder}
  $env:QT_PLUGIN_PATH="$s/qt-plugins";$env:MLT_DATA="$s/mlt/data";$env:MLT_PROFILES_PATH="$env:MLT_DATA/profiles"
  $env:FRAMERAI_MIXED_PRODUCTION_MLT="$s/production";$env:SDL_AUDIODRIVER='dummy';$env:FRAMERAI_HEADER_TRACE='1'
- foreach($key in @('LOCALCUT_PREVIEW_PCM_INDEX','MLT_AVFORMAT_HWACCEL','LOCALCUT_DECODE_DIAGNOSTIC','LOCALCUT_PREVIEW_TIMING','LOCALCUT_SOURCE_SINGLE_PRODUCER','LOCALCUT_TEST_WORKER')){[Environment]::SetEnvironmentVariable($key,$null,'Process')}
+ foreach($key in @('LOCALCUT_PROGRAM_STREAMS','FRAMERAI_SCOPE_EXPORT','LOCALCUT_PREVIEW_PCM_INDEX','MLT_AVFORMAT_HWACCEL','LOCALCUT_DECODE_DIAGNOSTIC','LOCALCUT_PREVIEW_TIMING','LOCALCUT_SOURCE_SINGLE_PRODUCER','LOCALCUT_TEST_WORKER')){[Environment]::SetEnvironmentVariable($key,$null,'Process')}
  $env:PYTHONUTF8='1'
  if(!$mixedTimeline){[Environment]::SetEnvironmentVariable('FRAMERAI_HEADER_TRACE',$null,'Process')}
  if($CompressedAudioBoundary -and $cfg.files.PSObject.Properties['audio-tail-baseline/compressed-media.json']){
@@ -396,7 +496,9 @@ try{
   }else{
    Copy-Item -LiteralPath "$s/reference-audit.json" -Destination "$case/reference-audit.json"
   }
-  if($cfg.files.PSObject.Properties['fixture/monitor-loops.txt']){
+  if($cfg.files.PSObject.Properties['scope.py']){
+   Invoke-StreamScope $case
+  }elseif($cfg.files.PSObject.Properties['fixture/monitor-loops.txt']){
    $rounds=[int](Get-Content "$case/monitor-loops.txt" -Raw)
    if($rounds -lt 1 -or $rounds -gt 400){throw 'Invalid loop count'}
    $env:MLT_REPOSITORY="$s/observed"
@@ -507,7 +609,29 @@ try{
   $summary.status='passed'
   return
  }
- if($Bt601Color){
+ if($Bt601Color -and $cfg.files.PSObject.Properties['sdr-display.py']){
+  $env:MLT_REPOSITORY="$s/production"
+  $cases=@('tv-small','pc-small','tv-native','pc-native')
+  $argsForDisplay=@('-B',"$s/sdr-display.py",'prepare',$out)
+  if($cfg.files.PSObject.Properties['sample.json']){
+   $binding=Get-Content "$s/sample.json" -Encoding UTF8 -Raw|ConvertFrom-Json
+   $sample=Get-Item -LiteralPath $binding.path
+   if($sample.Length -ne $binding.length -or $sample.LastWriteTimeUtc.Ticks.ToString() -ne $binding.mtime){throw 'Display sample changed'}
+   $argsForDisplay+=$sample.FullName
+   $cases+='recording'
+  }
+  Run 'display-inputs' $cfg.python $argsForDisplay
+  foreach($variant in $cases){
+   Run "display-$variant" "$s/bin/mixed-timeline-check.exe" @("$out/$variant",'sdr-display')
+   $proof=Get-Content "$out/$variant/sdr-display.json" -Raw -Encoding UTF8|ConvertFrom-Json
+   if($proof.status -ne 'passed' -or $proof.processContext.session -ne $session.Id -or
+      (Resolve-Path $proof.reader).Path -ne (Resolve-Path "$s/production/mltavformat.dll").Path){throw "Invalid display run $variant"}
+  }
+  Run 'display-compare' $cfg.python (@('-B',"$s/sdr-display.py",'compare',$out)+$cases) -KeepResult
+  foreach($exe in @('capture-tests','source-preview-tests')){
+   Run $exe "$s/bin/$exe.exe" @('-o',"$out/$exe.txt,txt") -WorkingDirectory $TestRoot
+  }
+ }elseif($Bt601Color){
   $env:MLT_REPOSITORY="$s/production"
   $case=(New-Item -ItemType Directory -Path "$out/production").FullName
   Run 'color-range-model' "$s/bin/model-tests.exe" @('videoColorRangeRoundTrip','-o',"$out/color-range-model.txt,txt") -WorkingDirectory $TestRoot
@@ -584,4 +708,9 @@ try{
  if(@($summary.steps|Where-Object {$_.exitCode -ne 0}).Count){throw 'Mixed timeline checks failed; see the named step reports'}
  $summary.status='passed'
 }catch{$summary.status='failed';$summary.error=$_.Exception.Message;throw}
-finally{Save-Result;Write-Output "$suite evidence: $out"}
+finally{
+ try {
+  if((Get-Sha "$s/snapshot.json") -ne $manifest.hash){throw 'Mixed timeline snapshot changed during execution.'}
+ }catch{$summary.status='failed';$summary.error=$_.Exception.Message;throw}
+ finally{Save-Result;Write-Output "$suite evidence: $out"}
+}

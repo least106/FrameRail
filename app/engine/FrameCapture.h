@@ -12,6 +12,7 @@ struct CaptureRequest {
     std::optional<Asset> source;
     Frame frame;
     QString label;
+    quint64 projectEpoch=0;
 };
 QImage captureImage(const CaptureRequest& request);
 // One immutable request, independent graph and PNG transaction per worker.
@@ -24,7 +25,7 @@ public:
     void cancel();
     bool running()const{return running_.load();}
 signals:
-    void done(QString path,QString error,QString label,int frame,double milliseconds);
+    void done(QString path,QString error,QString label,int frame,double milliseconds,quint64 projectEpoch);
 private:
     std::thread worker_;
     std::atomic_bool running_=false,cancelled_=false;

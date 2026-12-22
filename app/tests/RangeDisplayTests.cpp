@@ -359,11 +359,19 @@ private slots:
             QVERIFY(mute&&solo&&lock);QCOMPARE(mute->isHidden(),video);QCOMPARE(solo->isHidden(),video);QVERIFY(!lock->isHidden());QCOMPARE(lock->isChecked(),after.tracks[t].locked);
             QCOMPARE(e.findChild<QToolButton*>(QString("trackGainButton%1").arg(t))==nullptr,video);
         }
-        QCOMPARE(audio->currentData().toInt(),afterVideo==previousAudio?-1:previousAudio);
+        // Track slots belong to a project. Reusing a compatible slot requires
+        // a new explicit choice, which should survive subsequent edits here.
+        QCOMPARE(audio->currentData().toInt(),-1);
+        if(afterVideo!=previousAudio){
+            const int option=audio->findData(previousAudio);
+            QVERIFY(option>=0);
+            audio->setCurrentIndex(option);
+        }
         QCOMPARE(e.project(),after);QVERIFY(!e.windowTitle().startsWith("*"));
         target->setCurrentIndex(4);QCOMPARE(e.findChild<QDoubleSpinBox*>("trackGain")->isEnabled(),afterVideo!=4);
         QPointer<QToolButton> lock=e.findChild<QToolButton*>("track4锁");lock->click();QVERIFY(lock);QVERIFY(!e.project().tracks[4].locked);QCOMPARE(e.project().tracks[3],after.tracks[3]);
         auto* bin=e.findChild<QListWidget*>("videoAssets");bin->setCurrentRow(0);const int audioTrack=audio->currentData().toInt();
+        QCOMPARE(audioTrack,afterVideo==previousAudio?-1:previousAudio);
         e.findChild<QPushButton*>("insertAudio")->click();QCOMPARE(e.project().clips.size(),size_t(1));const auto& clip=e.project().clips.front();if(audioTrack>=0)QCOMPARE(int(clip.track),audioTrack);else {QCOMPARE(e.project().trackOrder.size(),after.trackOrder.size()+1);QCOMPARE(audio->currentData().toInt(),int(clip.track));}QVERIFY(!e.project().asset(clip.asset).stream(clip.stream).video);
     }
     void ordinarySelectionHasNoHistory(){

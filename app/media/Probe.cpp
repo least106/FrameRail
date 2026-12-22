@@ -1,7 +1,6 @@
 #include "Probe.h"
 #include "StillImage.h"
-#include <QCoreApplication>
-#include <QPointer>
+#include <QPromise>
 #include <QThreadPool>
 #include "engine/Graph.h"
 #include <QDir>
@@ -85,19 +84,30 @@ void Probe::start(Purpose purpose)
 {
     if(previewTimingEnabled())startedNs_=previewClockNs();
     if(isStillImagePath(path_)) {
-        require(!imageJob_,"图片探测不能重复启动。");imageJob_=std::make_shared<ImageJob>();
-        const auto job=imageJob_;const auto path=path_;const QPointer<Probe> guard(this);
-        QThreadPool::globalInstance()->start([job,path,guard,purpose]{
-            Asset asset;QString error;
-            try {asset=probeStillImage(path,&job->cancelled,purpose==Purpose::Relocate);}catch(const std::exception& e){error=QString::fromUtf8(e.what());}
-            job->running.store(false);
-            if(job->cancelled.load())return;
-            QMetaObject::invokeMethod(QCoreApplication::instance(),[guard,job,asset=std::move(asset),error]{
-                if(!guard||job->cancelled.load())return;guard->deadline_.stop();
-                if(guard->startedNs_)guard->readyNs_=previewClockNs();
-                if(error.isEmpty())emit guard->ready(asset);else emit guard->failed(error);
-            },Qt::QueuedConnection);
-        });deadline_.start();return;
+        require(!imageJob_,"图片探测不能重复启动。");
+        imageJob_=std::make_shared<ImageJob>();
+        // Cancellation requests a stop. The owner remains busy until the worker
+        // finishes, including time spent waiting for a thread in the pool.
+        connect(&imageFinished_,&QFutureWatcher<void>::finished,this,[this]{
+            deadline_.stop();
+            imageJob_->running=false;
+            if(cancelled_){emit failed(cancelReason_);return;}
+            if(startedNs_)readyNs_=previewClockNs();
+            if(imageJob_->error.isEmpty())emit ready(imageJob_->asset);
+            else emit failed(imageJob_->error);
+        });
+        QPromise<void> completion;
+        completion.start();
+        imageFinished_.setFuture(completion.future());
+        deadline_.start();
+        QThreadPool::globalInstance()->start([job=imageJob_,path=path_,purpose,done=std::move(completion)]() mutable {
+            try {
+                if(!job->cancelled.load())
+                    job->asset=probeStillImage(path,&job->cancelled,purpose==Purpose::Relocate);
+            }catch(const std::exception& e){job->error=QString::fromUtf8(e.what());}
+            done.finish();
+        });
+        return;
     }
     const auto suffix=QFileInfo(path_).suffix().toLower();
     if(QStringList{"gif","webp","apng","bmp","tif","tiff","heic","heif","avif","svg"}.contains(suffix)){emit failed("目前仅支持静态 PNG、JPEG 图片；此格式尚未支持。");return;}
@@ -105,5 +115,5 @@ void Probe::start(Purpose purpose)
     try { process_.setProgram(mediaTool("ffprobe")); process_.setArguments({"-v","error","-show_streams","-show_format","-of","json",path_}); process_.start(); deadline_.start(); }
     catch(const std::exception& e){emit failed(QString::fromUtf8(e.what()));}
 }
-void Probe::cancel(){if(cancelled_)return;cancelled_=true;deadline_.stop();if(imageJob_){imageJob_->cancelled.store(true);emit failed(cancelReason_);}else process_.kill();}
+void Probe::cancel(){if(cancelled_)return;cancelled_=true;deadline_.stop();if(imageJob_)imageJob_->cancelled.store(true);else process_.kill();}
 }

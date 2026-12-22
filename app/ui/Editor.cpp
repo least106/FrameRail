@@ -1,4 +1,8 @@
 #include "Editor.h"
+#include "media/StillImage.h"
+#include <QColorSpace>
+#include <QColorTransform>
+#include <QMouseEvent>
 #include "ThemeUpdates.h"
 #include "CheckBox.h"
 #include "NumberBox.h"
@@ -38,12 +42,111 @@
 
 namespace cut {
 VideoSurface::VideoSurface(QWidget* parent):QWidget(parent){setMinimumSize(240,135);setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);}
+void VideoSurface::setDisplayMode(DisplayMode mode)
+{
+    if (displayMode_ == mode) return;
+    draggingDivider_ = false;
+    displayMode_ = mode;
+    if (mode == DisplayMode::Original) matched_ = {};
+    if (mode == DisplayMode::Split) setCursor(Qt::SplitHCursor);
+    else unsetCursor();
+    update();
+}
+
+QRect VideoSurface::pictureRect() const
+{
+    if (image_.isNull()) return {};
+    const QSize fit = image_.size().scaled(size(),Qt::KeepAspectRatio);
+    return {(width()-fit.width())/2,(height()-fit.height())/2,fit.width(),fit.height()};
+}
+
+void VideoSurface::moveDivider(qreal x)
+{
+    const QRect area = pictureRect();
+    if (area.width() < 2) return;
+    split_ = std::clamp((x-area.x())/area.width(),0.0,1.0);
+    update();
+}
+
+void VideoSurface::mousePressEvent(QMouseEvent* event)
+{
+    draggingDivider_ = displayMode_ == DisplayMode::Split && event->button() == Qt::LeftButton
+        && pictureRect().contains(event->pos());
+    if (draggingDivider_) {
+        moveDivider(event->position().x());
+        return;
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void VideoSurface::mouseMoveEvent(QMouseEvent* event)
+{
+    if (draggingDivider_ && event->buttons().testFlag(Qt::LeftButton)) {
+        moveDivider(event->position().x());
+        return;
+    }
+    QWidget::mouseMoveEvent(event);
+}
+
+void VideoSurface::mouseReleaseEvent(QMouseEvent* event)
+{
+    if (draggingDivider_ && event->button() == Qt::LeftButton) {
+        draggingDivider_ = false;
+        moveDivider(event->position().x());
+        return;
+    }
+    QWidget::mouseReleaseEvent(event);
+}
+
+void VideoSurface::mouseDoubleClickEvent(QMouseEvent* event)
+{
+    if (displayMode_ == DisplayMode::Split && event->button() == Qt::LeftButton
+        && pictureRect().contains(event->pos())) {
+        draggingDivider_ = false;
+        split_ = 0.5;
+        update();
+        return;
+    }
+    QWidget::mouseDoubleClickEvent(event);
+}
+
 void VideoSurface::paintEvent(QPaintEvent*)
 {
     QPainter p(this);p.fillRect(rect(),QColor("#080b10"));
     if(image_.isNull()){p.setPen(QColor("#768397"));p.drawText(rect().adjusted(20,20,-20,-20),Qt::AlignCenter|Qt::TextWordWrap,emptyMessage_);p.end();emit presented(position_,false);return;}
-    QSize size=image_.size();size.scale(this->size(),Qt::KeepAspectRatio);QRect area(QPoint((width()-size.width())/2,(height()-size.height())/2),size);
-    p.setRenderHint(QPainter::SmoothPixmapTransform);p.drawImage(area,image_);
+    const auto area = pictureRect();
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    if (displayMode_ != DisplayMode::Original && matched_.isNull()) {
+        // Preview frames contain full-range BT.709 RGB without an embedded
+        // profile. Use the capture's exact ICC curve, only for the raster.
+        static const auto toSrgb = bt709ImageColorSpace().transformationToColorSpace(QColorSpace::SRgb);
+        matched_ = image_.colorTransformed(toSrgb,QImage::Format_RGB32);
+    }
+    if (displayMode_ == DisplayMode::Original || matched_.isNull()) {
+        p.drawImage(area,image_);
+        if (displayMode_ != DisplayMode::Original) {
+            p.setPen(Qt::white);
+            p.drawText(area,Qt::AlignCenter,"颜色转换失败，正在显示原图");
+        }
+    } else if (displayMode_ == DisplayMode::MatchPng) {
+        p.drawImage(area,matched_);
+    } else {
+        const int x = area.x()+qRound(area.width()*split_);
+        // Qt starts its fixed-point interpolation at the clip's left edge.
+        // Draw B first and clip only the right edge of opaque A so moving
+        // the divider never changes the sampling phase of either image.
+        p.drawImage(area,matched_);
+        if (x > area.left()) {
+            p.save();
+            p.setClipRect(QRect(area.x(),area.y(),x-area.x(),area.height()));
+            p.drawImage(area,image_);
+            p.restore();
+        }
+        if (x>area.left() && x<=area.right()) {
+            p.fillRect(x-1,area.y(),3,area.height(),QColor(0,0,0,160));
+            p.fillRect(x,area.y(),1,area.height(),Qt::white);
+        }
+    }
     if(!pending_.isEmpty()){p.fillRect(QRect(0,0,width(),32),QColor(20,27,38,220));p.setPen(QColor("#f1cf74"));p.drawText(QRect(12,0,width()-24,32),Qt::AlignVCenter,pending_);}
     p.end();presentedPosition_=position_;presentedSerial_=serial_;targetAwaitingPaint_=false;const int paintedPosition=position_;const auto paintedVersion=version_,paintedSerial=serial_;emit presented(paintedPosition,true);emit framePresented(paintedPosition,paintedVersion,paintedSerial);
 }
@@ -72,11 +175,7 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
         "QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal{width:0px;}QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0px;}QScrollBar::add-page,QScrollBar::sub-page{background:none;}");
     auto* file=menuBar()->addMenu("文件");
     auto action=[&](QMenu* menu,const QString& text,const QKeySequence& key,auto fn){auto* a=menu->addAction(text);a->setShortcut(key);connect(a,&QAction::triggered,this,fn);return a;};
-    action(file,"新建工程",QKeySequence::New,[this]{if(canDiscard()){
-        cancelCapture();cancelImports();history_.reset();projectFile_.clear();saveAsRequired_=false;currentAsset_={};selectedAudio_.clear();sourcePositions_.clear();source_=false;playing_=false;position_=programPosition_=0;dirty_=false;
-        QSignalBlocker scopeBlock(scope_),targetBlock(target_);scope_->setCurrentIndex(0);target_->setCurrentIndex(0);effectTracks_={Track::Video};activeSavedRange_={};
-        audioTarget_->setCurrentIndex(audioTarget_->findData(-1));timeline_->setSelected({});timeline_->setCurrentTrack(-1);rangeTarget_={RangeScope::Clip,Track::Video,{}};timeline_->setRangeTarget(rangeTarget_);refresh();
-    }});
+    action(file,"新建工程",QKeySequence::New,[this]{if(canDiscard())replaceProject({}, {},false);});
     action(file,"打开工程…",QKeySequence::Open,[this]{if(canDiscard()){const auto path=QFileDialog::getOpenFileName(this,"打开工程",{},"LocalCut 工程 (*.json)");if(!path.isEmpty())openProject(path);}});
     action(file,"保存工程",QKeySequence::Save,[this]{save();});action(file,"工程另存为…",QKeySequence::SaveAs,[this]{save(true);});
     action(file,"导入素材…",QKeySequence("Ctrl+I"),[this]{importFiles(QFileDialog::getOpenFileNames(this,"导入本地音视频与图片"));});
@@ -112,10 +211,26 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
     auto* monitorControls=new QHBoxLayout;monitorTitle_=new QLabel("节目监视器");monitorTitle_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);monitorTitle_->setStyleSheet("color:#7fcee5;font-weight:bold;padding:8px;");
     auto* sourceButton=new QPushButton("源素材");auto* programButton=new QPushButton("节目结果");
     sourceButton->setObjectName("sourceMonitor");programButton->setObjectName("programMonitor");
-    monitorControls->addWidget(monitorTitle_,1);monitorControls->addWidget(sourceButton);monitorControls->addWidget(programButton);layout->addLayout(monitorControls);
+    auto* display = new ComboBox;
+    display->setObjectName("monitorColorMode");
+    display->setAccessibleName("预览色彩");
+    display->addItem("A 原始显示",int(VideoSurface::DisplayMode::Original));
+    display->addItem("B 匹配 PNG",int(VideoSurface::DisplayMode::MatchPng));
+    display->addItem("A/B 左右对照",int(VideoSurface::DisplayMode::Split));
+    display->setFixedWidth(display->fontMetrics().horizontalAdvance("A/B 左右对照")+58);
+    display->setToolTip("Ctrl+Shift+P 切换原始显示与 PNG 的 sRGB 观感。左右对照时左 A 右 B，拖动分界线，双击居中。仅影响预览。");
+    monitorControls->addWidget(monitorTitle_,1);monitorControls->addWidget(display);monitorControls->addWidget(sourceButton);monitorControls->addWidget(programButton);layout->addLayout(monitorControls);
     connect(sourceButton,&QPushButton::clicked,this,[this]{monitorMode(true);});
     connect(programButton,&QPushButton::clicked,this,[this]{monitorMode(false);});
     monitor_=new VideoSurface;layout->addWidget(monitor_,1);positionLabel_=new QLabel;rangeLabel_=new QLabel;
+    connect(display,&QComboBox::currentIndexChanged,monitor_,[this,display]{
+        monitor_->setDisplayMode(VideoSurface::DisplayMode(display->currentData().toInt()));
+    });
+    shortcut(QKeySequence("Ctrl+Shift+P"),[display]{
+        const auto next = display->currentData().toInt()==int(VideoSurface::DisplayMode::MatchPng)
+            ? VideoSurface::DisplayMode::Original : VideoSurface::DisplayMode::MatchPng;
+        display->setCurrentIndex(display->findData(int(next)));
+    });
     auto* transport=new QHBoxLayout;transport->addStretch();
     auto transportButton=[&](const QString& text,auto fn){auto* b=new QPushButton(text);transport->addWidget(b);connect(b,&QPushButton::clicked,this,fn);return b;};
     previousFrame_=transportButton("◀ 帧",[this]{seek(position_-1);});previousFrame_->setObjectName("previousFrame");playPause_=transportButton("播放 / 暂停",toggle);playPause_->setObjectName("playPause");nextFrame_=transportButton("帧 ▶",[this]{seek(position_+1);});nextFrame_->setObjectName("nextFrame");captureButton_=transportButton("截取节目帧",[this]{captureCurrentFrame();});captureButton_->setObjectName("captureFrame");captureButton_->setIcon(toolIcon(ToolIcon::Camera));captureButton_->setShortcut(QKeySequence("Ctrl+Shift+E"));transport->addStretch();layout->addLayout(transport);
@@ -128,9 +243,9 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
         auto* b=new QToolButton;b->setObjectName(name);b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);b->setIconSize({20,20});b->setDefaultAction(a);markerControls->addWidget(b);
         connect(a,&QAction::triggered,this,[this,mode]{timeline_->setTool(mode);});return a;
     };
-    auto* select=tool("选择","V",Timeline::Tool::Select,ToolIcon::Select,"selectTool");select->setChecked(true);
+    selectAction_=tool("选择","V",Timeline::Tool::Select,ToolIcon::Select,"selectTool");selectAction_->setChecked(true);
     tool("剃刀","C",Timeline::Tool::Razor,ToolIcon::Razor,"razorTool");tool("标记","B",Timeline::Tool::Marker,ToolIcon::Marker,"markerTool")->setToolTip("点击轨道添加标记；Shift + 点击时间尺添加序列标记 (B)");
-    shortcut(QKeySequence(Qt::Key_Escape),[this,select]{timeline_->clearSelection();select->trigger();});
+    shortcut(QKeySequence(Qt::Key_Escape),[this]{timeline_->clearSelection();selectAction_->trigger();});
     auto* link=new QToolButton;link->setObjectName("linkButton");link->setDefaultAction(linkAction_);link->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);markerControls->addWidget(link);
     markerControls->addStretch();layout->addLayout(markerControls);
     rangeLabel_->setObjectName("rangeSummary");rangeLabel_->setToolTip("单击区间选择；双击范围区或右键“新建范围”后拖选。端点吸附标记。右键对象执行操作。Escape 清除选择。");layout->addWidget(rangeLabel_);
@@ -228,7 +343,7 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
     });
     exportPath_=new QLineEdit;exportPath_->setObjectName("exportPath");exportForm->addRow("输出文件",exportPath_);
     auto* browse=new QPushButton("选择保存位置…");browse->setObjectName("exportBrowse");exportForm->addRow(browse);
-    auto* output=new QPushButton("开始导出");output->setObjectName("startExport");exportForm->addRow(output);
+    exportStart_=new QPushButton("开始导出");exportStart_->setObjectName("startExport");exportForm->addRow(exportStart_);
     exportNotice_=new QLabel;exportNotice_->setObjectName("exportNotice");exportNotice_->setWordWrap(true);exportNotice_->setMaximumHeight(120);exportForm->addRow(exportNotice_);
     const auto normalizePath=[this]{
         try {
@@ -252,20 +367,23 @@ Editor::Editor(QWidget* parent):QMainWindow(parent),export_(this)
         const auto path=QFileDialog::getSaveFileName(exportDialog_,"导出新文件",exportPath_->text(),filter,nullptr,QFileDialog::DontConfirmOverwrite);
         if(!path.isEmpty()){exportPath_->setText(path);normalizePath();}
     });
-    connect(output,&QPushButton::clicked,this,[this,normalizePath]{try{
+    connect(exportStart_,&QPushButton::clicked,this,[this,normalizePath]{try{
         require(!exportPath_->text().trimmed().isEmpty(),"请选择输出文件。");if(!normalizePath())return;
         const auto snapshot=history_.project;const auto span=rangeExport_->isChecked()?exportRange_.value():Range{{0},snapshot.length()};
         const auto path=exportPath_->text();const auto codec=codec_->currentData().toString();
         const auto container=exportContainerFromName(format_->currentData().toString());
         std::optional<H264Quality> quality;
         if(codec=="libx264"||codec=="h264_nvenc"){require(quality_->currentIndex()>=0,"请选择导出质量。");quality=H264Quality(quality_->currentData().toInt());}
+        if(closing_||export_.running())return;
+        exportEpoch_=projectEpoch_;
         export_.start(snapshot,path,span,codec,std::nullopt,std::nullopt,quality,container);
+        exportStart_->setEnabled(!export_.running());
     }catch(const std::exception& e){exportNotice_->setText(QString::fromUtf8(e.what()));}});
-    progress_=new QProgressBar;progress_->setObjectName("exportProgress");connect(&export_,&Export::stageChanged,exportNotice_,&QLabel::setText);exportForm->addRow(progress_);auto* cancel=new QPushButton("取消导出");exportForm->addRow(cancel);connect(cancel,&QPushButton::clicked,&export_,&Export::cancel);connect(&export_,&Export::progress,progress_,&QProgressBar::setValue);connect(&export_,&Export::done,this,[this](const QString& path,const QString& error){const auto message=error.isEmpty()?"导出完成："+path:error;exportNotice_->setText(message+(export_.diagnosticWarning().isEmpty()?QString():"\n诊断写入失败："+export_.diagnosticWarning()));exportNotice_->setToolTip("诊断记录："+export_.diagnosticPath());});
+    progress_=new QProgressBar;progress_->setObjectName("exportProgress");connect(&export_,&Export::stageChanged,exportNotice_,&QLabel::setText);exportForm->addRow(progress_);auto* cancel=new QPushButton("取消导出");cancel->setObjectName("cancelExport");exportForm->addRow(cancel);connect(cancel,&QPushButton::clicked,&export_,&Export::cancel);connect(&export_,&Export::progress,progress_,&QProgressBar::setValue);connect(&export_,&Export::done,this,[this](const QString& path,const QString& error){exportStart_->setEnabled(!closing_&&projectEpoch_==exportEpoch_);const auto message=error.isEmpty()?"导出完成："+path:error;exportNotice_->setText(message+(export_.diagnosticWarning().isEmpty()?QString():"\n诊断写入失败："+export_.diagnosticWarning()));exportNotice_->setToolTip("诊断记录："+export_.diagnosticPath());});
     button("导出…",[this]{showExport();})->setObjectName("openExport");action(file,"导出节目…",QKeySequence("Ctrl+M"),[this]{showExport();});
     notice_=new QLabel;notice_->setObjectName("operationNotice");notice_->setWordWrap(true);statusBar()->addWidget(notice_,1);
     action(file,"取消当前帧截图",{},[this]{capture_.cancel();});
-    connect(&capture_,&FrameCapture::done,this,[this](QString path,QString error,QString label,int frame,double ms){if(captureEpoch_==projectEpoch_){report(error.isEmpty()?QString("%1 · 第 %2 帧截图已保存：%3").arg(label).arg(frame).arg(path):error);emit frameCaptured(path,error,label,frame,ms);}syncCapture();});
+    connect(&capture_,&FrameCapture::done,this,[this](QString path,QString error,QString label,int frame,double ms,quint64 epoch){if(!closing_&&epoch==projectEpoch_){report(error.isEmpty()?QString("%1 · 第 %2 帧截图已保存：%3").arg(label).arg(frame).arg(path):error);emit frameCaptured(path,error,label,frame,ms);}syncCapture();});
     // A delayed timer must not delay fresh video. After each actual paint,
     // drain the next queued image outside paintEvent, one at a time.
     connect(&preview_, &Preview::displayReady, this, &Editor::takePreviewFrame, Qt::QueuedConnection);
@@ -364,12 +482,12 @@ void Editor::syncCapture()
     captureButton_->setEnabled(reason.isEmpty());captureButton_->setText(source_?"截取源帧":"截取节目帧");
     captureButton_->setToolTip(reason.isEmpty()?QString("%1；锁定当前帧并暂停，保存全尺寸 PNG (Ctrl+Shift+E)").arg(source_?(sourceIsImage()?"当前源图片":"当前源视频帧"):"当前节目合成帧"):reason);
 }
-void Editor::cancelCapture(){++projectEpoch_;capture_.cancel();}
 void Editor::captureCurrentFrame(const QString& requestedFile)
 {
     try{
-        syncCapture();require(captureButton_->isEnabled(),captureButton_->toolTip());const auto requestEpoch=projectEpoch_;
-        CaptureRequest request;request.project=history_.project;
+        if(closing_)return;
+        syncCapture();require(captureButton_->isEnabled(),captureButton_->toolTip());
+        CaptureRequest request;request.project=history_.project;request.projectEpoch=projectEpoch_;
         request.frame={playing_&&!monitor_->updating()?monitor_->presentedPosition():position_};require(request.frame.value>=0,"当前尚未呈现有效帧。");
         QString stem;
         if(source_){request.source=history_.project.asset(currentAsset_);stem=QFileInfo(request.source->path).completeBaseName();request.label="源 · "+QFileInfo(request.source->path).fileName();}
@@ -382,7 +500,7 @@ void Editor::captureCurrentFrame(const QString& requestedFile)
             path=QFileDialog::getSaveFileName(this,"保存当前帧（重名自动递增）",QDir(captureDirectory_).filePath(name),"PNG 图像 (*.png)",nullptr,QFileDialog::DontConfirmOverwrite);
             if(path.isEmpty())return;captureDirectory_=QFileInfo(path).absolutePath();settings.setValue("captureDirectory",captureDirectory_);
         }
-        require(requestEpoch==projectEpoch_,"工程已关闭，截图已取消。");captureEpoch_=requestEpoch;capture_.start(std::move(request),path);syncCapture();report("正在生成截图…",true);
+        require(request.projectEpoch==projectEpoch_,"工程已关闭，截图已取消。");capture_.start(std::move(request),path);syncCapture();report("正在生成截图…",true);
     }catch(const std::exception& e){report(QString::fromUtf8(e.what()));}
 }
 void Editor::insertAsset(bool audioOnly)
@@ -465,7 +583,7 @@ void Editor::rebuild()
                 source.insert(a.id,{0},a.videoIndex()>=0?Track::Video:Track::Original,audio);source.validate();
                 if(singleSourcePreviewEnabled())
                     preview_.setGraph([a,audio,half]{return sourcePreviewGraph(a,audio,half);},position_,playing_);
-                else preview_.setGraph([source,half]{return projectPreviewGraph(source,half);},position_,playing_);
+                else preview_.setGraph([source,half]{return sourceTimelinePreviewGraph(source,half);},position_,playing_);
             }
         }else{
             position_=std::clamp(position_,0,std::max(0,p.length().value-1));programPosition_=position_;
@@ -578,6 +696,7 @@ void Editor::syncAssetDetails()
 }
 void Editor::relocateAsset(const AssetId& id,const QString& path)
 {
+    if(closing_)return;
     if(auto previous=relocationJobs_.take(id))previous->cancel();
     auto* job=new Probe(path,this);relocationJobs_[id]=job;const auto epoch=projectEpoch_;
     const QString name=QFileInfo(path).fileName();
@@ -634,25 +753,134 @@ void Editor::syncTrackList(){
 }
 void Editor::syncTrack(){syncTrackList();const int t=target_->currentData().toInt();QSignalBlocker a(trackGain_),b(clipGain_);trackGain_->setValue(decibels(history_.project.tracks[t].gain));trackGain_->setEnabled(!history_.project.isVideo(Track(t)));const auto it=std::find_if(history_.project.clips.begin(),history_.project.clips.end(),[&](const auto& c){return c.id==timeline_->selected();});clipGain_->setEnabled(it!=history_.project.clips.end()&&!history_.project.isVideo(it->track));if(it!=history_.project.clips.end())clipGain_->setValue(decibels(it->gain));timeline_->refreshTrackControls();}
 void Editor::applyEffect(EffectKind kind){command([&](auto& p){if(!p.range){const auto& c=p.clip(timeline_->selected());p.selectRange({c.start,c.end()},rangeTarget_);}const double first=kind==EffectKind::Crop?crop_->value()/100.:kind==EffectKind::Volume?amplitude(volumeFirst_->value()):first_->value();const double last=kind==EffectKind::Crop?first:kind==EffectKind::Volume?(volumeAnimation_->isChecked()?amplitude(volumeLast_->value()):first):(zoomAnimation_->isChecked()?last_->value():first);p.effect(rangeTarget_,kind,first,last);});}
-void Editor::importFiles(const QStringList& paths,bool arrange){pendingImports_+=paths;arrange_|=arrange;if(!probe_)nextImport();}
-void Editor::cancelImports(){pendingImports_.clear();arrange_=false;probe_.clear();relocationJobs_.clear();for(auto* job:findChildren<Probe*>())job->cancel();}
+void Editor::importFiles(const QStringList& paths,bool arrange){if(closing_)return;pendingImports_+=paths;arrange_|=arrange;if(!probe_)nextImport();}
+void Editor::cancelImports()
+{
+    pendingImports_.clear();
+    importErrors_.clear();
+    importFailures_=0;
+    arrange_=false;
+    auto active=probe_;
+    probe_.clear();
+    if(active)active->cancel();
+}
+void Editor::cancelProjectTasks()
+{
+    ++projectEpoch_;
+    mediaChangeTimer_.stop();
+    capture_.cancel();
+    cancelImports();
+    const auto previous=relocationJobs_;
+    relocationJobs_.clear();
+    for(const auto& job:previous)if(job)job->cancel();
+}
+void Editor::recordImportFailure(const QString& path,const QString& reason)
+{
+    const auto message=QString("“%1”导入失败。%2").arg(QFileInfo(path).fileName(),reason);
+    qInfo().noquote()<<message;
+    ++importFailures_;
+    if(importErrors_.size()<10)importErrors_.append(message);
+}
 void Editor::nextImport()
 {
     if(pendingImports_.isEmpty()){
+        if(importFailures_){
+            const auto summary=importFailures_==1?importErrors_.first():
+                QString("%1 项导入失败。%2").arg(importFailures_).arg(importErrors_.first());
+            report(summary,importFailures_>1);
+            if(importFailures_>importErrors_.size())importErrors_.append(QString("另有 %1 项失败。").arg(importFailures_-importErrors_.size()));
+            notice_->setToolTip(importErrors_.join('\n'));
+            importFailures_=0;
+            importErrors_.clear();
+        }
         if(arrange_){arrange_=false;command([](auto& p){int at=0;for(const auto& a:p.assets){if(a.hasVideo()){p.insert(a.id,{at},p.firstTrack(true),a.audioIndex());at=p.length().value;}else p.insert(a.id,{60},std::nullopt,a.audioIndex());}});}return;
     }
     const auto path=pendingImports_.takeFirst();auto* job=new Probe(path,this);probe_=job;report("读取素材信息："+QFileInfo(path).fileName(),true);
-    connect(job,&Probe::ready,this,[this,job](Asset a){if(probe_!=job){job->deleteLater();return;}lastImportTiming_=job->timing();command([&](auto& p){p.assets.push_back(a);});currentAsset_=a.id;selectedAudio_[a.id]=a.audioIndex();refresh(false);assetTabs_->setCurrentIndex(a.isImage()?2:a.videoIndex()>=0?0:1);
-        if(!arrange_){source_=true;playing_=false;position_=0;rebuild();}probe_.clear();job->deleteLater();noticeTimer_.stop();notice_->clear();nextImport();});
-    connect(job,&Probe::failed,this,[this,job](const QString& error){if(probe_!=job){job->deleteLater();return;}report(error);probe_.clear();job->deleteLater();nextImport();});job->start();
+    connect(job,&Probe::ready,this,[this,job](Asset a){
+        job->deleteLater();
+        if(probe_!=job)return;
+        lastImportTiming_=job->timing();
+        try {
+            applyEdit([&](Project& p){p.assets.push_back(a);});
+            // Update selection and transport only after the edit has committed.
+            if(source_)sourcePositions_[currentAsset_]=position_;
+            currentAsset_=a.id;
+            selectedAudio_[a.id]=a.audioIndex();
+            refresh(false);
+            assetTabs_->setCurrentIndex(a.isImage()?2:a.videoIndex()>=0?0:1);
+            noticeTimer_.stop();notice_->clear();notice_->setToolTip({});
+            if(!arrange_){source_=true;playing_=false;position_=0;rebuild();}
+        } catch(const std::exception& e) {
+            recordImportFailure(a.path,QString::fromUtf8(e.what()));
+        }
+        probe_.clear();
+        nextImport();
+    });
+    // Unsupported extensions and missing tools can fail synchronously. Returning
+    // to the event loop between failures keeps large batches cancellable.
+    connect(job,&Probe::failed,job,[this,job,path](const QString& error){
+        job->deleteLater();
+        if(probe_!=job)return;
+        recordImportFailure(path,error);
+        probe_.clear();
+        nextImport();
+    },Qt::QueuedConnection);
+    job->start();
 }
-void Editor::openProject(const QString& path){try{
-    auto p=Project::load(path);QFile original(path);require(original.open(QIODevice::ReadOnly),"无法读取工程版本。");const bool legacy=QJsonDocument::fromJson(original.readAll()).object()["version"].toInt()==5;original.close();p.range.reset();cancelCapture();cancelImports();history_.reset(std::move(p));currentAsset_={};selectedAudio_.clear();sourcePositions_.clear();projectFile_=path;saveAsRequired_=legacy;dirty_=false;source_=false;position_=programPosition_=0;playing_=false;
-    const auto video=history_.project.firstTrack(true);
-    QSignalBlocker scopeBlock(scope_),targetBlock(target_);scope_->setCurrentIndex(0);target_->setCurrentIndex(target_->findData(int(video)));effectTracks_={video};activeSavedRange_={};
-    const auto& clips=history_.project.clips;const auto first=std::find_if(clips.begin(),clips.end(),[&](const auto& c){return c.track==video;});
-    timeline_->setSelected(first==clips.end()?ClipId{}:first->id);if(first==clips.end())timeline_->setCurrentTrack(-1);rangeTarget_={RangeScope::Clip,video,timeline_->selected()};timeline_->setRangeTarget(rangeTarget_);refresh();
-}catch(const std::exception& e){report(QString::fromUtf8(e.what()));}}
+void Editor::replaceProject(Project project,const QString& file,bool legacy)
+{
+    if(closing_)return;
+    cancelProjectTasks();
+    {
+        const QSignalBlocker block(timeline_);
+        timeline_->clearSelection();
+        selectAction_->trigger();
+        timeline_->setPosition(0);
+    }
+    project.range.reset();
+    history_.reset(std::move(project));
+    projectFile_=file;
+    saveAsRequired_=legacy;
+    dirty_=playing_=source_=false;
+    position_=programPosition_=0;
+    currentAsset_={};
+    selectedAudio_.clear();
+    sourcePositions_.clear();
+    lastPreviewTiming_={};
+    lastImportTiming_={};
+    noticeTimer_.stop();notice_->clear();notice_->setToolTip({});
+    // Exports own their original snapshot and may still be cancelled from the new window state.
+    exportStart_->setEnabled(false);
+    if(export_.running())exportDialog_->setWindowTitle("导出节目 · 上一工程");
+    else {
+        exportDialog_->hide();
+        exportRange_.reset();
+        rangeExport_->setChecked(false);
+    }
+    const auto& p=history_.project;
+    const auto video=p.firstTrack(true);
+    const auto first=std::find_if(p.clips.begin(),p.clips.end(),[video](const auto& c){return c.track==video;});
+    const QSignalBlocker scopeBlock(scope_),targetBlock(target_),audioBlock(audioTarget_);
+    scope_->setCurrentIndex(0);
+    effectTracks_={video};
+    activeSavedRange_={};
+    timeline_->setSelected(first==p.clips.end()?ClipId{}:first->id);
+    rangeTarget_={RangeScope::Clip,video,timeline_->selected()};
+    syncTrackList();
+    target_->setCurrentIndex(target_->findData(int(video)));
+    audioTarget_->setCurrentIndex(audioTarget_->findData(-1));
+    rangeTarget_.track=video;
+    timeline_->setRangeTarget(rangeTarget_);
+    refresh();
+}
+void Editor::openProject(const QString& path)
+{
+    try {
+        int version=0;
+        auto project=Project::load(path,&version);
+        replaceProject(std::move(project),path,version==5);
+    }catch(const std::exception& e){report(QString::fromUtf8(e.what()));}
+}
 void Editor::save(bool as){try{QString path=projectFile_;if(path.isEmpty()||as||saveAsRequired_){if(saveAsRequired_&&!path.isEmpty())path=QDir(QFileInfo(path).absolutePath()).filePath(QFileInfo(path).completeBaseName()+"-v6.json");path=QFileDialog::getSaveFileName(this,saveAsRequired_?"另存为 v6 工程（保留原 v5 文件）":"保存工程",path,"LocalCut 工程 (*.json)");}if(path.isEmpty())return;history_.project.save(path);projectFile_=path;saveAsRequired_=false;dirty_=false;refresh(false);report("工程已保存。");}catch(const std::exception& e){report(QString::fromUtf8(e.what()));}}
 bool Editor::canDiscard(){if(!dirty_)return true;const auto answer=QMessageBox::question(this,"未保存的工程","是否保存当前工程？",QMessageBox::Save|QMessageBox::Discard|QMessageBox::Cancel);if(answer==QMessageBox::Save){save();return !dirty_;}return answer==QMessageBox::Discard;}
 void Editor::closeEvent(QCloseEvent* event)
@@ -662,7 +890,7 @@ void Editor::closeEvent(QCloseEvent* event)
         const bool probing=std::any_of(jobs.begin(),jobs.end(),[](const auto* job){return job->running();});
         if(preview_.finished()&&!export_.running()&&!capture_.running()&&!probing){event->accept();return;}event->ignore();return;
     }
-    if(!canDiscard()){event->ignore();return;}closing_=true;pendingImports_.clear();for(auto* job:findChildren<Probe*>())job->cancel();probe_.clear();cancelCapture();export_.cancel();preview_.shutdown();report("正在安全停止媒体任务…");event->ignore();
+    if(!canDiscard()){event->ignore();return;}closing_=true;setEnabled(false);cancelProjectTasks();export_.cancel();preview_.shutdown();report("正在安全停止媒体任务…");event->ignore();
 }
 void Editor::dragEnterEvent(QDragEnterEvent* e){if(e->mimeData()->hasUrls())e->acceptProposedAction();}
 void Editor::dropEvent(QDropEvent* e){QStringList paths;for(const auto& url:e->mimeData()->urls())if(url.isLocalFile())paths<<url.toLocalFile();importFiles(paths);e->acceptProposedAction();}

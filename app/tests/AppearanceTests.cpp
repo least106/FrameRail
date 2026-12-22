@@ -1,4 +1,5 @@
 #include "ui/Editor.h"
+#include "media/StillImage.h"
 #include "ui/ComboBox.h"
 #include "ui/NumberBox.h"
 #include <QSignalBlocker>
@@ -65,6 +66,23 @@ bool fullyVisible(QWidget* widget){
 bool readyForMouse(QWidget* widget){
     return widget&&QTest::qWaitFor([&]{reveal(widget);return fullyVisible(widget)
         &&QApplication::widgetAt(widget->mapToGlobal(widget->rect().center()))==widget;},2000);
+}
+bool positionForDropdown(ComboBox* box,bool hover){
+    // Native mouse moves and synthetic window events can arrive out of order
+    // over RDP. Wait for the cursor hit and Qt hover state to agree.
+    for(int offset:{0,3,-3}){
+        const auto point=hover ? box->mapToGlobal(box->arrowRect().center()+QPoint(offset,0))
+                              : box->window()->mapToGlobal(QPoint(8+offset,8));
+        QCursor::setPos(point);
+        if(QTest::qWaitFor([&]{
+            const auto actual=QCursor::pos();
+            return (actual-point).manhattanLength()<=2 && box->underMouse()==hover
+                && (QApplication::widgetAt(actual)==box)==hover;
+        },500))return true;
+    }
+    qWarning()<<"Dropdown cursor failed to settle"<<box->objectName()<<hover
+              <<QCursor::pos()<<QApplication::widgetAt(QCursor::pos())<<box->underMouse();
+    return false;
 }
 void mouseOnWindow(QWidget* widget,QTest::MouseAction action=QTest::MouseClick){
     // Dispatch through the window: Qt must hit-test the child under the cursor.
@@ -163,7 +181,20 @@ private slots:
     }
     void numericMouseKeyboardAndBounds(){
         QFETCH(QSize,windowSize);
-        Editor editor;editor.openProject(".deps/prototype/test-project.json");QVERIFY(showOnScreen(editor));QVERIFY(showOnScreen(editor,windowSize));auto* timeline=editor.findChild<Timeline*>();emit timeline->rangePicked(30,90);
+        // Image duration is deliberately hidden for video clips.
+        QTemporaryDir dir; QVERIFY(dir.isValid());
+        QImage still(320,180,QImage::Format_RGB32); still.fill(Qt::blue);
+        const auto path=dir.filePath("still.png");
+        QVERIFY(still.save(path));
+        auto project=Project::load(".deps/prototype/test-project.json");
+        project.assets.push_back(probeStillImage(path));
+        const auto start=project.length();
+        const auto image=project.insert(project.assets.back().id,start,Track::Video,-1);
+        const auto file=dir.filePath("with-image.json"); project.save(file);
+        Editor editor; editor.openProject(file); QVERIFY(showOnScreen(editor)); QVERIFY(showOnScreen(editor,windowSize));
+        auto* timeline=editor.findChild<Timeline*>();
+        timeline->setSelected(image); emit timeline->selectedClip(image,int(Track::Video));
+        emit timeline->rangePicked(start.value+30,start.value+90);
         NumericFailure diagnostics{editor};
         const auto boxes=editor.findChildren<QDoubleSpinBox*>();QVERIFY(boxes.size()>=9);const auto directory=qEnvironmentVariable("LOCALCUT_APPEARANCE_DIR",QDir::current().filePath(".deps/prototype/appearance"));QDir().mkpath(directory);
         std::vector<std::unique_ptr<QSignalBlocker>> blockers;std::vector<double> initial;
@@ -228,7 +259,7 @@ private slots:
         Editor editor;QVERIFY(showOnScreen(editor));
         const auto directory=qEnvironmentVariable("LOCALCUT_APPEARANCE_DIR",QDir::current().filePath(".deps/prototype/appearance"));QVERIFY(QDir().mkpath(directory));
         const QStringList names{"previewQuality","sourceAudio","insertPlacement","audioTarget","rangeScope",
-                                "targetTrack","effectChoice","exportFormat","exportCodec","exportQuality"};
+                                "targetTrack","effectChoice","monitorColorMode","exportFormat","exportCodec","exportQuality"};
         QStringList actualNames;
         for(const auto* box:editor.findChildren<QComboBox*>())actualNames.append(box->objectName());
         auto expectedNames=names;
@@ -266,14 +297,9 @@ private slots:
                 const auto context=name+"/"+label;
                 box->clearFocus();
                 box->setEnabled(label!="disabled");
-                QCursor::setPos(window->mapToGlobal(QPoint(5,5)));
-                QTest::mouseMove(window,QPoint(5,5));
-                QTRY_VERIFY2(!box->underMouse(),qPrintable(context));
-                if(label=="hover" || label=="open"){
-                    QCursor::setPos(box->mapToGlobal(arrow));
-                    QTest::mouseMove(window,arrowOnWindow);
-                    QTRY_VERIFY2(box->underMouse(),qPrintable(context));
-                }
+                QVERIFY2(positionForDropdown(box,false),qPrintable(context));
+                if(label=="hover" || label=="open")
+                    QVERIFY2(positionForDropdown(box,true),qPrintable(context));
                 if(label=="focus")box->setFocus(Qt::TabFocusReason);
                 if(label=="open"){
                     QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,arrowOnWindow);

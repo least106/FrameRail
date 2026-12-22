@@ -2,7 +2,7 @@ param(
  [Parameter(Mandatory=$true)][string]$TestRoot,
  [ValidateSet('ReimportMonitor','ReimportMp4','CompressedAudioPrepare','CompressedAudioBoundary','InvalidRelocation','MixedAssetChange','ExportSourceChange','Bt601Color','PreviewColor','MixedTimeline','PreviewPcmIndex','DecodeCorrectness','DecodeShort','DecodeFull','DecodeRegression','DecodeFallback','DecodeSourcePerformance','DecodeSourceDiagnostic','DecodeSourceCorrectness','DecodeSourcePcm','DecodeSourceLongPcm','DecodeSourceHeadSeek','DecodeStartupLegacy','DecodeStartupDiagnostic','DecodeStartupBefore','DecodeStartupAfter','DecodeStartupDiagnosticAfter','DecodeStartupCorrectness','DecodeStartupFallback','DecodeStartupRegression','StillImages','StillRegression','StillAcceptance','AacShort','AacFull','AacCandidate','AacDiagnose','Mp4Diagnose','Mp4Prepare','Mp4Short','Mp4Full','Mp4FullSupplement','Mp4Playback','QualityPrepare','QualityInspect','QualityShort','QualityFull','EncoderPrepare','EncoderInspect','EncoderCalibrate','EncoderShort','EncoderFullDirect','EncoderFullGap','Probe','Smoke','Full','AppearanceDiagnostic','Appearance','AppearanceMatrix','ExportRegression','ExportChoices','ExportShort','ExportFullDirect','ExportFullGap','ExportAnalysis','ExportThreadsPrepare','ExportThreadsInspect','ExportThreadsShort','ExportThreadsFullDirect','ExportThreadsFullGap')][string]$Mode='Smoke',
  [ValidateRange(10,7200)][int]$TimeoutSeconds=1800,
- [int]$SessionId=-1,[string]$User='',[switch]$ListSessions
+ [int]$SessionId=-1,[string]$User='',[switch]$ListSessions,[string]$BuildDirectory=''
 )
 $ErrorActionPreference='Stop'
 $taskLock=$null;$taskDir=$null
@@ -42,6 +42,11 @@ try {
  New-Item -ItemType Directory -Path $taskDir | Out-Null
  # Bind this job to the observed identity; never infer a target in the worker.
  $taskRequest=[pscustomobject]@{schemaVersion=1;id=$taskId;mode=$Mode;originSessionId=$taskOrigin;targetSessionId=$taskTarget.Id;targetUserSid=$taskTarget.UserSid;targetAccount=$taskTarget.Account;requested=(Get-Date -Format o)}
+ if ($BuildDirectory) {
+  . "$PSScriptRoot\IsolatedSuiteSnapshot.ps1"
+  $taskSuiteHash=New-IsolatedSuiteSnapshot $taskRoot $BuildDirectory $taskId $Mode
+  $taskRequest | Add-Member -NotePropertyName suiteHash -NotePropertyValue $taskSuiteHash
+ }
  $taskRequest | ConvertTo-Json | Set-Content -LiteralPath "$taskDir\request.json" -Encoding UTF8
  [pscustomobject]@{id=$taskId} | ConvertTo-Json | Set-Content -LiteralPath "$taskRoot\.jobs\request.tmp" -Encoding UTF8
  Move-Item -LiteralPath "$taskRoot\.jobs\request.tmp" -Destination "$taskRoot\.jobs\request.json" -Force
@@ -63,6 +68,9 @@ try {
  if(Test-Path -LiteralPath "$taskDir\output.txt"){Get-Content -LiteralPath "$taskDir\output.txt"}
  $taskResult=Get-Content -LiteralPath "$taskDir\result.json" -Raw | ConvertFrom-Json
  if($taskResult.id -ne $taskId -or $taskResult.mode -ne $Mode -or $taskResult.session -ne $taskTarget.Id -or $taskResult.userSid -ne $taskTarget.UserSid -or $null -eq $taskResult.exitCode){throw "Result identity mismatch; do not count this job as passed: $taskDir"}
+ if ($BuildDirectory -and $taskResult.exitCode -eq 0) {
+  Assert-IsolatedSuiteResults $taskRoot $taskId $Mode $taskSuiteHash
+ }
  $taskResult | Format-List
  exit ([int]$taskResult.exitCode)
 } catch {

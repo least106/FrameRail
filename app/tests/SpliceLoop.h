@@ -8,6 +8,7 @@ void runSpliceLoop(const QDir& dir, QJsonObject& report)
     const int rounds = plan.readAll().trimmed().toInt();
     require(rounds >= 1 && rounds <= 400, "Wrong loop count");
     const bool replay = dir.exists("monitor-theme-replay.txt");
+    const bool compareColors = dir.exists("monitor-color-modes.txt");
     const HWND observer = replay ? themeObserver() : nullptr;
     require(!replay || (observer && GetWindowThreadProcessId(observer,nullptr)==GetCurrentThreadId()),
             "No Qt theme observer on test thread");
@@ -26,6 +27,9 @@ void runSpliceLoop(const QDir& dir, QJsonObject& report)
     auto* surface = editor.findChild<VideoSurface*>();
     auto* timeline = editor.findChild<Timeline*>();
     auto* button = control<QPushButton>(editor,"playPause");
+    auto* mode = control<QComboBox>(editor,"monitorColorMode");
+    using Mode = VideoSurface::DisplayMode;
+    constexpr std::array modes{Mode::Original,Mode::MatchPng,Mode::Split};
     require(surface && timeline, "Missing loop controls");
     quint64 pause = 0, play = 0, seenVersion = 0, seenSerial = 0;
     int seen = -1;
@@ -158,6 +162,12 @@ void runSpliceLoop(const QDir& dir, QJsonObject& report)
                     paints.clear(); taken.clear(); drawn.clear();
                     ++index;
                 }
+                if (compareColors && index<rounds) {
+                    const auto next = modes[index % modes.size()];
+                    mode->setCurrentIndex(mode->findData(int(next)));
+                    require(mode->currentData().toInt()==int(next) && editor.previewRequestVersion()==pause,
+                            "Wrong display mode or transport changed");
+                }
                 phase=Phase::Ready;
                 break;
             case Phase::Ready: {
@@ -183,6 +193,7 @@ void runSpliceLoop(const QDir& dir, QJsonObject& report)
                 paints.push_back({seen,qint64(pause),seenSerial,surface->frameImage()});
                 row={{"project",name()},{"round",index},{"startFrame",start()},{"endFrame",start()+window},
                      {"name","loop"},{"pausedVersion",qint64(pause)},{"seekNs",seekNs},{"pausedNs",seenNs}};
+                if (compareColors) row["displayMode"]=mode->currentData().toInt();
                 RequestCapture next;
                 next.pcm.resize(2*wantedSamples);
                 {

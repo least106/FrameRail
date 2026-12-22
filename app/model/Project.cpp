@@ -14,6 +14,15 @@
 namespace cut {
 namespace {
 constexpr int maximumFrames = 30 * 60 * 60 * 24;
+constexpr qint64 maximumProjectBytes = 16 * 1024 * 1024;
+constexpr int maximumStreamIndex = 10000;
+constexpr int maximumStreamSize = 16384;
+constexpr int maximumChannels = 64;
+constexpr int maximumSampleRate = 384000;
+bool validAssetPath(const QString& path)
+{
+    return !path.trimmed().isEmpty() && !path.contains(QChar::Null);
+}
 void checkGain(double value) { require(std::isfinite(value) && value >= 0 && value <= 8, "增益必须在 0–8 之间。"); }
 int index(Track track) { return static_cast<int>(track); }
 bool intersects(SourceTime a, SourceTime b, SourceTime c, SourceTime d) { return a < d && c < b; }
@@ -221,7 +230,7 @@ void Project::validate() const
     require(assets.size() <= 1000 && clips.size() <= 10000, "原型工程大小超出支持范围。");
     std::set<QUuid> ids;
     for (const auto& a : assets) {
-        require(!a.id.isNull() && ids.insert(a.id).second && !a.path.isEmpty(), "素材 ID 或路径无效。");
+        require(!a.id.isNull() && ids.insert(a.id).second && validAssetPath(a.path), "素材 ID 或路径无效。");
         require(a.kind == AssetKind::Media || a.kind == AssetKind::Image, "素材类型无效。");
         if (a.isImage()) {
             require(a.duration.ticks == 0 && a.streams.empty() && a.image.has_value(), "图片素材不能包含源时长或音视频流。");
@@ -234,7 +243,15 @@ void Project::validate() const
         } else {
             require(!a.image && a.duration.ticks > 0 && a.duration.ticks <= timebase * 86400, "媒体素材时长或类型信息无效。");
             std::set<int> streams;
-            for (const auto& s : a.streams) require(s.index >= 0 && streams.insert(s.index).second, "媒体流编号无效或重复。");
+            for (const auto& s : a.streams) {
+                require(s.index >= 0 && s.index <= maximumStreamIndex && streams.insert(s.index).second, "媒体流编号无效或重复。");
+                require(s.width >= 0 && s.width <= maximumStreamSize && s.height >= 0 && s.height <= maximumStreamSize,
+                        "视频流宽高超出工程支持范围。");
+                require(s.channels >= 0 && s.channels <= maximumChannels && s.sampleRate >= 0 && s.sampleRate <= maximumSampleRate,
+                        "音频流声道数或采样率超出工程支持范围。");
+                require(!s.colorRange || s.colorRange->isEmpty() || *s.colorRange == "tv" || *s.colorRange == "pc",
+                        "工程视频色彩范围无效。");
+            }
             require(!a.streams.empty(), "素材没有音视频流。");
         }
     }
@@ -280,14 +297,22 @@ void Project::validate() const
         std::sort(ordered.begin(), ordered.end(), [](auto a, auto b) { return a->start < b->start; });
         for (size_t i = 1; i < ordered.size(); ++i) require(ordered[i - 1]->end() <= ordered[i]->start, "修剪范围与同轨片段重叠。");
     }
+    // Keep completed links in the table so a third member cannot start another pair.
+    QHash<QUuid,const Clip*> links;
     for (const auto& c : clips) if (!c.link.isNull()) {
-        std::vector<const Clip*> group;
-        for (const auto& other : clips) if (other.link == c.link) group.push_back(&other);
-        require(group.size() == 2, "音视频链接必须恰有两个片段。");
-        const auto& a = *group[0]; const auto& b = *group[1];
-        require(a.track != b.track && (isVideo(a.track) != isVideo(b.track))
-                && a.asset == b.asset && a.start == b.start && a.duration == b.duration && a.sourceIn == b.sourceIn, "音视频链接的源或时间不一致。");
+        auto first = links.find(c.link);
+        if (first == links.end()) {
+            links.insert(c.link, &c);
+            continue;
+        }
+        require(*first != nullptr, "音视频链接必须恰有两个片段。");
+        const auto& a = **first;
+        require(isVideo(a.track) != isVideo(c.track) && a.asset == c.asset && a.start == c.start
+                && a.duration == c.duration && a.sourceIn == c.sourceIn, "音视频链接的源或时间不一致。");
+        *first = nullptr;
     }
+    for (const auto* unpaired : std::as_const(links))
+        require(unpaired == nullptr, "音视频链接必须恰有两个片段。");
     if (range) require(range->valid() && range->end <= length(), "入出点超出当前序列。");
     ids.clear();require(markers.size()<=10000,"标记数量超过上限。");
     for(const auto& m:markers)require(!m.id.isNull()&&ids.insert(m.id).second&&m.position.value>=0&&m.position.value<=maximumFrames&&m.name.size()<=256,"标记 ID、位置或名称无效。");
@@ -636,7 +661,10 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
     Project p;
     for (const auto& item : array(object,"assets")) {
         const auto a = item.toObject(); Asset asset;
-        asset.id = QUuid(string(a,"id")); asset.path = QDir::cleanPath(QDir(directory).absoluteFilePath(string(a,"path")));
+        asset.id = QUuid(string(a,"id"));
+        const auto path = string(a,"path");
+        require(validAssetPath(path), "素材路径无效。");
+        asset.path = QDir::cleanPath(QDir(directory).absoluteFilePath(path));
         if (version==6) {
             const auto kind=string(a,"kind");require(kind=="media" || kind=="image", "素材类型无效。");
             asset.kind=kind=="image"?AssetKind::Image:AssetKind::Media;
@@ -649,17 +677,13 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
         asset.duration = {integer(a,"durationTicks",asset.isImage()?0:1,asset.isImage()?0:timebase*86400)};
         for (const auto& entry : array(a,"streams")) {
             auto s = entry.toObject(); Stream stream;
-            stream.index = int(integer(s,"index",0,10000)); stream.video = boolean(s,"video");
+            stream.index = int(integer(s,"index",0,maximumStreamIndex)); stream.video = boolean(s,"video");
             stream.codec=string(s,"codec"); stream.language=string(s,"language"); stream.name=string(s,"name");
             stream.layout=string(s,"layout"); stream.pixelFormat=string(s,"pixelFormat"); stream.colorSpace=string(s,"colorSpace");
             stream.transfer=string(s,"transfer"); stream.primaries=string(s,"primaries");
-            if (s.contains("colorRange")) {
-                stream.colorRange = string(s,"colorRange");
-                require(stream.colorRange->isEmpty() || *stream.colorRange == "tv" || *stream.colorRange == "pc",
-                        "工程视频色彩范围无效。");
-            }
-            stream.width=int(integer(s,"width",0,16384)); stream.height=int(integer(s,"height",0,16384));
-            stream.channels=int(integer(s,"channels",0,64)); stream.sampleRate=int(integer(s,"sampleRate",0,384000));
+            if (s.contains("colorRange")) stream.colorRange = string(s,"colorRange");
+            stream.width=int(integer(s,"width",0,maximumStreamSize)); stream.height=int(integer(s,"height",0,maximumStreamSize));
+            stream.channels=int(integer(s,"channels",0,maximumChannels)); stream.sampleRate=int(integer(s,"sampleRate",0,maximumSampleRate));
             stream.rate=string(s,"rate"); stream.averageRate=string(s,"averageRate"); stream.sourceTimebase=string(s,"sourceTimebase");
             asset.streams.push_back(stream);
         }
@@ -668,7 +692,7 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
     for (const auto& item : array(object,"clips")) {
         auto c = item.toObject(); Clip clip;
         clip.id=QUuid(string(c,"id")); clip.asset=QUuid(string(c,"asset")); clip.link=QUuid(string(c,"link"));
-        clip.track=Track(integer(c,"track",0,127)); clip.stream=int(integer(c,"stream",version==6?-1:0,10000));
+        clip.track=Track(integer(c,"track",0,127)); clip.stream=int(integer(c,"stream",version==6?-1:0,maximumStreamIndex));
         clip.start={int(integer(c,"start",0,maximumFrames))}; clip.duration={int(integer(c,"duration",1,maximumFrames))};
         clip.sourceIn={integer(c,"sourceIn",0,timebase*86400)}; clip.gain=real(c,"gain");
         for (const auto& itemEffect : array(c,"effects")) {
@@ -697,26 +721,44 @@ Project Project::fromJson(const QJsonObject& object, const QString& directory)
 void Project::save(const QString& file) const
 {
     validate();
-    if (QFileInfo::exists(file)) {
-        QFile existing(file);require(existing.open(QIODevice::ReadOnly), "无法检查已有工程："+existing.errorString());
-        require(existing.size()<=16*1024*1024, "已有工程文件超过原型 16 MiB 上限。");
-        const auto document=QJsonDocument::fromJson(existing.readAll());
-        require(!document.isObject() || document.object()["version"].toDouble()!=5,
-                "为保留原 v5 工程，请另存为新的 v6 工程文件。");
+    const QFileInfo target(file);
+    const auto destination = QDir::cleanPath(target.absoluteFilePath());
+    for (const auto& a : assets) {
+        const auto source = QDir::cleanPath(QFileInfo(a.path).absoluteFilePath());
+        require(source.compare(destination, Qt::CaseInsensitive) != 0, "保存工程不能覆盖源素材，请选择其他路径。");
     }
-    QSaveFile output(file); output.setDirectWriteFallback(false);
-    require(output.open(QIODevice::WriteOnly), "无法写入工程："+output.errorString());
-    const auto bytes=QJsonDocument(json(QFileInfo(file).absolutePath())).toJson();
-    require(output.write(bytes)==bytes.size(),"写入工程不完整："+output.errorString());
-    require(output.commit(),"原子保存失败："+output.errorString());
+    if (target.exists() || target.isSymLink()) {
+        // A Save dialog can also return a media file, unrelated JSON or a damaged project.
+        int version = 0;
+        try {
+            load(file, &version);
+        } catch (const std::runtime_error& e) {
+            require(false, "无法确认目标是可覆盖的工程，请另存为新文件。"+QString::fromUtf8(e.what()));
+        }
+        require(version == 6, "为保留原 v5 工程，请另存为新的 v6 工程文件。");
+    }
+    const auto bytes = QJsonDocument(json(target.absolutePath())).toJson();
+    require(bytes.size() <= maximumProjectBytes, "工程超过 16 MiB 上限，未写入文件。请减少工程内容后重试。");
+    QSaveFile output(file);
+    output.setDirectWriteFallback(false);
+    if (!output.open(QIODevice::WriteOnly)) require(false, "无法写入工程："+output.errorString());
+    if (output.write(bytes) != bytes.size()) require(false, "写入工程不完整："+output.errorString());
+    if (!output.commit()) require(false, "原子保存失败："+output.errorString());
 }
-Project Project::load(const QString& file)
+Project Project::load(const QString& file, int* loadedVersion)
 {
-    QFile input(file); require(input.open(QIODevice::ReadOnly),"无法打开工程："+input.errorString());
-    require(input.size() <= 16*1024*1024,"工程文件超过原型 16 MiB 上限。");
-    QJsonParseError error; auto document=QJsonDocument::fromJson(input.readAll(),&error);
-    require(error.error==QJsonParseError::NoError && document.isObject(),"工程 JSON 损坏："+error.errorString());
-    return fromJson(document.object(),QFileInfo(file).absolutePath());
+    QFile input(file);
+    if (!input.open(QIODevice::ReadOnly)) require(false, "无法打开工程："+input.errorString());
+    const auto size = input.size();
+    require(size >= 0 && size <= maximumProjectBytes, "工程文件超过原型 16 MiB 上限。");
+    const auto bytes = input.read(size+1);
+    require(input.error() == QFileDevice::NoError && bytes.size() == size, "工程读取不完整或读取期间文件已改变。");
+    QJsonParseError error;
+    const auto document = QJsonDocument::fromJson(bytes,&error);
+    require(error.error == QJsonParseError::NoError && document.isObject(), "工程 JSON 损坏："+error.errorString());
+    auto project = fromJson(document.object(),QFileInfo(file).absolutePath());
+    if (loadedVersion) *loadedVersion = document.object()["version"].toInt();
+    return project;
 }
 bool History::apply(const std::function<void(Project&)>& edit)
 {

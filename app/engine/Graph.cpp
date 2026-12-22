@@ -296,15 +296,17 @@ std::unique_ptr<Graph> sourcePreviewGraph(const Asset& asset,int audioStream,boo
     enablePreviewPcmIndex(*g);
     return g;
 }
-std::unique_ptr<Graph> projectPreviewGraph(const Project& project, bool half)
-{
-    auto graph = projectGraph(project, half);
-    enablePreviewPcmIndex(*graph);
-    return graph;
-}
-std::unique_ptr<Graph> projectGraph(const Project& project,bool half,std::optional<Range> renderRange)
+namespace {
+enum class TimelineUse { Offline, SourcePreview, ProgramPreview };
+
+std::unique_ptr<Graph> buildTimeline(const Project& project, bool half, TimelineUse use,
+                                     std::optional<Range> renderRange = {})
 {
     project.validate();
+    // Source playback can also use a timeline. Only program playback promises
+    // a fixed, single-stream role for this reader. Older plugins ignore the flag.
+    const bool programStreams = use == TimelineUse::ProgramPreview
+        && qgetenv("LOCALCUT_PROGRAM_STREAMS") != "0";
     auto g=std::make_unique<Graph>(half);
     const int length=std::max(1,project.length().value);
     auto tractor=std::make_unique<Mlt::Tractor>(g->profile);
@@ -355,6 +357,8 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half,std::option
                     {"producer",QString::number(quintptr(producer.get_producer()),16)},
                     {"track",t},{"video",video},{"image",asset.isImage()},{"clip",c->id.toString()}});
             require(producer.is_valid(),"MLT 无法读取素材："+asset.path);
+            if (programStreams && !asset.isImage())
+                producer.set("localcut.program_streams", 1);
             producer.set("audio_index",video?-1:c->stream);
             if(!video)g->audioReaders.push_back(std::make_unique<Mlt::Producer>(producer));
             producer.set("video_index",video?c->stream:-1);
@@ -400,7 +404,23 @@ std::unique_ptr<Graph> projectGraph(const Project& project,bool half,std::option
         }
     }
     tractor->refresh(); tractor->set_in_and_out(0,length-1); tractor->set("eof","pause");
-    g->root=std::move(tractor); return g;
+    g->root=std::move(tractor);
+    if (use != TimelineUse::Offline) enablePreviewPcmIndex(*g);
+    return g;
+}
+} // namespace
+
+std::unique_ptr<Graph> projectGraph(const Project& project, bool half, std::optional<Range> renderRange)
+{
+    return buildTimeline(project, half, TimelineUse::Offline, renderRange);
+}
+std::unique_ptr<Graph> sourceTimelinePreviewGraph(const Project& source, bool half)
+{
+    return buildTimeline(source, half, TimelineUse::SourcePreview);
+}
+std::unique_ptr<Graph> projectPreviewGraph(const Project& project, bool half)
+{
+    return buildTimeline(project, half, TimelineUse::ProgramPreview);
 }
 void Graph::updateAudio(const Project& project)
 {

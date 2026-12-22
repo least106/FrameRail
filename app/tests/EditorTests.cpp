@@ -1,6 +1,12 @@
 #include "ui/Editor.h"
+#include "media/StillImage.h"
 #include <QtTest>
 #include <QAction>
+#include <QColorSpace>
+#include <QPainter>
+#include <QScopeGuard>
+#include <QSemaphore>
+#include <QThreadPool>
 #include <QPushButton>
 #include <QToolButton>
 #include <QScrollBar>
@@ -31,6 +37,99 @@ private slots:
         QTest::keyClick(&e,Qt::Key_S,Qt::ControlModifier);QCOMPARE(Project::load(file).trackOrder,base);QVERIFY(e.project().clips.empty());
         e.importFiles({QDir::current().filePath(".deps/prototype/s1.mkv")});QTRY_VERIFY_WITH_TIMEOUT(!e.importing(),15000);
         QCOMPARE(e.project().trackOrder,base);QVERIFY(e.project().clips.empty());
+    }
+    void rejectedImportKeepsCurrentSource(){
+        Project p;
+        auto video=Project::load(".deps/prototype/test-project.json").assets.front();
+        for(int i=0;i<999;++i){
+            video.id=QUuid::createUuid();
+            p.assets.push_back(video);
+        }
+        QTemporaryDir dir; QVERIFY(dir.isValid());
+        const auto file=dir.filePath("almost-full.json"); p.save(file);
+        Editor e; e.openProject(file); e.show();
+        e.importFiles({QDir::current().filePath(".deps/prototype/s3.wav")});
+        QTRY_VERIFY_WITH_TIMEOUT(!e.importing(),15000);
+        QCOMPARE(e.project().assets.size(),size_t(1000));
+        auto* surface=e.findChild<VideoSurface*>();
+        QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);
+        const auto before=e.project();
+        const auto version=e.previewRequestVersion();
+        e.importFiles({QDir::current().filePath(".deps/prototype/s1.mkv")});
+        QTRY_VERIFY_WITH_TIMEOUT(!e.importing(),15000);
+        QCOMPARE(e.project(),before);
+        QCOMPARE(e.findChild<QTabWidget*>("assetTabs")->currentIndex(),1);
+        QCOMPARE(e.findChild<QListWidget*>("audioAssets")->currentRow(),0);
+        QCOMPARE(e.previewRequestVersion(),version);
+        QVERIFY(e.findChild<QLabel*>("operationNotice")->text().contains("超出"));
+    }
+    void laterSuccessKeepsBatchFailures(){
+        Editor e; e.show();
+        const auto audio=QDir::current().filePath(".deps/prototype/s3.wav");
+        e.importFiles({"bad-first.gif","bad-second.svg",audio});
+        QTRY_VERIFY_WITH_TIMEOUT(!e.importing(),15000);
+        QCOMPARE(e.project().assets.size(),size_t(1));
+        QCOMPARE(e.findChild<QListWidget*>("audioAssets")->currentRow(),0);
+        auto* notice=e.findChild<QLabel*>("operationNotice");
+        QVERIFY(notice->text().contains("2 项导入失败"));
+        QVERIFY(notice->text().contains("bad-first.gif"));
+        QVERIFY(notice->toolTip().contains("bad-second.svg"));
+        e.importFiles({audio});
+        QTRY_VERIFY_WITH_TIMEOUT(!e.importing(),15000);
+        QCOMPARE(e.project().assets.size(),size_t(2));
+        QVERIFY(notice->text().isEmpty());
+        QVERIFY(notice->toolTip().isEmpty());
+    }
+    void cancelBatchOfRejectedFiles(){
+        Editor e;
+        QStringList files;
+        for(int i=0;i<32;++i)files.append(QString::number(i)+".gif");
+        e.importFiles(files);
+        QVERIFY(e.importing());
+        const auto actions=e.findChildren<QAction*>();
+        const auto cancel=std::find_if(actions.begin(),actions.end(),[](auto* a){return a->text()=="取消素材导入";});
+        QVERIFY(cancel!=actions.end()); (*cancel)->trigger();
+        e.importFiles({QDir::current().filePath(".deps/prototype/s3.wav")});
+        QTRY_VERIFY_WITH_TIMEOUT(!e.importing(),15000);
+        QCOMPARE(e.project().assets.size(),size_t(1));
+        QVERIFY(e.project().assets.front().path.endsWith("s3.wav"));
+    }
+    void changingFramesRefreshColorRaster(){
+        // Isolate raster checks from playback timings. Reuse the same widget
+        // and mode across frames, including a new request for the same position.
+        using Mode=VideoSurface::DisplayMode;
+        VideoSurface surface; surface.resize(320,180); surface.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&surface));
+        quint64 serial=0;
+        for(const auto mode:{Mode::MatchPng,Mode::Split,Mode::Original}){
+            surface.setDisplayMode(mode);
+            for(int frame=0;frame<4;++frame){
+                QImage raw(320,180,QImage::Format_RGB32);
+                const QColor swatch(24+frame*37,70+frame*31,143-frame*18);
+                raw.fill(swatch);
+                // Three changing bits on both sides distinguish adjacent frames.
+                QPainter painter(&raw);
+                for(int offset:{0,160})for(int bit=0;bit<3;++bit)
+                    painter.fillRect(offset+20+bit*40,20,32,32,((frame+1)>>bit)&1?Qt::white:Qt::black);
+                painter.end();
+                auto tagged=raw;
+                tagged.setColorSpace(bt709ImageColorSpace());
+                const auto reference=tagged.convertedToColorSpace(QColorSpace::SRgb);
+                QVERIFY(!reference.isNull()); QVERIFY(reference.pixel(80,100)!=raw.pixel(80,100));
+                const quint64 version=frame<3?1:2;
+                surface.frame(raw,qMin(frame,2),version,++serial);
+                QTRY_VERIFY(!surface.awaitingPaint(version));
+                const auto raster=surface.grab().toImage();
+                QCOMPARE(surface.frameImage(),raw);
+                for(int offset:{0,160}){
+                    const auto& expected=mode==Mode::Original||(mode==Mode::Split&&offset==0)?raw:reference;
+                    for(const QPoint pt:{QPoint(36,36),QPoint(76,36),QPoint(116,36),QPoint(80,100)}){
+                        const auto point=pt+QPoint(offset,0);
+                        QCOMPARE(raster.pixelColor(point*raster.devicePixelRatio()),expected.pixelColor(point));
+                    }
+                }
+            }
+        }
     }
     void audioPlacementCreatesTrack_data(){
         QTest::addColumn<bool>("drop");QTest::addColumn<bool>("video");
@@ -74,6 +173,132 @@ private slots:
         target->setCurrentIndex(target->findData(1));e.findChild<QPushButton*>("insertAudio")->click();
         QCOMPARE(e.project().clips.back().track,Track::Original);QCOMPARE(e.project().trackOrder.size(),size_t(3));QCOMPARE(target->currentData().toInt(),1);
         QTest::keyClick(t,Qt::Key_Z,Qt::ControlModifier);QCOMPARE(e.project(),placed);QCOMPARE(target->currentData().toInt(),1);
+    }
+    void openingProjectResetsAudioDestination(){
+        Project p; p.assets=Project::load(".deps/prototype/test-project.json").assets;
+        QTemporaryDir dir; QVERIFY(dir.isValid());
+        const auto file=dir.filePath("bin.json"); p.save(file);
+        Editor e; e.openProject(file); e.show();
+        auto* destination=e.findChild<QComboBox*>("audioTarget");
+        destination->setCurrentIndex(destination->findData(int(Track::Original)));
+        QCOMPARE(destination->currentData().toInt(),int(Track::Original));
+        e.openProject(file);
+        auto* bin=e.findChild<QListWidget*>("audioAssets");
+        QVERIFY(bin->count()>0); bin->setCurrentRow(0);
+        e.findChild<QPushButton*>("insertAudio")->click();
+        QCOMPARE(e.project().clips.size(),size_t(1));
+        QVERIFY(!p.hasTrack(e.project().clips.front().track));
+    }
+    void reopenClearsTransientTimelineState(){
+        const QString path=".deps/prototype/test-project.json";
+        Editor e; e.openProject(path); e.show();
+        auto* t=e.findChild<Timeline*>();
+        t->beginRangeCreation(); QVERIFY(t->creatingRange());
+        e.openProject(path);
+        QVERIFY(!t->creatingRange());
+        QVERIFY(t->selectedMarkers().empty());
+        QVERIFY(!e.project().range);
+        e.findChild<QToolButton*>("razorTool")->click();
+        QCOMPARE(t->tool(),Timeline::Tool::Razor);
+        e.openProject(path);
+        QCOMPARE(t->tool(),Timeline::Tool::Select);
+        QVERIFY(e.findChild<QToolButton*>("selectTool")->isChecked());
+    }
+    void cancelImportLeavesRelocationRunning(){
+        Editor e; e.openProject(".deps/prototype/test-project.json");
+        const auto before=e.project();
+        const auto id=before.clips.front().asset;
+        const auto path=QDir::current().absoluteFilePath(".deps/prototype/s2.mkv");
+        QVERIFY(before.asset(id).path!=path);
+        e.relocateAsset(id,path);
+        e.importFiles({QDir::current().filePath(".deps/prototype/s3.wav")});
+        const auto actions=e.findChildren<QAction*>();
+        const auto cancel=std::find_if(actions.begin(),actions.end(),[](auto* a){return a->text()=="取消素材导入";});
+        QVERIFY(cancel!=actions.end()); (*cancel)->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(e.findChildren<Probe*>().isEmpty(),15000);
+        QCOMPARE(e.project().asset(id).path,path);
+        QCOMPARE(e.project().assets.size(),before.assets.size());
+        QCOMPARE(e.project().clips,before.clips);
+    }
+    void cancelledImageProbeCompletesAfterWorker(){
+        auto* pool=QThreadPool::globalInstance();
+        const int original=pool->maxThreadCount();
+        auto release=std::make_shared<QSemaphore>();
+        auto started=std::make_shared<QSemaphore>();
+        const auto restore=qScopeGuard([&]{release->release();pool->setMaxThreadCount(original);});
+        pool->setMaxThreadCount(1);
+        pool->start([started,release]{started->release();release->tryAcquire(1,15000);});
+        QVERIFY(started->tryAcquire(1,5000));
+        Probe probe("queued.png");
+        QSignalSpy ready(&probe,&Probe::ready),failed(&probe,&Probe::failed);
+        probe.start(); probe.cancel(); probe.cancel();
+        QVERIFY(probe.running());
+        QCOMPARE(failed.size(),0);
+        release->release();
+        QTRY_COMPARE_WITH_TIMEOUT(failed.size(),1,5000);
+        QVERIFY(!probe.running()); QCOMPARE(ready.size(),0);
+        QVERIFY(failed.first()[0].toString().contains("取消"));
+    }
+    void closeWaitsForCancelledImageImport(){
+        auto* pool=QThreadPool::globalInstance();
+        const int original=pool->maxThreadCount();
+        auto release=std::make_shared<QSemaphore>();
+        auto started=std::make_shared<QSemaphore>();
+        const auto restore=qScopeGuard([&]{release->release();pool->setMaxThreadCount(original);});
+        pool->setMaxThreadCount(1);
+        pool->start([started,release]{started->release();release->tryAcquire(1,15000);});
+        QVERIFY(started->tryAcquire(1,5000));
+        Editor e; e.show(); e.importFiles({"pending.png"});
+        QVERIFY(e.importing()); e.close();
+        QTest::qWait(120);
+        QVERIFY(e.isVisible()); QVERIFY(e.findChild<Probe*>());
+        release->release();
+        QTRY_VERIFY_WITH_TIMEOUT(!e.isVisible(),5000);
+        QVERIFY(e.project().assets.empty());
+    }
+    void oldCaptureCannotNotifyNewProject(){
+        QTemporaryDir dir; QVERIFY(dir.isValid());
+        Editor e; e.show();
+        const QString file=".deps/prototype/test-project.json";
+        e.openProject(file);
+        auto* surface=e.findChild<VideoSurface*>();
+        QTRY_VERIFY_WITH_TIMEOUT(!surface->updating(),15000);
+        QSignalSpy completed(&e,&Editor::frameCaptured);
+        const auto oldFile=dir.filePath("old.png"),newFile=dir.filePath("new.png");
+        e.captureCurrentFrame(oldFile);
+        // Let the worker post its signal while keeping the old event queued.
+        QElapsedTimer wait; wait.start();
+        while(e.capturing()&&wait.elapsed()<15000)QTest::qSleep(5);
+        QVERIFY(!e.capturing()); QVERIFY(QFileInfo::exists(oldFile)); QCOMPARE(completed.size(),0);
+        e.openProject(file);
+        e.captureCurrentFrame(newFile);
+        QTRY_VERIFY_WITH_TIMEOUT(!e.capturing()&&QFileInfo::exists(newFile),15000);
+        QTRY_VERIFY(!completed.isEmpty());
+        QCOMPARE(completed.size(),1);
+        QCOMPARE(completed.first()[0].toString(),newFile);
+    }
+    void hiddenExportStillAccessibleInEmptyProject(){
+        Editor e; e.openProject(".deps/prototype/test-project.json"); e.show();
+        auto* job=e.findChild<Export*>(); QVERIFY(job);
+        auto* dialog=e.findChild<QDialog*>("exportDialog");
+        auto* open=e.findChild<QPushButton*>("openExport");
+        QTemporaryDir dir; QVERIFY(dir.isValid());
+        const auto destination=dir.filePath("from-prior-project.mkv");
+        open->click();
+        e.findChild<QLineEdit*>("exportPath")->setText(destination);
+        QSignalSpy finished(job,&Export::done);
+        e.findChild<QPushButton*>("startExport")->click();
+        QVERIFY(job->running()); dialog->reject();
+        const auto empty=dir.filePath("empty.json"); Project{}.save(empty);
+        e.openProject(empty); QVERIFY(e.project().clips.empty());
+        open->click();
+        QVERIFY(dialog->isVisible());
+        auto* cancel=e.findChild<QPushButton*>("cancelExport"); QVERIFY(cancel);
+        cancel->click();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(),1,15000);
+        QVERIFY(finished.first()[1].toString().contains("取消"));
+        QVERIFY(!QFileInfo::exists(destination));
+        QVERIFY(!e.findChild<QPushButton*>("startExport")->isEnabled());
     }
     void audioDragChoiceResetsOnReopen(){
         Project p;p.assets=Project::load(".deps/prototype/test-project.json").assets;
