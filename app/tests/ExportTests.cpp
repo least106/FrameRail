@@ -895,6 +895,122 @@ private slots:
         QVERIFY_EXCEPTION_THROWN(task.start(project(), dir.filePath("absent/render.mkv"), {{0},{1}}, "libx264"), std::runtime_error);
         QVERIFY(!task.running()); clean(dir);
     }
+    void shortenedVideo_data() {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<int>("begin");
+        QTest::addColumn<int>("end");
+        QTest::addColumn<bool>("available");
+        QTest::newRow("two-clips")       << QString("video") << 0 << 60 << false;
+        QTest::newRow("exact-end")       << QString("video") << 0 << 10 << true;
+        QTest::newRow("one-frame-over")  << QString("video") << 0 << 11 << false;
+        QTest::newRow("last-frame")      << QString("video") << 9 << 10 << true;
+        QTest::newRow("starts-at-eof")   << QString("video") << 10 << 11 << false;
+        QTest::newRow("intact-second")   << QString("video") << 30 << 60 << true;
+        QTest::newRow("trim-exact")      << QString("trim") << 8 << 12 << true;
+        QTest::newRow("trim-one-over")   << QString("trim") << 8 << 13 << false;
+        QTest::newRow("long-audio")      << QString("linked") << 0 << 60 << false;
+        QTest::newRow("long-audio-one-over") << QString("linked") << 0 << 11 << false;
+        QTest::newRow("24fps-prefix")    << QString("24fps") << 0 << 10 << true;
+        QTest::newRow("24fps-one-over")  << QString("24fps") << 0 << 11 << false;
+        QTest::newRow("linked-prefix")   << QString("linked") << 2 << 10 << true;
+        QTest::newRow("only-use-audio")  << QString("audio") << 0 << 30 << true;
+    }
+    void shortenedVideo() {
+        QFETCH(QString,kind);QFETCH(int,begin);QFETCH(int,end);QFETCH(bool,available);
+        QTemporaryDir inputs(scratch()),outputs(scratch());
+        QVERIFY(inputs.isValid()&&outputs.isValid());
+        const auto first=inputs.filePath("首段 红.mkv"),second=inputs.filePath("blue.mkv");
+        const auto replacement=inputs.filePath("short.mkv");
+        const bool withAudio=kind=="linked"||kind=="audio";
+        const int fps=kind=="24fps"?24:30;
+        const auto makeVideo=[fps](const QString& path,const QString& color,bool shortVideo,bool audio){
+            QStringList args{"-v","error","-f","lavfi","-i",
+                QString("color=c=%1:s=320x180:r=%2:d=%3").arg(color).arg(fps).arg(shortVideo?"0.333":"1")};
+            if(audio)args<<"-f"<<"lavfi"<<"-i"<<"sine=frequency=440:sample_rate=48000:duration=1"
+                         <<"-ac"<<"2"<<"-c:a"<<"pcm_s16le";
+            args<<"-c:v"<<"libx264"<<"-pix_fmt"<<"yuv420p"<<"-g"<<"15"<<path;
+            runValidationProcess(mediaTool("ffmpeg"),args,15000);
+        };
+        makeVideo(first,"red",false,withAudio);
+        makeVideo(second,"blue",false,false);
+        makeVideo(replacement,"red",true,withAudio);
+        const auto inspect=[&](const QString& path,int frames){
+            const auto data=runValidationProcess(mediaTool("ffprobe"),
+                {"-v","error","-show_streams","-show_format","-count_frames","-of","json",path},15000);
+            const auto streams=QJsonDocument::fromJson(data).object()["streams"].toArray();
+            require(!streams.isEmpty()&&streams.first().toObject()["nb_read_frames"].toString().toInt()==frames,
+                    "视频测试样本的实际帧数错误。");
+            return parseProbe(data,path);
+        };
+        Project p;
+        p.assets={inspect(first,fps),inspect(second,fps)};
+        const auto& a=p.assets.front();
+        if(kind=="audio"){
+            p.insert(a.id,{0},Track::Original,a.audioIndex());
+        }else{
+            const bool trim=kind=="trim";
+            const auto id=p.insert(a.id,{trim?2:0},Track::Video,a.audioIndex());
+            if(trim)p.trim(id,{7},{32}); // [7,32) reads [5,30).
+            p.insert(p.assets.back().id,p.length(),Track::Video,-1);
+        }
+        const auto saved=inputs.filePath("cut.json");
+        p.save(saved);
+        const auto backup=inputs.filePath("original.mkv");
+        const bool retry=kind=="video"&&begin==0&&end==60;
+        if(retry)QVERIFY(QFile::copy(first,backup));
+        const auto shorter=inspect(replacement,fps/3);
+        if(withAudio)QCOMPARE(floorFrame(shorter.duration).value,30);
+        QVERIFY(MoveFileExW(reinterpret_cast<LPCWSTR>(replacement.utf16()),
+                            reinterpret_cast<LPCWSTR>(first.utf16()),MOVEFILE_REPLACE_EXISTING));
+        const auto reopened=Project::load(saved);
+        QCOMPARE(reopened,p);
+        const auto output=outputs.filePath("range.mkv");
+        Export task;QSignalSpy done(&task,&Export::done);
+        task.start(reopened,output,{{begin},{end}},"libx264");
+        QTRY_COMPARE_WITH_TIMEOUT(done.size(),1,30000);
+        const auto error=done.first()[1].toString();
+        const auto result=report(task.diagnosticPath());
+        const auto decodeColors=[&](){
+            // Inspect the decoded pictures independently of the MLT reference graph.
+            const auto rgb=runValidationProcess(mediaTool("ffmpeg"),{"-v","error","-i",output,
+                "-an","-vf","scale=1:1","-pix_fmt","rgb24","-f","rawvideo","pipe:1"},15000);
+            require(rgb.size()==(end-begin)*3,"导出画面帧数错误。");
+            QString colors;
+            for(int i=0;i<rgb.size();i+=3){
+                const int r=quint8(rgb[i]),g=quint8(rgb[i+1]),b=quint8(rgb[i+2]);
+                colors+=r>180&&b<70?'R':b>180&&r<70?'B':r<30&&g<30&&b<30?'K':'?';
+            }
+            return colors;
+        };
+        if(error.isEmpty()){
+            const auto colors=decodeColors();
+            qInfo().noquote()<<"Decoded frames:"<<colors;
+            QVERIFY2(available,"Insufficient source accepted");
+            QCOMPARE(colors,QString(end-begin,kind=="audio"?'K':begin==30?'B':'R'));
+            traceValid(result,"success");
+        }else{
+            QVERIFY2(!available,qPrintable(error));
+            QVERIFY2(error.contains("时长不足")&&error.contains(QFileInfo(first).fileName()),qPrintable(error));
+            QVERIFY(done.first()[0].toString().isEmpty());
+            traceValid(result,"failed");
+            QCOMPARE(result["terminatedPhase"].toString(),QString("prepare"));
+            QVERIFY(!result.contains("workerConfiguration"));
+            QVERIFY(!result["retainedStagedFile"].toBool());
+        }
+        QCOMPARE(QFileInfo::exists(output),available);
+        clean(outputs,available?1:0);
+        if(retry){
+            QVERIFY(MoveFileExW(reinterpret_cast<LPCWSTR>(backup.utf16()),
+                                reinterpret_cast<LPCWSTR>(first.utf16()),MOVEFILE_REPLACE_EXISTING));
+            task.start(reopened,output,{{begin},{end}},"libx264");
+            QTRY_COMPARE_WITH_TIMEOUT(done.size(),2,30000);
+            QVERIFY2(done.last()[1].toString().isEmpty(),qPrintable(done.last()[1].toString()));
+            QCOMPARE(decodeColors(),QString(30,'R')+QString(30,'B'));
+            traceValid(report(task.diagnosticPath()),"success");
+            clean(outputs,1);
+        }
+        QCOMPARE(Project::load(saved),p);
+    }
     void shortenedExternalAudio_data() {
         QTest::addColumn<int>("begin");QTest::addColumn<int>("end");QTest::addColumn<bool>("available");
         QTest::newRow("before-audio") << 0 << 12 << true;

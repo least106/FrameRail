@@ -118,6 +118,10 @@ struct Clip {
     double gain = 1;
     std::vector<Effect> effects;
     Frame end() const { return {start.value + duration.value}; }
+    // The exclusive timeline end maps to the exclusive source end as well.
+    Frame sourceFrameAt(Frame position) const {
+        return {floorFrame(sourceIn).value + (position.value - start.value)};
+    }
 };
 struct TrackState { bool muted = false, solo = false, locked = false; double gain = 1; bool video = false; int pairedAudio = -1; bool operator==(const TrackState&) const = default; };
 struct Placement { std::vector<TrackState> tracks; std::vector<Clip> clips; std::vector<Track> order; };

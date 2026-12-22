@@ -268,7 +268,9 @@ static int renderImpl(const QStringList& args)
     const int start=args[4].toInt(&okStart),end=args[5].toInt(&okEnd);
     require(okStart&&okEnd&&start>=0&&end>start&&end<=project.length().value,"导出范围无效。");
     const auto output=args[3];require(!QFileInfo::exists(output),"导出临时目标已存在。");
-    auto graph=projectGraph(project,false,Range{{start},{end}});
+    const Range range{{start},{end}};
+    validateExportVideoEnds(project,range);
+    auto graph=projectGraph(project,false,range);
     auto cut=std::unique_ptr<Mlt::Producer>(graph->root->cut(start,end-1));
     require(cut&&cut->is_valid(),"构建范围导出图失败。");
     cut->set_speed(1);cut->set("eof","pause");

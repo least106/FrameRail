@@ -11,6 +11,7 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+void validateExportVideoEnds(const Project& project, Range range);
 int validationTimeoutMs(Frame exportedFrames);
 QByteArray runValidationProcess(const QString& tool, const QStringList& arguments, int timeoutMs);
 }

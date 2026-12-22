@@ -374,12 +374,14 @@ std::unique_ptr<Graph> buildTimeline(const Project& project, bool half, Timeline
             if(!video)g->audioControls.push_back({c->id,t,gain(g->profile,producer,c->gain)});
             const int in=floorFrame(c->sourceIn).value;
             const Frame end=renderRange?std::min(c->end(),renderRange->end):c->end();
-            const int sourceEnd=in+(end.value-c->start.value);
-            // MLT can accept a cut past EOF and pad or shorten the playlist.
-            // Check the opened audio file before that loses the missing samples.
-            if(!asset.isImage() && !asset.hasVideo() && producer.get_length()<sourceEnd)
-                require(false,QString("音频时长不足，无法读取片段所需的 %1 帧。请重新定位：%2").arg(sourceEnd).arg(asset.path));
+            const int sourceEnd=c->sourceFrameAt(end).value;
+            // MLT may silently clamp an out-point to EOF and move the next
+            // edit earlier. Check the opened producer and the actual cut.
+            if(!asset.isImage() && producer.get_length()<sourceEnd)
+                require(false,QString("%1时长不足，片段需要源素材至少 %2 帧，当前只有 %3 帧。请重新定位：%4")
+                        .arg(video?"视频":"音频").arg(sourceEnd).arg(producer.get_length()).arg(asset.path));
             require(playlist.append(producer,in,sourceEnd-1)==0,"拼接片段失败。");
+            require(playlist.get_length()==end.value,"片段拼接后的长度与时间线不符，请重新定位素材："+asset.path);
             cursor=end.value;
         }
         if(cursor<length)require(playlist.blank(length-cursor-1)==0,"补齐轨道失败。");
